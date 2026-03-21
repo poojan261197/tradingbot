@@ -1,0 +1,304 @@
+import fs from "fs";
+import path from "path";
+import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { asc, desc, eq } from "drizzle-orm";
+import {
+  trades,
+  agentRewards,
+  signals,
+  portfolio,
+  equityCurve,
+  alpacaCredentials,
+} from "@shared/schema";
+import type {
+  Trade,
+  InsertTrade,
+  AgentReward,
+  InsertAgentReward,
+  Signal,
+  InsertSignal,
+  Portfolio,
+  InsertPortfolio,
+  AlpacaCredentialsRow,
+} from "@shared/schema";
+import type { IStorage } from "./storage-types";
+
+const DEFAULT_WEIGHTS = {
+  momentum: 0.25,
+  sentiment: 0.25,
+  mean_reversion: 0.25,
+  options: 0.25,
+};
+
+const EQUITY_LIMIT = Math.min(
+  100_000,
+  Math.max(1000, parseInt(process.env.EQUITY_CURVE_MAX_POINTS || "25000", 10)),
+);
+
+export class DbStorage implements IStorage {
+  private sqlite: Database.Database;
+  private db: ReturnType<typeof drizzle>;
+  private initPromise: Promise<void> | null = null;
+
+  constructor(filePath: string) {
+    const abs = path.isAbsolute(filePath)
+      ? filePath
+      : path.join(process.cwd(), filePath);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    this.sqlite = new Database(abs);
+    this.sqlite.pragma("journal_mode = WAL");
+    this.db = drizzle(this.sqlite);
+  }
+
+  async init(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = Promise.resolve().then(() => {
+        this.seedIfEmpty();
+      });
+    }
+    await this.initPromise;
+  }
+
+  close(): void {
+    this.sqlite.close();
+  }
+
+  private seedIfEmpty(): void {
+    const now = new Date().toISOString();
+
+    const pRows = this.db.select().from(portfolio).orderBy(asc(portfolio.id)).limit(1).all();
+    if (pRows.length === 0) {
+      this.db.insert(portfolio).values({
+        cash: 25000,
+        totalValue: 25000,
+        dailyPnl: 0,
+        totalPnl: 0,
+        updatedAt: now,
+      }).run();
+      this.db.insert(equityCurve).values({
+        timestamp: now,
+        value: 25000,
+      }).run();
+    }
+
+    const aRows = this.db.select().from(agentRewards).orderBy(asc(agentRewards.id)).limit(1).all();
+    if (aRows.length === 0) {
+      this.db.insert(agentRewards).values({
+        totalReward: 0,
+        winRate: 0,
+        totalTrades: 0,
+        wins: 0,
+        losses: 0,
+        strategyWeights: JSON.stringify(DEFAULT_WEIGHTS),
+        updatedAt: now,
+      }).run();
+    }
+  }
+
+  async getTrades(): Promise<Trade[]> {
+    await this.init();
+    return this.db.select().from(trades).orderBy(desc(trades.timestamp)).all();
+  }
+
+  async getOpenTrades(): Promise<Trade[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(trades)
+      .where(eq(trades.status, "open"))
+      .orderBy(desc(trades.timestamp))
+      .all();
+  }
+
+  async getClosedTrades(): Promise<Trade[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(trades)
+      .where(eq(trades.status, "closed"))
+      .orderBy(desc(trades.timestamp))
+      .all();
+  }
+
+  async createTrade(t: InsertTrade): Promise<Trade> {
+    await this.init();
+    const row = this.db
+      .insert(trades)
+      .values({
+        symbol: t.symbol,
+        side: t.side,
+        type: t.type,
+        strategy: t.strategy,
+        quantity: t.quantity,
+        entryPrice: t.entryPrice,
+        exitPrice: t.exitPrice ?? null,
+        pnl: t.pnl ?? null,
+        status: t.status ?? "open",
+        signal: t.signal,
+        confidence: t.confidence,
+        timestamp: t.timestamp,
+        closedAt: t.closedAt ?? null,
+      })
+      .returning()
+      .get();
+    return row;
+  }
+
+  async updateTrade(id: number, updates: Partial<Trade>): Promise<Trade | undefined> {
+    await this.init();
+    const existing = this.db.select().from(trades).where(eq(trades.id, id)).limit(1).get();
+    if (!existing) return undefined;
+    const merged = { ...existing, ...updates };
+    const { id: _rowId, ...data } = merged;
+    const row = this.db
+      .update(trades)
+      .set(data)
+      .where(eq(trades.id, id))
+      .returning()
+      .get();
+    return row;
+  }
+
+  async getAgentReward(): Promise<AgentReward | undefined> {
+    await this.init();
+    return this.db.select().from(agentRewards).orderBy(asc(agentRewards.id)).limit(1).get();
+  }
+
+  async updateAgentReward(reward: Partial<InsertAgentReward>): Promise<AgentReward> {
+    await this.init();
+    const current = await this.getAgentReward();
+    const now = new Date().toISOString();
+    if (!current) {
+      return this.db
+        .insert(agentRewards)
+        .values({
+          totalReward: reward.totalReward ?? 0,
+          winRate: reward.winRate ?? 0,
+          totalTrades: reward.totalTrades ?? 0,
+          wins: reward.wins ?? 0,
+          losses: reward.losses ?? 0,
+          strategyWeights:
+            reward.strategyWeights ?? JSON.stringify(DEFAULT_WEIGHTS),
+          updatedAt: reward.updatedAt ?? now,
+        })
+        .returning()
+        .get();
+    }
+
+    const merged = { ...current, ...reward, updatedAt: now };
+    return this.db
+      .update(agentRewards)
+      .set({
+        totalReward: merged.totalReward,
+        winRate: merged.winRate,
+        totalTrades: merged.totalTrades,
+        wins: merged.wins,
+        losses: merged.losses,
+        strategyWeights: merged.strategyWeights,
+        updatedAt: merged.updatedAt,
+      })
+      .where(eq(agentRewards.id, current.id))
+      .returning()
+      .get();
+  }
+
+  async getSignals(limit = 50): Promise<Signal[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(signals)
+      .orderBy(desc(signals.timestamp))
+      .limit(limit)
+      .all();
+  }
+
+  async createSignal(s: InsertSignal): Promise<Signal> {
+    await this.init();
+    return this.db
+      .insert(signals)
+      .values({
+        symbol: s.symbol,
+        strategy: s.strategy,
+        direction: s.direction,
+        strength: s.strength,
+        reason: s.reason,
+        timestamp: s.timestamp,
+      })
+      .returning()
+      .get();
+  }
+
+  async getPortfolio(): Promise<Portfolio> {
+    await this.init();
+    const row = this.db.select().from(portfolio).orderBy(asc(portfolio.id)).limit(1).get();
+    if (!row) throw new Error("portfolio row missing after seed");
+    return row;
+  }
+
+  async updatePortfolio(updates: Partial<InsertPortfolio>): Promise<Portfolio> {
+    await this.init();
+    const current = await this.getPortfolio();
+    const now = new Date().toISOString();
+    const merged = { ...current, ...updates, updatedAt: now };
+    return this.db
+      .update(portfolio)
+      .set({
+        cash: merged.cash,
+        totalValue: merged.totalValue,
+        dailyPnl: merged.dailyPnl,
+        totalPnl: merged.totalPnl,
+        updatedAt: merged.updatedAt,
+      })
+      .where(eq(portfolio.id, current.id))
+      .returning()
+      .get();
+  }
+
+  async getEquityCurve(): Promise<{ timestamp: string; value: number }[]> {
+    await this.init();
+    const rows = this.db
+      .select({
+        timestamp: equityCurve.timestamp,
+        value: equityCurve.value,
+      })
+      .from(equityCurve)
+      .orderBy(desc(equityCurve.id))
+      .limit(EQUITY_LIMIT)
+      .all();
+    return rows.reverse();
+  }
+
+  async addEquityPoint(point: { timestamp: string; value: number }): Promise<void> {
+    await this.init();
+    this.db.insert(equityCurve).values({
+      timestamp: point.timestamp,
+      value: point.value,
+    }).run();
+  }
+
+  async getAlpacaCredentials(): Promise<AlpacaCredentialsRow | undefined> {
+    await this.init();
+    return this.db.select().from(alpacaCredentials).where(eq(alpacaCredentials.id, 1)).get();
+  }
+
+  async saveAlpacaCredentials(creds: { apiKeyId: string; apiSecretKey: string }): Promise<void> {
+    await this.init();
+    const now = new Date().toISOString();
+    const apiKeyId = creds.apiKeyId.trim();
+    const apiSecretKey = creds.apiSecretKey.trim();
+    this.db
+      .insert(alpacaCredentials)
+      .values({ id: 1, apiKeyId, apiSecretKey, updatedAt: now })
+      .onConflictDoUpdate({
+        target: alpacaCredentials.id,
+        set: { apiKeyId, apiSecretKey, updatedAt: now },
+      })
+      .run();
+  }
+
+  async clearAlpacaCredentials(): Promise<void> {
+    await this.init();
+    this.db.delete(alpacaCredentials).where(eq(alpacaCredentials.id, 1)).run();
+  }
+}

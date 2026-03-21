@@ -1,0 +1,348 @@
+// ============================================================
+// ALPACA API CLIENT
+// Real paper trading integration
+// ============================================================
+
+import { storage } from "./storage";
+
+const BASE_URL = "https://paper-api.alpaca.markets/v2";
+const DATA_URL = "https://data.alpaca.markets/v2";
+const CRYPTO_DATA_URL = "https://data.alpaca.markets/v1beta3/crypto/us";
+
+/** Loaded from DB on startup / after Admin save; when null, env vars are used. */
+let credsCache: { key: string; secret: string } | null = null;
+
+export async function refreshAlpacaCredentials(): Promise<void> {
+  const row = await storage.getAlpacaCredentials();
+  if (row?.apiKeyId?.trim() && row?.apiSecretKey?.trim()) {
+    credsCache = {
+      key: row.apiKeyId.trim(),
+      secret: row.apiSecretKey.trim(),
+    };
+  } else {
+    credsCache = null;
+  }
+}
+
+function getCreds(): { key: string; secret: string } {
+  if (credsCache) return credsCache;
+  const key = process.env.APCA_API_KEY_ID?.trim();
+  const secret = process.env.APCA_API_SECRET_KEY?.trim();
+  if (!key || !secret) {
+    throw new Error(
+      "Alpaca API credentials are not configured. Add them in the Admin tab or set APCA_API_KEY_ID and APCA_API_SECRET_KEY in the environment.",
+    );
+  }
+  return { key, secret };
+}
+
+function authHeaders(): Record<string, string> {
+  const { key, secret } = getCreds();
+  return {
+    "APCA-API-KEY-ID": key,
+    "APCA-API-SECRET-KEY": secret,
+    "Content-Type": "application/json",
+  };
+}
+
+async function alpacaFetch(url: string, options: RequestInit = {}): Promise<any> {
+  const res = await fetch(url, {
+    ...options,
+    headers: { ...authHeaders(), ...((options.headers as Record<string, string>) || {}) },
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    console.error(`Alpaca API error ${res.status}: ${body}`);
+    throw new Error(`Alpaca API error ${res.status}: ${body}`);
+  }
+  return res.json();
+}
+
+// ============================================================
+// ACCOUNT
+// ============================================================
+export interface AlpacaAccount {
+  id: string;
+  status: string;
+  cash: string;
+  portfolio_value: string;
+  buying_power: string;
+  equity: string;
+  last_equity: string;
+  long_market_value: string;
+  short_market_value: string;
+  options_buying_power: string;
+  crypto_status: string;
+  options_approved_level: number;
+  pattern_day_trader: boolean;
+  trading_blocked: boolean;
+}
+
+export async function getAccount(): Promise<AlpacaAccount> {
+  return alpacaFetch(`${BASE_URL}/account`);
+}
+
+// ============================================================
+// MARKET CLOCK
+// ============================================================
+export interface MarketClock {
+  is_open: boolean;
+  next_open: string;
+  next_close: string;
+  timestamp: string;
+}
+
+export async function getMarketClock(): Promise<MarketClock> {
+  return alpacaFetch(`${BASE_URL}/clock`);
+}
+
+// ============================================================
+// POSITIONS
+// ============================================================
+export interface AlpacaPosition {
+  asset_id: string;
+  symbol: string;
+  exchange: string;
+  asset_class: string;
+  avg_entry_price: string;
+  qty: string;
+  side: string;
+  market_value: string;
+  cost_basis: string;
+  unrealized_pl: string;
+  unrealized_plpc: string;
+  current_price: string;
+  lastday_price: string;
+  change_today: string;
+}
+
+export async function getPositions(): Promise<AlpacaPosition[]> {
+  return alpacaFetch(`${BASE_URL}/positions`);
+}
+
+// ============================================================
+// ORDERS
+// ============================================================
+export interface AlpacaOrder {
+  id: string;
+  client_order_id: string;
+  symbol: string;
+  side: string;
+  type: string;
+  time_in_force: string;
+  qty: string;
+  filled_qty: string;
+  filled_avg_price: string | null;
+  status: string;
+  created_at: string;
+  filled_at: string | null;
+  order_class: string;
+  asset_class: string;
+}
+
+export async function getOrders(status: string = "all", limit: number = 20): Promise<AlpacaOrder[]> {
+  return alpacaFetch(`${BASE_URL}/orders?status=${status}&limit=${limit}&direction=desc`);
+}
+
+/** Open (working) orders for a symbol — used to clear wash-trade conflicts. */
+export async function getOpenOrdersForSymbol(symbol: string, limit = 100): Promise<AlpacaOrder[]> {
+  const data = await alpacaFetch(
+    `${BASE_URL}/orders?status=open&symbols=${encodeURIComponent(symbol)}&limit=${limit}&direction=desc`,
+  );
+  return Array.isArray(data) ? data : [];
+}
+
+/**
+ * Alpaca rejects a new market/stop if an opposite-side open order exists on the same symbol (wash).
+ * Cancel those first, then submit the new order.
+ */
+export async function cancelOppositeSideOpenOrders(
+  symbol: string,
+  incomingSide: "buy" | "sell",
+): Promise<void> {
+  const opposite: "buy" | "sell" = incomingSide === "buy" ? "sell" : "buy";
+  let orders: AlpacaOrder[];
+  try {
+    orders = await getOpenOrdersForSymbol(symbol);
+  } catch (e) {
+    console.warn(`[alpaca] could not list open orders for ${symbol}:`, e);
+    return;
+  }
+  for (const o of orders) {
+    if (o.symbol !== symbol || o.side !== opposite) continue;
+    try {
+      await cancelOrder(o.id);
+      console.log(
+        `[alpaca] canceled open ${o.side} order ${o.id} on ${symbol} before ${incomingSide}`,
+      );
+    } catch (e) {
+      console.warn(`[alpaca] failed to cancel order ${o.id}:`, e);
+    }
+  }
+}
+
+export async function submitOrder(params: {
+  symbol: string;
+  qty: number;
+  side: "buy" | "sell";
+  type: "market" | "limit" | "stop" | "stop_limit";
+  time_in_force: "day" | "gtc" | "ioc" | "fok";
+  limit_price?: number;
+  stop_price?: number;
+}): Promise<AlpacaOrder> {
+  const body: Record<string, string | number | boolean> = {
+    symbol: params.symbol,
+    qty: String(params.qty),
+    side: params.side,
+    type: params.type,
+    time_in_force: params.time_in_force,
+  };
+  if (params.limit_price !== undefined) body.limit_price = String(params.limit_price);
+  if (params.stop_price !== undefined) body.stop_price = String(params.stop_price);
+  return alpacaFetch(`${BASE_URL}/orders`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function cancelOrder(orderId: string): Promise<void> {
+  await fetch(`${BASE_URL}/orders/${orderId}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+}
+
+// ============================================================
+// MARKET DATA — STOCKS
+// ============================================================
+export interface StockSnapshot {
+  latestTrade: { p: number; s: number; t: string };
+  latestQuote: { ap: number; as: number; bp: number; bs: number; t: string };
+  minuteBar: { o: number; h: number; l: number; c: number; v: number; t: string };
+  dailyBar: { o: number; h: number; l: number; c: number; v: number; t: string };
+  prevDailyBar: { o: number; h: number; l: number; c: number; v: number; t: string };
+}
+
+export async function getStockSnapshots(symbols: string[]): Promise<Record<string, StockSnapshot>> {
+  return alpacaFetch(`${DATA_URL}/stocks/snapshots?symbols=${symbols.join(",")}`);
+}
+
+export interface StockBar {
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+  n: number;
+  vw: number;
+  t: string;
+}
+
+export async function getStockBars(
+  symbols: string[],
+  timeframe: string = "1Day",
+  limit: number = 50
+): Promise<Record<string, StockBar[]>> {
+  const data = await alpacaFetch(
+    `${DATA_URL}/stocks/bars?symbols=${symbols.join(",")}&timeframe=${timeframe}&limit=${limit}`
+  );
+  return data.bars || {};
+}
+
+// ============================================================
+// MARKET DATA — CRYPTO
+// ============================================================
+export interface CryptoSnapshot {
+  latestTrade: { p: number; s: number; t: string };
+  latestQuote: { ap: number; bp: number; t: string };
+  minuteBar: { o: number; h: number; l: number; c: number; v: number; t: string };
+  dailyBar: { o: number; h: number; l: number; c: number; v: number; t: string };
+}
+
+export async function getCryptoSnapshots(symbols: string[]): Promise<Record<string, CryptoSnapshot>> {
+  const data = await alpacaFetch(`${CRYPTO_DATA_URL}/snapshots?symbols=${symbols.join(",")}`);
+  return data.snapshots || {};
+}
+
+export async function getCryptoBars(
+  symbols: string[],
+  timeframe: string = "1Day",
+  limit: number = 50
+): Promise<Record<string, StockBar[]>> {
+  const data = await alpacaFetch(
+    `${CRYPTO_DATA_URL}/bars?symbols=${symbols.join(",")}&timeframe=${timeframe}&limit=${limit}`
+  );
+  return data.bars || {};
+}
+
+// ============================================================
+// PORTFOLIO HISTORY
+// ============================================================
+export interface PortfolioHistory {
+  timestamp: number[];
+  equity: number[];
+  profit_loss: number[];
+  profit_loss_pct: number[];
+  base_value: number;
+  timeframe: string;
+}
+
+export async function getPortfolioHistory(period: string = "1D", timeframe: string = "5Min"): Promise<PortfolioHistory> {
+  return alpacaFetch(`${BASE_URL}/account/portfolio/history?period=${period}&timeframe=${timeframe}`);
+}
+
+// ============================================================
+// MARKET DATA — OPTIONS (Alpaca Data API v1beta1)
+// ============================================================
+export interface OptionSnapshot {
+  latestTrade?: { p: number; s: number; t: string; x?: string; c?: string };
+  latestQuote?: { ap: number; as: number; bp: number; bs: number; t: string; ax?: string; bx?: string; c?: string };
+  greeks?: { delta: number; gamma: number; theta: number; vega: number; rho: number };
+  impliedVolatility?: number;
+}
+
+export function optionMidPrice(snap: OptionSnapshot | undefined): number | null {
+  if (!snap) return null;
+  const q = snap.latestQuote;
+  if (q && q.bp > 0 && q.ap > 0) return (q.bp + q.ap) / 2;
+  const t = snap.latestTrade;
+  if (t && t.p > 0) return t.p;
+  return null;
+}
+
+/** Paginated chain: GET /v1beta1/options/snapshots/{underlying} */
+export async function fetchOptionChain(
+  underlying: string,
+  query: Record<string, string | number | undefined> = {},
+): Promise<Record<string, OptionSnapshot>> {
+  const merged: Record<string, OptionSnapshot> = {};
+  let pageToken: string | undefined;
+  do {
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== "") params.set(k, String(v));
+    }
+    params.set("limit", "1000");
+    if (pageToken) params.set("page_token", pageToken);
+    const url = `${DATA_URL}/v1beta1/options/snapshots/${encodeURIComponent(underlying)}?${params}`;
+    const data = await alpacaFetch(url);
+    Object.assign(merged, data.snapshots || {});
+    pageToken = data.next_page_token || undefined;
+  } while (pageToken);
+  return merged;
+}
+
+/** Up to 100 symbols per request — batched. */
+export async function getOptionContractSnapshots(
+  symbols: string[],
+): Promise<Record<string, OptionSnapshot>> {
+  const out: Record<string, OptionSnapshot> = {};
+  const uniq = Array.from(new Set(symbols)).filter(Boolean);
+  for (let i = 0; i < uniq.length; i += 100) {
+    const chunk = uniq.slice(i, i + 100);
+    const params = new URLSearchParams({ symbols: chunk.join(",") });
+    const data = await alpacaFetch(`${DATA_URL}/v1beta1/options/snapshots?${params}`);
+    Object.assign(out, data.snapshots || {});
+  }
+  return out;
+}

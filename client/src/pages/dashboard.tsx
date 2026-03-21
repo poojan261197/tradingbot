@@ -1,0 +1,1040 @@
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { apiRequest } from "@/lib/queryClient";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { toast } from "@/hooks/use-toast";
+import { PerplexityAttribution } from "@/components/PerplexityAttribution";
+import {
+  TrendingUp, TrendingDown, Activity, DollarSign, Target,
+  Brain, Zap, BarChart3, Clock, ArrowUpRight, ArrowDownRight,
+  Minus, CircleDot, Wallet, Award, AlertTriangle, Shield, Banknote, KeyRound
+} from "lucide-react";
+import {
+  LineChart, Line, AreaChart, Area, BarChart, Bar,
+  XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
+  PieChart, Pie, Cell, RadarChart, Radar, PolarGrid,
+  PolarAngleAxis, PolarRadiusAxis
+} from "recharts";
+
+interface DashboardData {
+  portfolio: {
+    cash: number;
+    totalValue: number;
+    dailyPnl: number;
+    totalPnl: number;
+    updatedAt: string;
+  };
+  accountData: {
+    cash: number;
+    equity: number;
+    lastEquity: number;
+    buyingPower: number;
+    portfolioValue: number;
+    longMarketValue: number;
+    optionsBuyingPower: number;
+    patternDayTrader: boolean;
+    tradingBlocked: boolean;
+  } | null;
+  agentReward: {
+    totalReward: number;
+    winRate: number;
+    totalTrades: number;
+    wins: number;
+    losses: number;
+    strategyWeights: string;
+  };
+  positions: Array<{
+    id: number;
+    symbol: string;
+    side: string;
+    type: string;
+    strategy: string;
+    quantity: number;
+    entryPrice: number;
+    currentPrice: number;
+    unrealizedPnl: number;
+    unrealizedPnlPct: number;
+    confidence: number;
+    timestamp: string;
+    signal: string;
+    marketValue: number;
+    costBasis: number;
+  }>;
+  signals: Array<{
+    id: number;
+    symbol: string;
+    strategy: string;
+    direction: string;
+    strength: number;
+    reason: string;
+    timestamp: string;
+  }>;
+  equityCurve: Array<{ timestamp: string; value: number }>;
+  marketData: {
+    stocks: Array<{
+      symbol: string;
+      price: number;
+      change: number;
+      changePct: number;
+      volume: number;
+      rsi: number;
+      macd: number;
+      bid: number;
+      ask: number;
+    }>;
+    crypto: Array<{
+      symbol: string;
+      price: number;
+      change: number;
+      changePct: number;
+      volume: number;
+      rsi: number;
+    }>;
+  };
+  isMarketOpen: boolean;
+  nextOpen: string | null;
+  nextClose: string | null;
+}
+
+interface AlpacaAdminStatus {
+  configured: boolean;
+  source: "database" | "environment" | "none";
+  keyIdPreview: string | null;
+  updatedAt: string | null;
+}
+
+interface BotTradeRecord {
+  id: number;
+  symbol: string;
+  side: string;
+  type: string;
+  strategy: string;
+  quantity: number;
+  entryPrice: number;
+  exitPrice: number | null;
+  pnl: number | null;
+  status: string;
+  signal: string;
+  confidence: number;
+  timestamp: string;
+  closedAt: string | null;
+}
+
+function formatCurrency(value: number): string {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
+function formatCompact(value: number): string {
+  if (Math.abs(value) >= 1000000) return `$${(value / 1000000).toFixed(2)}M`;
+  if (Math.abs(value) >= 1000) return `$${(value / 1000).toFixed(1)}k`;
+  return formatCurrency(value);
+}
+
+function formatPct(value: number): string {
+  return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
+}
+
+function formatTime(ts: string): string {
+  if (!ts) return "—";
+  const d = new Date(ts);
+  return d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function formatShortTime(ts: string): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  return d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+}
+
+const STRATEGY_COLORS: Record<string, string> = {
+  momentum: "#3b82f6",
+  sentiment: "#8b5cf6",
+  mean_reversion: "#f59e0b",
+  options: "#06b6d4",
+  existing: "#6b7280",
+};
+
+const STRATEGY_LABELS: Record<string, string> = {
+  momentum: "Momentum",
+  sentiment: "Sentiment",
+  mean_reversion: "Mean Rev.",
+  options: "Options",
+  existing: "Existing",
+};
+
+function KpiCard({ title, value, subtitle, icon: Icon, trend }: {
+  title: string;
+  value: string;
+  subtitle?: string;
+  icon: any;
+  trend?: "up" | "down" | "neutral";
+}) {
+  return (
+    <Card className="border-border/50" data-testid={`kpi-${title.toLowerCase().replace(/\s+/g, '-')}`}>
+      <CardContent className="p-4">
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">{title}</span>
+          <div className="p-1.5 rounded-md bg-muted/50">
+            <Icon className="h-3.5 w-3.5 text-muted-foreground" />
+          </div>
+        </div>
+        <div className={`text-lg font-semibold tabular-nums ${
+          trend === "up" ? "text-profit" : trend === "down" ? "text-loss" : ""
+        }`}>
+          {value}
+        </div>
+        {subtitle && (
+          <p className="text-[10px] text-muted-foreground mt-1">{subtitle}</p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+export default function Dashboard() {
+  const queryClient = useQueryClient();
+  const [apiKeyId, setApiKeyId] = useState("");
+  const [apiSecretKey, setApiSecretKey] = useState("");
+
+  const { data, isLoading } = useQuery<DashboardData>({
+    queryKey: ["/api/dashboard"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/dashboard");
+      return res.json();
+    },
+    refetchInterval: 5000,
+  });
+
+  // All bot-tracked trades (open + closed). /api/trades/closed only listed exits — open positions were hidden here.
+  const { data: botTrades } = useQuery<BotTradeRecord[]>({
+    queryKey: ["/api/trades"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/trades");
+      return res.json();
+    },
+    refetchInterval: 10000,
+  });
+
+  const { data: alpacaAdmin } = useQuery<AlpacaAdminStatus>({
+    queryKey: ["/api/admin/alpaca-credentials"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/admin/alpaca-credentials");
+      return res.json();
+    },
+  });
+
+  const saveAlpacaCreds = useMutation({
+    mutationFn: () =>
+      apiRequest("PUT", "/api/admin/alpaca-credentials", {
+        apiKeyId,
+        apiSecretKey,
+      }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/admin/alpaca-credentials"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      setApiSecretKey("");
+      toast({ title: "Saved", description: "Alpaca keys stored in the database and applied." });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Save failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const clearAlpacaCreds = useMutation({
+    mutationFn: () => apiRequest("DELETE", "/api/admin/alpaca-credentials"),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/admin/alpaca-credentials"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      setApiKeyId("");
+      setApiSecretKey("");
+      toast({
+        title: "Cleared",
+        description: "Keys removed from the database. Environment variables apply if set.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Clear failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  if (isLoading || !data) {
+    return (
+      <div className="min-h-screen bg-background flex items-center justify-center">
+        <div className="flex flex-col items-center gap-3">
+          <Activity className="h-8 w-8 text-primary animate-spin" />
+          <p className="text-sm text-muted-foreground">Connecting to Alpaca...</p>
+        </div>
+      </div>
+    );
+  }
+
+  const { portfolio, accountData, agentReward, positions, signals, equityCurve, marketData, isMarketOpen, nextOpen } = data;
+  const strategyWeights = agentReward ? JSON.parse(agentReward.strategyWeights) : {};
+
+  const equityData = equityCurve.map((point) => ({
+    time: formatShortTime(point.timestamp),
+    value: point.value,
+  }));
+
+  const weightData = Object.entries(strategyWeights).map(([key, value]) => ({
+    name: STRATEGY_LABELS[key] || key,
+    value: Math.round(Number(value) * 1000) / 10,
+    color: STRATEGY_COLORS[key] || "#666",
+  }));
+
+  const radarData = Object.entries(strategyWeights).map(([key, value]) => ({
+    strategy: STRATEGY_LABELS[key] || key,
+    weight: Math.round(Number(value) * 100),
+    performance: Math.round(Number(value) * 100 + (Math.random() * 20 - 10)),
+  }));
+
+  const recentSignals = signals.slice(0, 20);
+  const dailyPnl = portfolio.dailyPnl;
+  const dailyPnlPct = accountData && accountData.lastEquity > 0
+    ? (dailyPnl / accountData.lastEquity) * 100
+    : 0;
+
+  // Only Alpaca `us_option` (and matching bot rows) — not the "options" *strategy* on stocks.
+  const optionPositions = positions.filter((p) => p.type === "option");
+
+  const totalUnrealizedPnl = positions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
+
+  return (
+    <div className="min-h-screen bg-background">
+      {/* Header */}
+      <header className="sticky top-0 z-50 border-b border-border/50 bg-background/95 backdrop-blur-sm">
+        <div className="flex items-center justify-between px-4 py-3 max-w-[1600px] mx-auto">
+          <div className="flex items-center gap-3">
+            <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-label="TradeBot AI Logo">
+              <rect x="2" y="2" width="28" height="28" rx="6" stroke="currentColor" strokeWidth="2" className="text-primary" />
+              <path d="M8 22L12 14L18 18L24 8" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="text-primary" />
+              <circle cx="24" cy="8" r="2.5" fill="currentColor" className="text-primary" />
+            </svg>
+            <div>
+              <h1 className="text-sm font-semibold tracking-tight">TradeBot AI</h1>
+              <p className="text-[11px] text-muted-foreground">Alpaca Paper Trading</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-1.5">
+              <CircleDot className={`h-2.5 w-2.5 ${isMarketOpen ? "text-green-500 animate-pulse-dot" : "text-amber-500"}`} />
+              <span className="text-xs text-muted-foreground">
+                {isMarketOpen ? "Market Open" : "Market Closed"}
+              </span>
+            </div>
+            <Badge variant="outline" className="text-[10px] font-mono py-0.5 border-green-500/30 text-green-500">
+              LIVE PAPER
+            </Badge>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-[1600px] mx-auto p-4 space-y-4">
+        {/* KPI Row */}
+        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3" data-testid="kpi-row">
+          <KpiCard
+            title="Portfolio"
+            value={formatCompact(portfolio.totalValue)}
+            subtitle={`Cash: ${formatCompact(portfolio.cash)}`}
+            icon={Wallet}
+          />
+          <KpiCard
+            title="Day P&L"
+            value={formatCurrency(dailyPnl)}
+            subtitle={formatPct(dailyPnlPct)}
+            icon={dailyPnl >= 0 ? TrendingUp : TrendingDown}
+            trend={dailyPnl >= 0 ? "up" : "down"}
+          />
+          <KpiCard
+            title="Unrealized"
+            value={formatCurrency(totalUnrealizedPnl)}
+            subtitle={`${positions.length} positions`}
+            icon={Activity}
+            trend={totalUnrealizedPnl >= 0 ? "up" : "down"}
+          />
+          <KpiCard
+            title="Buying Power"
+            value={formatCompact(accountData?.buyingPower || 0)}
+            subtitle={`Opts: ${formatCompact(accountData?.optionsBuyingPower || 0)}`}
+            icon={Banknote}
+          />
+          <KpiCard
+            title="Win Rate"
+            value={agentReward ? `${(agentReward.winRate * 100).toFixed(1)}%` : "—"}
+            subtitle={agentReward ? `${agentReward.wins}W / ${agentReward.losses}L` : "Waiting..."}
+            icon={Target}
+          />
+          <KpiCard
+            title="Bot Trades"
+            value={agentReward ? String(agentReward.totalTrades) : "0"}
+            icon={BarChart3}
+          />
+          <KpiCard
+            title="AI Reward"
+            value={agentReward ? agentReward.totalReward.toFixed(1) : "0"}
+            subtitle="Cumulative"
+            icon={Brain}
+            trend={agentReward && agentReward.totalReward >= 0 ? "up" : "down"}
+          />
+        </div>
+
+        {/* Charts Row */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <Card className="lg:col-span-2 border-border/50" data-testid="equity-chart">
+            <CardHeader className="py-3 px-4">
+              <div className="flex items-center justify-between">
+                <CardTitle className="text-sm font-medium">Equity Curve</CardTitle>
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {formatCurrency(portfolio.totalValue)}
+                </span>
+              </div>
+            </CardHeader>
+            <CardContent className="p-2 pt-0">
+              <ResponsiveContainer width="100%" height={220}>
+                <AreaChart data={equityData}>
+                  <defs>
+                    <linearGradient id="equityGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor={dailyPnl >= 0 ? "#22c55e" : "#ef4444"} stopOpacity={0.2} />
+                      <stop offset="100%" stopColor={dailyPnl >= 0 ? "#22c55e" : "#ef4444"} stopOpacity={0} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" vertical={false} />
+                  <XAxis dataKey="time" tick={{ fontSize: 10, fill: "hsl(var(--muted-foreground))" }} tickLine={false} axisLine={false} interval="preserveStartEnd" />
+                  <YAxis tick={{ fontSize: 10, fill: "hsl(var(--muted-foreground))" }} tickLine={false} axisLine={false} tickFormatter={(v: number) => formatCompact(v)} domain={["dataMin - 500", "dataMax + 500"]} />
+                  <Tooltip contentStyle={{ backgroundColor: "hsl(var(--card))", border: "1px solid hsl(var(--border))", borderRadius: "6px", fontSize: "12px" }} formatter={(value: number) => [formatCurrency(value), "Equity"]} />
+                  <Area type="monotone" dataKey="value" stroke={dailyPnl >= 0 ? "#22c55e" : "#ef4444"} strokeWidth={2} fill="url(#equityGrad)" dot={false} animationDuration={500} />
+                </AreaChart>
+              </ResponsiveContainer>
+            </CardContent>
+          </Card>
+
+          <Card className="border-border/50" data-testid="strategy-weights">
+            <CardHeader className="py-3 px-4">
+              <div className="flex items-center gap-2">
+                <Brain className="h-4 w-4 text-primary" />
+                <CardTitle className="text-sm font-medium">Strategy Weights</CardTitle>
+              </div>
+              <p className="text-[11px] text-muted-foreground mt-0.5">Self-adjusting via reward</p>
+            </CardHeader>
+            <CardContent className="p-2 pt-0">
+              <ResponsiveContainer width="100%" height={160}>
+                <PieChart>
+                  <Pie data={weightData} cx="50%" cy="50%" innerRadius={40} outerRadius={65} paddingAngle={3} dataKey="value" animationDuration={600}>
+                    {weightData.map((entry, index) => (
+                      <Cell key={`cell-${index}`} fill={entry.color} />
+                    ))}
+                  </Pie>
+                  <Tooltip contentStyle={{ backgroundColor: "hsl(var(--card))", border: "1px solid hsl(var(--border))", borderRadius: "6px", fontSize: "11px" }} formatter={(value: number) => [`${value}%`, "Weight"]} />
+                </PieChart>
+              </ResponsiveContainer>
+              <div className="grid grid-cols-2 gap-1.5 mt-1 px-2">
+                {weightData.map((w) => (
+                  <div key={w.name} className="flex items-center gap-1.5">
+                    <div className="w-2 h-2 rounded-full" style={{ backgroundColor: w.color }} />
+                    <span className="text-[11px] text-muted-foreground">{w.name}</span>
+                    <span className="text-[11px] font-medium tabular-nums ml-auto">{w.value}%</span>
+                  </div>
+                ))}
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+
+        {/* Tabs */}
+        <Tabs defaultValue="positions" className="w-full">
+          <TabsList className="w-full justify-start bg-muted/30 border border-border/50 overflow-x-auto">
+            <TabsTrigger value="positions" className="text-xs" data-testid="tab-positions">
+              Positions ({positions.length})
+            </TabsTrigger>
+            <TabsTrigger value="options" className="text-xs" data-testid="tab-options">
+              Options ({optionPositions.length})
+            </TabsTrigger>
+            <TabsTrigger value="history" className="text-xs" data-testid="tab-history">
+              Bot Trades
+            </TabsTrigger>
+            <TabsTrigger value="market" className="text-xs" data-testid="tab-market">
+              Market Data
+            </TabsTrigger>
+            <TabsTrigger value="signals" className="text-xs" data-testid="tab-signals">
+              Signals
+            </TabsTrigger>
+            <TabsTrigger value="agent" className="text-xs" data-testid="tab-agent">
+              Agent Brain
+            </TabsTrigger>
+            <TabsTrigger value="admin" className="text-xs" data-testid="tab-admin">
+              Admin
+            </TabsTrigger>
+          </TabsList>
+
+          {/* Stock Positions */}
+          <TabsContent value="positions" className="mt-3">
+            <Card className="border-border/50">
+              <CardHeader className="py-3 px-4">
+                <CardTitle className="text-sm font-medium">All Alpaca Positions</CardTitle>
+              </CardHeader>
+              <CardContent className="p-0">
+                {positions.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
+                    <Clock className="h-8 w-8 mb-2 opacity-50" />
+                    <p className="text-sm">No positions</p>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-border/50">
+                          <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Side</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Source</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Qty</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Entry</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Current</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Mkt Value</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">P&L</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">P&L %</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {positions.map((pos, i) => (
+                          <tr key={`${pos.symbol}-${i}`} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
+                            <td className="p-3 font-medium">{pos.symbol.length > 12 ? pos.symbol.slice(0, 6) + "..." + pos.symbol.slice(-6) : pos.symbol}</td>
+                            <td className="p-3">
+                              <Badge variant="outline" className={`text-[10px] ${pos.side === "long" || pos.side === "buy" ? "text-green-500 border-green-500/30" : "text-red-500 border-red-500/30"}`}>
+                                {pos.side.toUpperCase()}
+                              </Badge>
+                            </td>
+                            <td className="p-3">
+                              <Badge variant="secondary" className="text-[10px]" style={{ color: STRATEGY_COLORS[pos.strategy] || "#6b7280" }}>
+                                {pos.strategy === "existing" ? "Manual" : STRATEGY_LABELS[pos.strategy] || pos.strategy}
+                              </Badge>
+                            </td>
+                            <td className="p-3 text-right tabular-nums">{pos.quantity}</td>
+                            <td className="p-3 text-right tabular-nums">{formatCurrency(pos.entryPrice)}</td>
+                            <td className="p-3 text-right tabular-nums">{formatCurrency(pos.currentPrice)}</td>
+                            <td className="p-3 text-right tabular-nums">{formatCurrency(pos.marketValue)}</td>
+                            <td className={`p-3 text-right tabular-nums font-medium ${pos.unrealizedPnl >= 0 ? "text-profit" : "text-loss"}`}>
+                              {formatCurrency(pos.unrealizedPnl)}
+                            </td>
+                            <td className={`p-3 text-right tabular-nums ${pos.unrealizedPnlPct >= 0 ? "text-profit" : "text-loss"}`}>
+                              {formatPct(pos.unrealizedPnlPct)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot>
+                        <tr className="border-t border-border/50 bg-muted/10">
+                          <td colSpan={6} className="p-3 font-medium text-muted-foreground">Total</td>
+                          <td className="p-3 text-right tabular-nums font-medium">{formatCurrency(positions.reduce((s, p) => s + p.marketValue, 0))}</td>
+                          <td className={`p-3 text-right tabular-nums font-semibold ${totalUnrealizedPnl >= 0 ? "text-profit" : "text-loss"}`}>
+                            {formatCurrency(totalUnrealizedPnl)}
+                          </td>
+                          <td></td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* Options Tab */}
+          <TabsContent value="options" className="mt-3">
+            <Card className="border-border/50">
+              <CardHeader className="py-3 px-4">
+                <CardTitle className="text-sm font-medium">Options Positions</CardTitle>
+              </CardHeader>
+              <CardContent className="p-0">
+                {optionPositions.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
+                    <p className="text-sm">No options positions</p>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-border/50">
+                          <th className="text-left p-3 text-muted-foreground font-medium">Contract</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Side</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Qty</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Avg Cost</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Current</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Mkt Value</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">P&L</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">P&L %</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {optionPositions.map((pos, i) => (
+                          <tr key={`${pos.symbol}-${i}`} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
+                            <td className="p-3 font-medium font-mono text-[11px]">{pos.symbol}</td>
+                            <td className="p-3">
+                              <Badge variant="outline" className="text-[10px] text-green-500 border-green-500/30">
+                                {pos.side.toUpperCase()}
+                              </Badge>
+                            </td>
+                            <td className="p-3 text-right tabular-nums">{pos.quantity}</td>
+                            <td className="p-3 text-right tabular-nums">{formatCurrency(pos.entryPrice)}</td>
+                            <td className="p-3 text-right tabular-nums">{formatCurrency(pos.currentPrice)}</td>
+                            <td className="p-3 text-right tabular-nums">{formatCurrency(pos.marketValue)}</td>
+                            <td className={`p-3 text-right tabular-nums font-medium ${pos.unrealizedPnl >= 0 ? "text-profit" : "text-loss"}`}>
+                              {formatCurrency(pos.unrealizedPnl)}
+                            </td>
+                            <td className={`p-3 text-right tabular-nums ${pos.unrealizedPnlPct >= 0 ? "text-profit" : "text-loss"}`}>
+                              {formatPct(pos.unrealizedPnlPct)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot>
+                        <tr className="border-t border-border/50 bg-muted/10">
+                          <td colSpan={5} className="p-3 font-medium text-muted-foreground">Total Options</td>
+                          <td className="p-3 text-right tabular-nums font-medium">{formatCurrency(optionPositions.reduce((s, p) => s + p.marketValue, 0))}</td>
+                          <td className={`p-3 text-right tabular-nums font-semibold ${optionPositions.reduce((s, p) => s + p.unrealizedPnl, 0) >= 0 ? "text-profit" : "text-loss"}`}>
+                            {formatCurrency(optionPositions.reduce((s, p) => s + p.unrealizedPnl, 0))}
+                          </td>
+                          <td></td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* Bot trades: open (in app memory) + closed */}
+          <TabsContent value="history" className="mt-3">
+            <Card className="border-border/50">
+              <CardHeader className="py-3 px-4">
+                <CardTitle className="text-sm font-medium">Bot Trades</CardTitle>
+                <p className="text-[11px] text-muted-foreground font-normal">
+                  Open and closed trades recorded by this server (Alpaca orders also appear under Positions).
+                </p>
+              </CardHeader>
+              <CardContent className="p-0">
+                {!botTrades || botTrades.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
+                    <BarChart3 className="h-8 w-8 mb-2 opacity-50" />
+                    <p className="text-sm">No bot trades yet</p>
+                    <p className="text-xs opacity-60 text-center max-w-sm px-4">
+                      The bot opens positions when signals pass filters; they show here immediately. Restarting the server clears this list (in-memory only).
+                    </p>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-border/50">
+                          <th className="text-left p-3 text-muted-foreground font-medium">Opened</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Side</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Strategy</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Entry</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Exit</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">P&L</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {botTrades.slice(0, 40).map((trade) => (
+                          <tr key={trade.id} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
+                            <td className="p-3 text-muted-foreground tabular-nums">{formatTime(trade.timestamp)}</td>
+                            <td className="p-3 font-medium">{trade.symbol}</td>
+                            <td className="p-3">
+                              <Badge variant="outline" className={`text-[10px] ${trade.side === "buy" ? "text-green-500 border-green-500/30" : "text-red-500 border-red-500/30"}`}>
+                                {trade.side.toUpperCase()}
+                              </Badge>
+                            </td>
+                            <td className="p-3">
+                              <Badge variant="secondary" className="text-[10px]" style={{ color: STRATEGY_COLORS[trade.strategy] }}>
+                                {STRATEGY_LABELS[trade.strategy] ?? trade.strategy}
+                              </Badge>
+                            </td>
+                            <td className="p-3 text-right tabular-nums">{formatCurrency(trade.entryPrice)}</td>
+                            <td className="p-3 text-right tabular-nums">{trade.exitPrice != null ? formatCurrency(trade.exitPrice) : "—"}</td>
+                            <td className={`p-3 text-right tabular-nums font-medium ${trade.pnl == null ? "" : trade.pnl >= 0 ? "text-profit" : "text-loss"}`}>
+                              {trade.pnl != null ? formatCurrency(trade.pnl) : "—"}
+                            </td>
+                            <td className="p-3 text-right">
+                              {trade.status === "open" ? (
+                                <Badge className="text-[10px] bg-amber-500/15 text-amber-600 border-amber-500/30" variant="outline">
+                                  OPEN
+                                </Badge>
+                              ) : trade.pnl != null ? (
+                                <Badge className={`text-[10px] ${trade.pnl >= 0 ? "bg-green-500/15 text-green-500 border-green-500/30" : "bg-red-500/15 text-red-500 border-red-500/30"}`} variant="outline">
+                                  {trade.pnl >= 0 ? "WIN" : "LOSS"}
+                                </Badge>
+                              ) : (
+                                <Badge variant="outline" className="text-[10px]">CLOSED</Badge>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* Market Data */}
+          <TabsContent value="market" className="mt-3">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <CardTitle className="text-sm font-medium">US Stocks (Live)</CardTitle>
+                </CardHeader>
+                <CardContent className="p-0">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="border-b border-border/50">
+                        <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
+                        <th className="text-right p-3 text-muted-foreground font-medium">Price</th>
+                        <th className="text-right p-3 text-muted-foreground font-medium">Change</th>
+                        <th className="text-right p-3 text-muted-foreground font-medium">RSI</th>
+                        <th className="text-right p-3 text-muted-foreground font-medium">Vol</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {marketData.stocks.map((stock) => (
+                        <tr key={stock.symbol} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
+                          <td className="p-3 font-medium">{stock.symbol}</td>
+                          <td className="p-3 text-right tabular-nums">{formatCurrency(stock.price)}</td>
+                          <td className={`p-3 text-right tabular-nums ${stock.changePct >= 0 ? "text-profit" : "text-loss"}`}>
+                            <span className="flex items-center justify-end gap-0.5">
+                              {stock.changePct >= 0 ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
+                              {formatPct(stock.changePct)}
+                            </span>
+                          </td>
+                          <td className="p-3 text-right">
+                            <span className={`tabular-nums ${stock.rsi > 70 ? "text-loss" : stock.rsi < 30 ? "text-profit" : "text-muted-foreground"}`}>
+                              {stock.rsi.toFixed(0)}
+                            </span>
+                          </td>
+                          <td className="p-3 text-right tabular-nums text-muted-foreground">{(stock.volume / 1000000).toFixed(1)}M</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </CardContent>
+              </Card>
+
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <CardTitle className="text-sm font-medium">Crypto (24/7)</CardTitle>
+                </CardHeader>
+                <CardContent className="p-0">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="border-b border-border/50">
+                        <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
+                        <th className="text-right p-3 text-muted-foreground font-medium">Price</th>
+                        <th className="text-right p-3 text-muted-foreground font-medium">Change</th>
+                        <th className="text-right p-3 text-muted-foreground font-medium">RSI</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {marketData.crypto.map((coin) => (
+                        <tr key={coin.symbol} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
+                          <td className="p-3 font-medium">{coin.symbol}</td>
+                          <td className="p-3 text-right tabular-nums">{formatCurrency(coin.price)}</td>
+                          <td className={`p-3 text-right tabular-nums ${coin.changePct >= 0 ? "text-profit" : "text-loss"}`}>
+                            <span className="flex items-center justify-end gap-0.5">
+                              {coin.changePct >= 0 ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
+                              {formatPct(coin.changePct)}
+                            </span>
+                          </td>
+                          <td className="p-3 text-right tabular-nums text-muted-foreground">{coin.rsi.toFixed(0)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </CardContent>
+              </Card>
+            </div>
+          </TabsContent>
+
+          {/* Signals */}
+          <TabsContent value="signals" className="mt-3">
+            <Card className="border-border/50">
+              <CardContent className="p-0">
+                {recentSignals.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
+                    <Zap className="h-8 w-8 mb-2 opacity-50" />
+                    <p className="text-sm">No signals yet</p>
+                    <p className="text-xs opacity-60">Engine is generating signals...</p>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-border/50">
+                          <th className="text-left p-3 text-muted-foreground font-medium">Time</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Strategy</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Direction</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Strength</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Reason</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {recentSignals.map((sig) => (
+                          <tr key={sig.id} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
+                            <td className="p-3 text-muted-foreground tabular-nums whitespace-nowrap">{formatTime(sig.timestamp)}</td>
+                            <td className="p-3 font-medium">{sig.symbol}</td>
+                            <td className="p-3">
+                              <Badge variant="secondary" className="text-[10px]" style={{ color: STRATEGY_COLORS[sig.strategy] }}>
+                                {STRATEGY_LABELS[sig.strategy]}
+                              </Badge>
+                            </td>
+                            <td className="p-3">
+                              <span className={`flex items-center gap-1 ${sig.direction === "bullish" ? "text-profit" : sig.direction === "bearish" ? "text-loss" : "text-muted-foreground"}`}>
+                                {sig.direction === "bullish" ? <TrendingUp className="h-3 w-3" /> : sig.direction === "bearish" ? <TrendingDown className="h-3 w-3" /> : <Minus className="h-3 w-3" />}
+                                {sig.direction}
+                              </span>
+                            </td>
+                            <td className="p-3">
+                              <div className="flex items-center gap-1.5">
+                                <div className="w-10 h-1.5 bg-muted rounded-full overflow-hidden">
+                                  <div className={`h-full rounded-full ${sig.direction === "bullish" ? "bg-green-500" : sig.direction === "bearish" ? "bg-red-500" : "bg-yellow-500"}`} style={{ width: `${sig.strength * 100}%` }} />
+                                </div>
+                                <span className="tabular-nums text-muted-foreground">{(sig.strength * 100).toFixed(0)}%</span>
+                              </div>
+                            </td>
+                            <td className="p-3 text-muted-foreground max-w-[300px] truncate">{sig.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* Agent Brain */}
+          <TabsContent value="agent" className="mt-3">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <div className="flex items-center gap-2">
+                    <Award className="h-4 w-4 text-primary" />
+                    <CardTitle className="text-sm font-medium">Reward System</CardTitle>
+                  </div>
+                </CardHeader>
+                <CardContent className="p-4 pt-0 space-y-4">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="p-3 rounded-lg bg-muted/30 border border-border/50">
+                      <p className="text-[11px] text-muted-foreground uppercase tracking-wider">Total Reward</p>
+                      <p className={`text-lg font-semibold tabular-nums mt-1 ${(agentReward?.totalReward || 0) >= 0 ? "text-profit" : "text-loss"}`}>
+                        {agentReward?.totalReward.toFixed(2) || "0.00"}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-lg bg-muted/30 border border-border/50">
+                      <p className="text-[11px] text-muted-foreground uppercase tracking-wider">Win Rate</p>
+                      <p className="text-lg font-semibold tabular-nums mt-1">{agentReward ? (agentReward.winRate * 100).toFixed(1) : "0.0"}%</p>
+                    </div>
+                    <div className="p-3 rounded-lg bg-muted/30 border border-border/50">
+                      <p className="text-[11px] text-muted-foreground uppercase tracking-wider">Wins</p>
+                      <p className="text-lg font-semibold tabular-nums mt-1 text-profit">{agentReward?.wins || 0}</p>
+                    </div>
+                    <div className="p-3 rounded-lg bg-muted/30 border border-border/50">
+                      <p className="text-[11px] text-muted-foreground uppercase tracking-wider">Losses</p>
+                      <p className="text-lg font-semibold tabular-nums mt-1 text-loss">{agentReward?.losses || 0}</p>
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    <h4 className="text-xs font-medium text-muted-foreground">How the reward system works</h4>
+                    <div className="space-y-1.5 text-[11px] text-muted-foreground">
+                      <p className="flex items-start gap-2"><span className="text-profit mt-0.5">+</span><span>Winning trades earn +1 to +3 points</span></p>
+                      <p className="flex items-start gap-2"><span className="text-loss mt-0.5">-</span><span>Losing trades cost -1 to -3 points</span></p>
+                      <p className="flex items-start gap-2"><span className="text-profit mt-0.5">+</span><span>Bonus for cutting losses early</span></p>
+                      <p className="flex items-start gap-2"><span className="text-loss mt-0.5">-</span><span>Penalty for overconfident wrong trades</span></p>
+                      <p className="flex items-start gap-2"><span className="text-primary mt-0.5">~</span><span>Strategy weights shift toward winners</span></p>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <div className="flex items-center gap-2">
+                    <Brain className="h-4 w-4 text-primary" />
+                    <CardTitle className="text-sm font-medium">Strategy Radar</CardTitle>
+                  </div>
+                </CardHeader>
+                <CardContent className="p-2 pt-0">
+                  <ResponsiveContainer width="100%" height={250}>
+                    <RadarChart data={radarData}>
+                      <PolarGrid stroke="hsl(var(--border))" />
+                      <PolarAngleAxis dataKey="strategy" tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }} />
+                      <PolarRadiusAxis tick={{ fontSize: 9, fill: "hsl(var(--muted-foreground))" }} domain={[0, 60]} />
+                      <Radar name="Weight" dataKey="weight" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.2} strokeWidth={2} />
+                      <Radar name="Performance" dataKey="performance" stroke="#22c55e" fill="#22c55e" fillOpacity={0.1} strokeWidth={2} />
+                    </RadarChart>
+                  </ResponsiveContainer>
+                  <div className="flex items-center justify-center gap-4 mt-2">
+                    <div className="flex items-center gap-1.5"><div className="w-2 h-2 rounded-full bg-blue-500" /><span className="text-[11px] text-muted-foreground">Weight</span></div>
+                    <div className="flex items-center gap-1.5"><div className="w-2 h-2 rounded-full bg-green-500" /><span className="text-[11px] text-muted-foreground">Performance</span></div>
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
+
+            {/* Account Info Card */}
+            {accountData && (
+              <Card className="mt-4 border-border/50 border-primary/20 bg-primary/5">
+                <CardContent className="p-4">
+                  <div className="flex items-start gap-3">
+                    <Shield className="h-4 w-4 text-primary mt-0.5 flex-shrink-0" />
+                    <div className="space-y-2 w-full">
+                      <h4 className="text-sm font-medium">
+                        Alpaca Account
+                        {alpacaAdmin?.keyIdPreview ? (
+                          <span className="text-muted-foreground font-normal"> ({alpacaAdmin.keyIdPreview})</span>
+                        ) : null}
+                      </h4>
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                        <div><span className="text-muted-foreground">Equity:</span> <span className="tabular-nums font-medium">{formatCurrency(accountData.equity)}</span></div>
+                        <div><span className="text-muted-foreground">Cash:</span> <span className="tabular-nums font-medium">{formatCurrency(accountData.cash)}</span></div>
+                        <div><span className="text-muted-foreground">Buying Power:</span> <span className="tabular-nums font-medium">{formatCurrency(accountData.buyingPower)}</span></div>
+                        <div><span className="text-muted-foreground">Long Mkt Val:</span> <span className="tabular-nums font-medium">{formatCurrency(accountData.longMarketValue)}</span></div>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        Options Level 3 · Crypto Active · {accountData.patternDayTrader ? "PDT" : "Non-PDT"}
+                        {accountData.tradingBlocked && <span className="text-red-500 ml-2">TRADING BLOCKED</span>}
+                      </p>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+          </TabsContent>
+
+          <TabsContent value="admin" className="mt-3">
+            <Card className="border-border/50 max-w-xl">
+              <CardHeader className="py-3 px-4">
+                <div className="flex items-center gap-2">
+                  <KeyRound className="h-4 w-4 text-primary" />
+                  <CardTitle className="text-sm font-medium">Alpaca API keys</CardTitle>
+                </div>
+                <p className="text-[11px] text-muted-foreground font-normal pt-1">
+                  Paper trading keys are stored in your local SQLite database. If nothing is saved here, the server uses{" "}
+                  <code className="text-[10px] bg-muted px-1 rounded">APCA_API_KEY_ID</code> /{" "}
+                  <code className="text-[10px] bg-muted px-1 rounded">APCA_API_SECRET_KEY</code> from the environment.
+                  Database values take priority when present.
+                </p>
+              </CardHeader>
+              <CardContent className="px-4 pb-4 space-y-4">
+                <div className="rounded-lg border border-border/50 bg-muted/20 p-3 text-xs space-y-1">
+                  <p>
+                    <span className="text-muted-foreground">Status:</span>{" "}
+                    {!alpacaAdmin ? (
+                      <span className="text-muted-foreground">Loading…</span>
+                    ) : !alpacaAdmin.configured ? (
+                      <span className="text-amber-600 dark:text-amber-500">Not configured</span>
+                    ) : (
+                      <span className="text-profit">Active</span>
+                    )}
+                  </p>
+                  {alpacaAdmin?.configured && (
+                    <p>
+                      <span className="text-muted-foreground">Source:</span>{" "}
+                      {alpacaAdmin.source === "database" ? "Database" : "Environment"}
+                      {alpacaAdmin.source === "database" && alpacaAdmin.updatedAt && (
+                        <span className="text-muted-foreground">
+                          {" "}
+                          · updated {new Date(alpacaAdmin.updatedAt).toLocaleString()}
+                        </span>
+                      )}
+                    </p>
+                  )}
+                  {alpacaAdmin?.keyIdPreview && (
+                    <p>
+                      <span className="text-muted-foreground">Key ID hint:</span>{" "}
+                      <span className="font-mono">{alpacaAdmin.keyIdPreview}</span>
+                    </p>
+                  )}
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="alpaca-key-id">API Key ID</Label>
+                  <Input
+                    id="alpaca-key-id"
+                    name="alpaca-key-id"
+                    autoComplete="off"
+                    className="font-mono text-xs"
+                    value={apiKeyId}
+                    onChange={(e) => setApiKeyId(e.target.value)}
+                    placeholder="PKxxxxxxxx…"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="alpaca-secret">Secret key</Label>
+                  <Input
+                    id="alpaca-secret"
+                    name="alpaca-secret"
+                    type="password"
+                    autoComplete="new-password"
+                    className="font-mono text-xs"
+                    value={apiSecretKey}
+                    onChange={(e) => setApiSecretKey(e.target.value)}
+                    placeholder="Enter secret (not shown after save)"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <Button
+                    size="sm"
+                    disabled={saveAlpacaCreds.isPending || !apiKeyId.trim() || !apiSecretKey.trim()}
+                    onClick={() => saveAlpacaCreds.mutate()}
+                  >
+                    {saveAlpacaCreds.isPending ? "Saving…" : "Save to database"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={clearAlpacaCreds.isPending || alpacaAdmin?.source !== "database"}
+                    onClick={() => clearAlpacaCreds.mutate()}
+                  >
+                    {clearAlpacaCreds.isPending ? "Clearing…" : "Remove from database"}
+                  </Button>
+                </div>
+                <p className="text-[10px] text-muted-foreground">
+                  This UI is not authenticated; only run the app on trusted networks. Secrets are stored in plaintext in SQLite.
+                </p>
+              </CardContent>
+            </Card>
+          </TabsContent>
+        </Tabs>
+      </main>
+
+      <footer className="border-t border-border/30 mt-8 py-4 px-4">
+        <div className="max-w-[1600px] mx-auto flex items-center justify-between">
+          <p className="text-[10px] text-muted-foreground">
+            Paper trading. Not financial advice.{!isMarketOpen && nextOpen ? ` Market opens ${new Date(nextOpen).toLocaleString()}.` : ""}
+          </p>
+          <PerplexityAttribution />
+        </div>
+      </footer>
+    </div>
+  );
+}

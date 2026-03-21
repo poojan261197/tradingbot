@@ -1,0 +1,35 @@
+import type {
+  Trade,
+  InsertTrade,
+  AgentReward,
+  InsertAgentReward,
+  Signal,
+  InsertSignal,
+  Portfolio,
+  InsertPortfolio,
+  AlpacaCredentialsRow,
+} from "@shared/schema";
+
+export interface IStorage {
+  getTrades(): Promise<Trade[]>;
+  getOpenTrades(): Promise<Trade[]>;
+  getClosedTrades(): Promise<Trade[]>;
+  createTrade(trade: InsertTrade): Promise<Trade>;
+  updateTrade(id: number, updates: Partial<Trade>): Promise<Trade | undefined>;
+
+  getAgentReward(): Promise<AgentReward | undefined>;
+  updateAgentReward(reward: Partial<InsertAgentReward>): Promise<AgentReward>;
+
+  getSignals(limit?: number): Promise<Signal[]>;
+  createSignal(signal: InsertSignal): Promise<Signal>;
+
+  getPortfolio(): Promise<Portfolio>;
+  updatePortfolio(updates: Partial<InsertPortfolio>): Promise<Portfolio>;
+
+  getEquityCurve(): Promise<{ timestamp: string; value: number }[]>;
+  addEquityPoint(point: { timestamp: string; value: number }): Promise<void>;
+
+  getAlpacaCredentials(): Promise<AlpacaCredentialsRow | undefined>;
+  saveAlpacaCredentials(creds: { apiKeyId: string; apiSecretKey: string }): Promise<void>;
+  clearAlpacaCredentials(): Promise<void>;
+}
