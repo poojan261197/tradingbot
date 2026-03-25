@@ -211,6 +211,20 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+function normalizeBrokerSymbol(symbol: string): string {
+  return symbol.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+}
+
+function findMatchingPosition(
+  symbol: string,
+  alpacaPositions: alpaca.AlpacaPosition[],
+): alpaca.AlpacaPosition | undefined {
+  return alpacaPositions.find((p) => {
+    if (p.symbol === symbol) return true;
+    return normalizeBrokerSymbol(p.symbol) === normalizeBrokerSymbol(symbol);
+  });
+}
+
 // ============================================================
 // TECHNICAL INDICATORS
 // ============================================================
@@ -509,6 +523,16 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       limit_price: limitPrice,
     });
 
+    const filledQty = parseFloat(order.filled_qty);
+    if (!Number.isNaN(filledQty) && filledQty > 0) {
+      quantity = filledQty;
+    }
+
+    const filledAvgPrice = parseFloat(order.filled_avg_price ?? "");
+    if (!Number.isNaN(filledAvgPrice) && filledAvgPrice > 0) {
+      entryUnitPrice = filledAvgPrice;
+    }
+
     const trade: InsertTrade = {
       symbol: orderSymbol,
       side,
@@ -549,7 +573,7 @@ function resolveMarkForTrade(
 ): number | null {
   const pd = getSymbolPrice(trade.symbol);
   if (pd?.price && pd.price > 0) return pd.price;
-  const pos = alpacaPositions.find((p) => p.symbol === trade.symbol);
+  const pos = findMatchingPosition(trade.symbol, alpacaPositions);
   if (pos) {
     const cp = parseFloat(pos.current_price);
     if (!Number.isNaN(cp) && cp > 0) return cp;
@@ -575,14 +599,26 @@ async function liquidateBotTrade(
 
     const side = trade.side === "buy" ? "sell" : "buy";
     const isCrypto = trade.symbol.includes("/");
+    const matchedPosition = findMatchingPosition(trade.symbol, alpacaPositions);
+    const brokerQty = matchedPosition ? Math.abs(parseFloat(matchedPosition.qty)) : NaN;
+    const closeQty =
+      !Number.isNaN(brokerQty) && brokerQty > 0
+        ? Math.min(trade.quantity, brokerQty)
+        : trade.quantity;
 
-    console.log(`[CLOSE] ${side} ${trade.quantity} ${trade.symbol} — ${reason}`);
+    if (matchedPosition && closeQty !== trade.quantity) {
+      console.log(
+        `[CLOSE] Adjusted ${trade.symbol} exit size from ${trade.quantity} to ${closeQty} based on live broker position`,
+      );
+    }
+
+    console.log(`[CLOSE] ${side} ${closeQty} ${trade.symbol} — ${reason}`);
 
     await alpaca.cancelOppositeSideOpenOrders(trade.symbol, side as "buy" | "sell");
 
     await alpaca.submitOrder({
       symbol: trade.symbol,
-      qty: trade.quantity,
+      qty: closeQty,
       side: side as "buy" | "sell",
       type: "market",
       time_in_force: isCrypto ? "gtc" : "day",
@@ -594,10 +630,11 @@ async function liquidateBotTrade(
         : trade.entryPrice - mark;
     const totalPnl =
       trade.type === "option"
-        ? pnlPerUnit * OPTION_MULTIPLIER * trade.quantity
-        : pnlPerUnit * trade.quantity;
+        ? pnlPerUnit * OPTION_MULTIPLIER * closeQty
+        : pnlPerUnit * closeQty;
 
     await storage.updateTrade(trade.id, {
+      quantity: closeQty,
       exitPrice: mark,
       pnl: round2(totalPnl),
       status: "closed",
