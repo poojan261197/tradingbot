@@ -6,13 +6,80 @@ import { pickClosestAtmOption } from "./options-picker";
 // ============================================================
 // CONFIGURATION
 // ============================================================
-const WATCHLIST_STOCKS = ["AAPL", "NVDA", "TSLA", "MSFT", "AMZN", "GOOGL", "META", "AMD", "NFLX", "SPY"];
-const CRYPTO_SYMBOLS = ["BTC/USD"];
+const DEFAULT_WATCHLIST_STOCKS = [
+  "AAPL",
+  "MSFT",
+  "NVDA",
+  "AMD",
+  "TSLA",
+  "AMZN",
+  "GOOGL",
+  "META",
+  "NFLX",
+  "SPY",
+  "QQQ",
+  "IWM",
+  "DIA",
+  "SMH",
+  "SOXL",
+  "PLTR",
+  "COIN",
+  "MSTR",
+  "AVGO",
+  "UBER",
+];
+const DEFAULT_CRYPTO_SYMBOLS = [
+  "BTC/USD",
+  "ETH/USD",
+  "SOL/USD",
+  "LTC/USD",
+  "BCH/USD",
+  "DOGE/USD",
+  "LINK/USD",
+];
+
+function parseWatchSymbols(
+  raw: string | undefined,
+  fallback: string[],
+  assetClass: "stock" | "crypto",
+): string[] {
+  const source = raw?.trim() ? raw.split(",") : fallback;
+  const normalized = source
+    .map((sym) => sym.trim().toUpperCase())
+    .map((sym) => {
+      if (assetClass === "crypto") {
+        const compact = sym.replace(/\s+/g, "");
+        if (!compact.includes("/") && compact.endsWith("USD") && compact.length > 3) {
+          return `${compact.slice(0, -3)}/USD`;
+        }
+        return compact;
+      }
+      return sym.replace(/[^A-Z.]/g, "");
+    })
+    .filter(Boolean);
+
+  return Array.from(new Set(normalized));
+}
+
+const WATCHLIST_STOCKS = parseWatchSymbols(
+  process.env.WATCHLIST_STOCKS,
+  DEFAULT_WATCHLIST_STOCKS,
+  "stock",
+);
+const CRYPTO_SYMBOLS = parseWatchSymbols(
+  process.env.WATCHLIST_CRYPTO || process.env.CRYPTO_SYMBOLS,
+  DEFAULT_CRYPTO_SYMBOLS,
+  "crypto",
+);
 const MAX_POSITION_SIZE = 0.05; // 5% of buying power per trade
 const STOP_LOSS_PCT = 0.03; // 3% stop loss
 const TAKE_PROFIT_PCT = 0.06; // 6% take profit (2:1 reward/risk)
 const MAX_OPEN_TRADES = 5; // max positions opened by the bot
 const OPTION_MULTIPLIER = 100; // shares per contract
+const OPTIONS_TRADING_ENABLED =
+  process.env.OPTIONS_TRADING !== "0" && process.env.OPTIONS_TRADING !== "false";
+const PREFER_LISTED_OPTIONS =
+  process.env.PREFER_LISTED_OPTIONS !== "0" && process.env.PREFER_LISTED_OPTIONS !== "false";
 const MAX_OPTION_CONTRACTS = Math.min(
   10,
   Math.max(1, parseInt(process.env.OPTIONS_MAX_CONTRACTS || "5", 10)),
@@ -452,11 +519,9 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
     const side = signal.direction === "bullish" ? "buy" : "sell";
     const isCrypto = signal.symbol.includes("/");
 
-    const optionsEnvOn =
-      process.env.OPTIONS_TRADING !== "0" && process.env.OPTIONS_TRADING !== "false";
-    const tryListedOptions =
-      optionsEnvOn &&
-      signal.strategy === "options" &&
+    const shouldRouteToListedOptions =
+      OPTIONS_TRADING_ENABLED &&
+      (signal.strategy === "options" || PREFER_LISTED_OPTIONS) &&
       !isCrypto &&
       WATCHLIST_STOCKS.includes(signal.symbol);
 
@@ -468,7 +533,7 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
     let limitPrice: number | undefined = undefined;
     let openedListedOption = false;
 
-    if (tryListedOptions) {
+    if (shouldRouteToListedOptions) {
       const level = parseInt(String(account.options_approved_level ?? "0"), 10);
       if (level < 1) {
         console.warn(
@@ -476,26 +541,33 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
         );
       } else {
         const right = signal.direction === "bullish" ? "call" : "put";
-        const picked = await pickClosestAtmOption(signal.symbol, priceData.price, right);
-        if (!picked) {
-          console.warn(`[TRADE] No listed option contract for ${signal.symbol}; skip`);
-          return null;
-        }
-        const costPerContract = picked.premium * OPTION_MULTIPLIER;
-        if (costPerContract <= 0 || costPerContract > buyingPower * 0.5) return null;
-        const contracts = Math.max(
-          1,
-          Math.min(MAX_OPTION_CONTRACTS, Math.floor(maxBudget / costPerContract)),
+        const picked = await pickClosestAtmOption(
+          signal.symbol,
+          priceData.price,
+          right,
+          maxBudget,
         );
-        if (contracts * costPerContract > buyingPower * 0.5) return null;
+        if (!picked) {
+          console.warn(
+            `[TRADE] No listed option contract for ${signal.symbol} within ~$${round2(maxBudget)} budget; using stock`,
+          );
+        } else {
+          const costPerContract = picked.premium * OPTION_MULTIPLIER;
+          if (costPerContract <= 0 || costPerContract > buyingPower * 0.5) return null;
+          const contracts = Math.max(
+            1,
+            Math.min(MAX_OPTION_CONTRACTS, Math.floor(maxBudget / costPerContract)),
+          );
+          if (contracts * costPerContract > buyingPower * 0.5) return null;
 
-        orderSymbol = picked.occSymbol;
-        quantity = contracts;
-        entryUnitPrice = picked.premium;
-        tradeType = "option";
-        orderType = "limit";
-        limitPrice = round2(picked.premium * 1.12);
-        openedListedOption = true;
+          orderSymbol = picked.occSymbol;
+          quantity = contracts;
+          entryUnitPrice = picked.premium;
+          tradeType = "option";
+          orderType = "limit";
+          limitPrice = round2(picked.premium * 1.12);
+          openedListedOption = true;
+        }
       }
     }
 
@@ -941,6 +1013,15 @@ export function getMarketData(): { stocks: PriceData[]; crypto: PriceData[] } {
   return {
     stocks: WATCHLIST_STOCKS.map(s => cachedStockData[s]).filter(Boolean),
     crypto: CRYPTO_SYMBOLS.map(s => cachedCryptoData[s]).filter(Boolean),
+  };
+}
+
+export function getWatchlistConfig() {
+  return {
+    stocks: [...WATCHLIST_STOCKS],
+    crypto: [...CRYPTO_SYMBOLS],
+    optionsEnabled: OPTIONS_TRADING_ENABLED,
+    preferListedOptions: PREFER_LISTED_OPTIONS,
   };
 }
 

@@ -4,7 +4,7 @@ import { z } from "zod";
 import { storage } from "./storage";
 import {
   startTradingEngine, stopTradingEngine, getMarketData, getSymbolPrice,
-  getAlpacaPositions, getAlpacaAccount, getAlpacaClock, syncAlpacaState,
+  getAlpacaPositions, getAlpacaAccount, getAlpacaClock, getWatchlistConfig, syncAlpacaState,
 } from "./trading-engine";
 import * as alpaca from "./alpaca-client";
 
@@ -93,6 +93,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     ]);
 
     const marketData = getMarketData();
+    const watchlists = getWatchlistConfig();
     const alpacaPositions = getAlpacaPositions();
     const alpacaAccount = getAlpacaAccount();
     const clock = getAlpacaClock();
@@ -154,6 +155,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       portfolioValue: parseFloat(alpacaAccount.portfolio_value),
       longMarketValue: parseFloat(alpacaAccount.long_market_value),
       optionsBuyingPower: parseFloat(alpacaAccount.options_buying_power),
+      optionsApprovedLevel: parseInt(String(alpacaAccount.options_approved_level ?? "0"), 10),
       patternDayTrader: alpacaAccount.pattern_day_trader,
       tradingBlocked: alpacaAccount.trading_blocked,
     } : null;
@@ -173,6 +175,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       signals,
       equityCurve: equityCurve.slice(-100),
       marketData,
+      watchlists,
       isMarketOpen: clock?.is_open ?? false,
       nextOpen: clock?.next_open ?? null,
       nextClose: clock?.next_close ?? null,

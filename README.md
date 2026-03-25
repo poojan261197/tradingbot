@@ -35,6 +35,11 @@ Copy `.env.example` to `.env` and adjust:
 | `STORAGE=memory` | Optional. Use in-memory storage only (no SQLite file); data lost on restart. |
 | `PORT` | HTTP port (default `5000`). |
 | `HOST` | Bind address. On Windows the default is `127.0.0.1`; set `HOST=0.0.0.0` for LAN access if your OS allows it. |
+| `WATCHLIST_STOCKS` | Optional comma-separated stock/ETF watchlist. Defaults to a broader multi-symbol basket in code. |
+| `WATCHLIST_CRYPTO` | Optional comma-separated crypto pairs watchlist. Defaults to major USD pairs in code. |
+| `OPTIONS_TRADING` | Optional. `true` by default. Set `0` or `false` to disable listed options routing. |
+| `OPTIONS_MAX_CONTRACTS` | Optional cap for listed option contracts per trade (default `5`, max `10`). |
+| `OPTIONS_MAX_DTE` | Optional max days-to-expiration when scanning option chains (default `60`). |
 
 **Alpaca keys — two options:**
 
@@ -60,6 +65,8 @@ Paper trading keys: Alpaca dashboard → **Paper Trading** → **API Keys**.
 
 - **Alpaca paper trading** — account, positions, orders, market data (stocks, crypto, options data where enabled).
 - **Multiple strategies** — momentum, sentiment proxy, mean reversion, options-oriented signals.
+- **Expanded watchlists** — larger default baskets for stocks, ETFs, and crypto pairs, configurable from `.env`.
+- **Visible options readiness** — dashboard shows whether the options engine is enabled and whether the Alpaca account is approved.
 - **Reward / weighting** — strategy weights adjust from trade outcomes.
 - **Dashboard** — portfolio, positions, bot trades, market, signals, agent metrics, **Admin** (API keys).
 

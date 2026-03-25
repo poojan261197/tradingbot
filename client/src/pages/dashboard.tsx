@@ -37,6 +37,7 @@ interface DashboardData {
     portfolioValue: number;
     longMarketValue: number;
     optionsBuyingPower: number;
+    optionsApprovedLevel: number;
     patternDayTrader: boolean;
     tradingBlocked: boolean;
   } | null;
@@ -96,6 +97,12 @@ interface DashboardData {
       rsi: number;
     }>;
   };
+  watchlists: {
+    stocks: string[];
+    crypto: string[];
+    optionsEnabled: boolean;
+    preferListedOptions: boolean;
+  };
   isMarketOpen: boolean;
   nextOpen: string | null;
   nextClose: string | null;
@@ -154,6 +161,11 @@ function formatShortTime(ts: string): string {
   if (!ts) return "";
   const d = new Date(ts);
   return d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+}
+
+function formatWatchlistPreview(symbols: string[], max = 8): string {
+  if (symbols.length <= max) return symbols.join(", ");
+  return `${symbols.slice(0, max).join(", ")} +${symbols.length - max} more`;
 }
 
 const STRATEGY_COLORS: Record<string, string> = {
@@ -311,6 +323,8 @@ export default function Dashboard() {
   const dailyPnlPct = accountData && accountData.lastEquity > 0
     ? (dailyPnl / accountData.lastEquity) * 100
     : 0;
+  const optionsApprovedLevel = accountData?.optionsApprovedLevel ?? 0;
+  const optionsReady = data.watchlists.optionsEnabled && optionsApprovedLevel >= 1;
 
   // Only Alpaca `us_option` (and matching bot rows) — not the "options" *strategy* on stocks.
   const optionPositions = positions.filter((p) => p.type === "option");
@@ -398,6 +412,56 @@ export default function Dashboard() {
 
         {/* Charts Row */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <Card className="border-border/50 lg:col-span-3">
+            <CardHeader className="py-3 px-4">
+              <CardTitle className="text-sm font-medium">Trading Universe</CardTitle>
+              <p className="text-[11px] text-muted-foreground">
+                Expanded watchlists plus options readiness for the current Alpaca account.
+              </p>
+            </CardHeader>
+            <CardContent className="px-4 pb-4 pt-0">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="rounded-lg border border-border/50 bg-muted/10 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] uppercase tracking-wider text-muted-foreground">Stocks</span>
+                    <Badge variant="outline" className="text-[10px]">{data.watchlists.stocks.length} symbols</Badge>
+                  </div>
+                  <p className="mt-2 text-sm font-medium">{formatWatchlistPreview(data.watchlists.stocks)}</p>
+                </div>
+                <div className="rounded-lg border border-border/50 bg-muted/10 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] uppercase tracking-wider text-muted-foreground">Crypto</span>
+                    <Badge variant="outline" className="text-[10px]">{data.watchlists.crypto.length} pairs</Badge>
+                  </div>
+                  <p className="mt-2 text-sm font-medium">{formatWatchlistPreview(data.watchlists.crypto)}</p>
+                </div>
+                <div className="rounded-lg border border-border/50 bg-muted/10 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] uppercase tracking-wider text-muted-foreground">Options Engine</span>
+                    <Badge
+                      variant="outline"
+                      className={`text-[10px] ${optionsReady ? "border-green-500/30 text-green-500" : "border-amber-500/30 text-amber-600"}`}
+                    >
+                      {optionsReady ? "Enabled" : "Needs approval"}
+                    </Badge>
+                  </div>
+                  <p className="mt-2 text-sm font-medium">
+                    {data.watchlists.optionsEnabled
+                      ? `Approval level ${optionsApprovedLevel} on ${data.watchlists.stocks.length} stock symbols`
+                      : "Disabled by OPTIONS_TRADING"}
+                  </p>
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    {data.watchlists.optionsEnabled
+                      ? data.watchlists.preferListedOptions
+                        ? "Directional stock signals now prefer listed calls and puts when Alpaca approval is available."
+                        : "Only the dedicated options strategy will route into listed option contracts."
+                      : "Set OPTIONS_TRADING=true to let the engine route options entries."}
+                  </p>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
           <Card className="lg:col-span-2 border-border/50" data-testid="equity-chart">
             <CardHeader className="py-3 px-4">
               <div className="flex items-center justify-between">
@@ -561,11 +625,17 @@ export default function Dashboard() {
             <Card className="border-border/50">
               <CardHeader className="py-3 px-4">
                 <CardTitle className="text-sm font-medium">Options Positions</CardTitle>
+                <p className="text-[11px] text-muted-foreground font-normal">
+                  Engine: {data.watchlists.optionsEnabled ? "enabled" : "disabled"} · Alpaca approval level: {optionsApprovedLevel}
+                </p>
               </CardHeader>
               <CardContent className="p-0">
                 {optionPositions.length === 0 ? (
                   <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                     <p className="text-sm">No options positions</p>
+                    <p className="mt-1 px-4 text-center text-xs opacity-70">
+                      Watching {data.watchlists.stocks.length} stock symbols for options setups: {formatWatchlistPreview(data.watchlists.stocks, 10)}
+                    </p>
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
@@ -703,72 +773,82 @@ export default function Dashboard() {
               <Card className="border-border/50">
                 <CardHeader className="py-3 px-4">
                   <CardTitle className="text-sm font-medium">US Stocks (Live)</CardTitle>
+                  <p className="text-[11px] text-muted-foreground font-normal">
+                    Watching {data.watchlists.stocks.length} symbols
+                  </p>
                 </CardHeader>
                 <CardContent className="p-0">
-                  <table className="w-full text-xs">
-                    <thead>
-                      <tr className="border-b border-border/50">
-                        <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
-                        <th className="text-right p-3 text-muted-foreground font-medium">Price</th>
-                        <th className="text-right p-3 text-muted-foreground font-medium">Change</th>
-                        <th className="text-right p-3 text-muted-foreground font-medium">RSI</th>
-                        <th className="text-right p-3 text-muted-foreground font-medium">Vol</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {marketData.stocks.map((stock) => (
-                        <tr key={stock.symbol} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
-                          <td className="p-3 font-medium">{stock.symbol}</td>
-                          <td className="p-3 text-right tabular-nums">{formatCurrency(stock.price)}</td>
-                          <td className={`p-3 text-right tabular-nums ${stock.changePct >= 0 ? "text-profit" : "text-loss"}`}>
-                            <span className="flex items-center justify-end gap-0.5">
-                              {stock.changePct >= 0 ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
-                              {formatPct(stock.changePct)}
-                            </span>
-                          </td>
-                          <td className="p-3 text-right">
-                            <span className={`tabular-nums ${stock.rsi > 70 ? "text-loss" : stock.rsi < 30 ? "text-profit" : "text-muted-foreground"}`}>
-                              {stock.rsi.toFixed(0)}
-                            </span>
-                          </td>
-                          <td className="p-3 text-right tabular-nums text-muted-foreground">{(stock.volume / 1000000).toFixed(1)}M</td>
+                  <div className="max-h-[460px] overflow-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-border/50">
+                          <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Price</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Change</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">RSI</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Vol</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {marketData.stocks.map((stock) => (
+                          <tr key={stock.symbol} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
+                            <td className="p-3 font-medium">{stock.symbol}</td>
+                            <td className="p-3 text-right tabular-nums">{formatCurrency(stock.price)}</td>
+                            <td className={`p-3 text-right tabular-nums ${stock.changePct >= 0 ? "text-profit" : "text-loss"}`}>
+                              <span className="flex items-center justify-end gap-0.5">
+                                {stock.changePct >= 0 ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
+                                {formatPct(stock.changePct)}
+                              </span>
+                            </td>
+                            <td className="p-3 text-right">
+                              <span className={`tabular-nums ${stock.rsi > 70 ? "text-loss" : stock.rsi < 30 ? "text-profit" : "text-muted-foreground"}`}>
+                                {stock.rsi.toFixed(0)}
+                              </span>
+                            </td>
+                            <td className="p-3 text-right tabular-nums text-muted-foreground">{(stock.volume / 1000000).toFixed(1)}M</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </CardContent>
               </Card>
 
               <Card className="border-border/50">
                 <CardHeader className="py-3 px-4">
                   <CardTitle className="text-sm font-medium">Crypto (24/7)</CardTitle>
+                  <p className="text-[11px] text-muted-foreground font-normal">
+                    Watching {data.watchlists.crypto.length} pairs
+                  </p>
                 </CardHeader>
                 <CardContent className="p-0">
-                  <table className="w-full text-xs">
-                    <thead>
-                      <tr className="border-b border-border/50">
-                        <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
-                        <th className="text-right p-3 text-muted-foreground font-medium">Price</th>
-                        <th className="text-right p-3 text-muted-foreground font-medium">Change</th>
-                        <th className="text-right p-3 text-muted-foreground font-medium">RSI</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {marketData.crypto.map((coin) => (
-                        <tr key={coin.symbol} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
-                          <td className="p-3 font-medium">{coin.symbol}</td>
-                          <td className="p-3 text-right tabular-nums">{formatCurrency(coin.price)}</td>
-                          <td className={`p-3 text-right tabular-nums ${coin.changePct >= 0 ? "text-profit" : "text-loss"}`}>
-                            <span className="flex items-center justify-end gap-0.5">
-                              {coin.changePct >= 0 ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
-                              {formatPct(coin.changePct)}
-                            </span>
-                          </td>
-                          <td className="p-3 text-right tabular-nums text-muted-foreground">{coin.rsi.toFixed(0)}</td>
+                  <div className="max-h-[460px] overflow-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-border/50">
+                          <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Price</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Change</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">RSI</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {marketData.crypto.map((coin) => (
+                          <tr key={coin.symbol} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
+                            <td className="p-3 font-medium">{coin.symbol}</td>
+                            <td className="p-3 text-right tabular-nums">{formatCurrency(coin.price)}</td>
+                            <td className={`p-3 text-right tabular-nums ${coin.changePct >= 0 ? "text-profit" : "text-loss"}`}>
+                              <span className="flex items-center justify-end gap-0.5">
+                                {coin.changePct >= 0 ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
+                                {formatPct(coin.changePct)}
+                              </span>
+                            </td>
+                            <td className="p-3 text-right tabular-nums text-muted-foreground">{coin.rsi.toFixed(0)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </CardContent>
               </Card>
             </div>

@@ -45,6 +45,7 @@ export async function pickClosestAtmOption(
   underlying: string,
   spot: number,
   right: "call" | "put",
+  maxCostPerContract?: number,
 ): Promise<PickedOption | null> {
   if (spot <= 0) return null;
 
@@ -88,8 +89,13 @@ export async function pickClosestAtmOption(
 
   if (candidates.length === 0) return null;
 
-  const minExpMs = Math.min(...candidates.map((c) => c.exp.getTime()));
-  const atNearestExp = candidates.filter((c) => c.exp.getTime() === minExpMs);
+  const affordable = maxCostPerContract && maxCostPerContract > 0
+    ? candidates.filter((c) => c.premium * 100 <= maxCostPerContract)
+    : candidates;
+  const pool = affordable.length > 0 ? affordable : candidates;
+
+  const minExpMs = Math.min(...pool.map((c) => c.exp.getTime()));
+  const atNearestExp = pool.filter((c) => c.exp.getTime() === minExpMs);
 
   let best = atNearestExp[0]!;
   let bestDist = Math.abs(best.strike - spot);
