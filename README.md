@@ -35,11 +35,20 @@ Copy `.env.example` to `.env` and adjust:
 | `STORAGE=memory` | Optional. Use in-memory storage only (no SQLite file); data lost on restart. |
 | `PORT` | HTTP port (default `5000`). |
 | `HOST` | Bind address. On Windows the default is `127.0.0.1`; set `HOST=0.0.0.0` for LAN access if your OS allows it. |
-| `WATCHLIST_STOCKS` | Optional comma-separated stock/ETF watchlist. Defaults to a broader multi-symbol basket in code. |
-| `WATCHLIST_CRYPTO` | Optional comma-separated crypto pairs watchlist. Defaults to major USD pairs in code. |
-| `OPTIONS_TRADING` | Optional. `true` by default. Set `0` or `false` to disable listed options routing. |
-| `OPTIONS_MAX_CONTRACTS` | Optional cap for listed option contracts per trade (default `5`, max `10`). |
-| `OPTIONS_MAX_DTE` | Optional max days-to-expiration when scanning option chains (default `60`). |
+
+### Real-time market data (WebSocket)
+
+The server opens **two** connections (stocks + crypto), which matches Alpaca’s “one session per stream endpoint” rule — do not run a second copy of this app with the same API keys or you may see **406 connection limit exceeded**.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `ALPACA_WS_ENABLED` | `1` | Set `0` to disable streaming and use REST snapshots only. |
+| `ALPACA_STOCK_STREAM_FEED` | `iex` | Stock stream path segment: `iex`, `sip`, or `delayed_sip` (must match your Alpaca data subscription). |
+| `ALPACA_DATA_STREAM_USE_SANDBOX` | unset | Set `true` to use `stream.data.sandbox.alpaca.markets` instead of production stream hosts. |
+| `ALPACA_WS_HEALTH_MAX_AGE_MS` | `90000` | If no stock (or crypto) stream data arrives within this window, REST snapshots are used again. |
+| `ALPACA_REST_TTL_STREAMING_MS` | `60000` | When both streams are healthy, minimum gap between **REST** snapshot calls (reduces HTTP rate usage). |
+
+Subscriptions are **explicit symbols** only (watchlist stocks + `BTC/USD`) — no `*` wildcards — to avoid **405 symbol limit exceeded**. Options and news use other stream URLs and tiers; they are not wired here.
 
 **Alpaca keys — two options:**
 
@@ -65,8 +74,6 @@ Paper trading keys: Alpaca dashboard → **Paper Trading** → **API Keys**.
 
 - **Alpaca paper trading** — account, positions, orders, market data (stocks, crypto, options data where enabled).
 - **Multiple strategies** — momentum, sentiment proxy, mean reversion, options-oriented signals.
-- **Expanded watchlists** — larger default baskets for stocks, ETFs, and crypto pairs, configurable from `.env`.
-- **Visible options readiness** — dashboard shows whether the options engine is enabled and whether the Alpaca account is approved.
 - **Reward / weighting** — strategy weights adjust from trade outcomes.
 - **Dashboard** — portfolio, positions, bot trades, market, signals, agent metrics, **Admin** (API keys).
 
@@ -77,7 +84,7 @@ Paper trading keys: Alpaca dashboard → **Paper Trading** → **API Keys**.
 ```
 trading-agent/
 ├── client/src/          # React app (dashboard, TanStack Query)
-├── server/              # Express API, trading engine, Alpaca client, SQLite storage
+├── server/              # Express API, trading engine, Alpaca REST + WebSocket streams, SQLite
 ├── shared/schema.ts     # Drizzle schema (SQLite tables + Zod types)
 ├── data/                # Local SQLite file (default); only .gitkeep is tracked
 ├── drizzle.config.ts    # Drizzle Kit → SQLite

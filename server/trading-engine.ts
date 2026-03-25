@@ -1,85 +1,19 @@
 import { storage } from "./storage";
 import type { Trade, InsertTrade, InsertSignal } from "@shared/schema";
 import * as alpaca from "./alpaca-client";
+import * as alpacaMarketStream from "./alpaca-market-stream";
 import { pickClosestAtmOption } from "./options-picker";
 
 // ============================================================
 // CONFIGURATION
 // ============================================================
-const DEFAULT_WATCHLIST_STOCKS = [
-  "AAPL",
-  "MSFT",
-  "NVDA",
-  "AMD",
-  "TSLA",
-  "AMZN",
-  "GOOGL",
-  "META",
-  "NFLX",
-  "SPY",
-  "QQQ",
-  "IWM",
-  "DIA",
-  "SMH",
-  "SOXL",
-  "PLTR",
-  "COIN",
-  "MSTR",
-  "AVGO",
-  "UBER",
-];
-const DEFAULT_CRYPTO_SYMBOLS = [
-  "BTC/USD",
-  "ETH/USD",
-  "SOL/USD",
-  "LTC/USD",
-  "BCH/USD",
-  "DOGE/USD",
-  "LINK/USD",
-];
-
-function parseWatchSymbols(
-  raw: string | undefined,
-  fallback: string[],
-  assetClass: "stock" | "crypto",
-): string[] {
-  const source = raw?.trim() ? raw.split(",") : fallback;
-  const normalized = source
-    .map((sym) => sym.trim().toUpperCase())
-    .map((sym) => {
-      if (assetClass === "crypto") {
-        const compact = sym.replace(/\s+/g, "");
-        if (!compact.includes("/") && compact.endsWith("USD") && compact.length > 3) {
-          return `${compact.slice(0, -3)}/USD`;
-        }
-        return compact;
-      }
-      return sym.replace(/[^A-Z.]/g, "");
-    })
-    .filter(Boolean);
-
-  return Array.from(new Set(normalized));
-}
-
-const WATCHLIST_STOCKS = parseWatchSymbols(
-  process.env.WATCHLIST_STOCKS,
-  DEFAULT_WATCHLIST_STOCKS,
-  "stock",
-);
-const CRYPTO_SYMBOLS = parseWatchSymbols(
-  process.env.WATCHLIST_CRYPTO || process.env.CRYPTO_SYMBOLS,
-  DEFAULT_CRYPTO_SYMBOLS,
-  "crypto",
-);
+const WATCHLIST_STOCKS = ["AAPL", "NVDA", "TSLA", "MSFT", "AMZN", "GOOGL", "META", "AMD", "NFLX", "SPY"];
+const CRYPTO_SYMBOLS = ["BTC/USD"];
 const MAX_POSITION_SIZE = 0.05; // 5% of buying power per trade
 const STOP_LOSS_PCT = 0.03; // 3% stop loss
 const TAKE_PROFIT_PCT = 0.06; // 6% take profit (2:1 reward/risk)
 const MAX_OPEN_TRADES = 5; // max positions opened by the bot
 const OPTION_MULTIPLIER = 100; // shares per contract
-const OPTIONS_TRADING_ENABLED =
-  process.env.OPTIONS_TRADING !== "0" && process.env.OPTIONS_TRADING !== "false";
-const PREFER_LISTED_OPTIONS =
-  process.env.PREFER_LISTED_OPTIONS !== "0" && process.env.PREFER_LISTED_OPTIONS !== "false";
 const MAX_OPTION_CONTRACTS = Math.min(
   10,
   Math.max(1, parseInt(process.env.OPTIONS_MAX_CONTRACTS || "5", 10)),
@@ -121,8 +55,18 @@ export interface PriceData {
 // Cache for price data (refresh every cycle)
 let cachedStockData: Record<string, PriceData> = {};
 let cachedCryptoData: Record<string, PriceData> = {};
+/** Last successful REST snapshot fetch (stocks and/or crypto — same throttle bucket for simplicity). */
 let lastPriceFetch = 0;
-const PRICE_CACHE_TTL = 15000; // 15 seconds
+const PRICE_CACHE_TTL = 15000; // REST fallback minimum spacing when WebSocket is unhealthy / incomplete
+/** When both stock + crypto streams are healthy with prices, poll REST less often (rate limits). */
+const REST_BACKOFF_WHEN_WS_MS = Math.min(
+  300_000,
+  Math.max(30_000, parseInt(process.env.ALPACA_REST_TTL_STREAMING_MS || "60000", 10)),
+);
+const WS_HEALTH_MAX_AGE_MS = Math.min(
+  300_000,
+  Math.max(25_000, parseInt(process.env.ALPACA_WS_HEALTH_MAX_AGE_MS || "90000", 10)),
+);
 
 // Historical bar cache for indicators
 let historicalBars: Record<string, number[]> = {};
@@ -147,6 +91,108 @@ async function refreshOpenOptionMarks(): Promise<void> {
     cachedOptionMarks = next;
   } catch (e) {
     console.error("[options] contract snapshot refresh failed:", e);
+  }
+}
+
+function midFromTick(tick: alpacaMarketStream.StreamTick): number | undefined {
+  if (tick.price != null && tick.price > 0) return tick.price;
+  const { bid, ask } = tick;
+  if (bid != null && ask != null && bid > 0 && ask > 0) return (bid + ask) / 2;
+  return undefined;
+}
+
+function applyStreamTickToStock(sym: string, tick: alpacaMarketStream.StreamTick): void {
+  const mid = midFromTick(tick);
+  if (mid == null || mid <= 0) return;
+
+  if (!historicalBars[sym]) historicalBars[sym] = [];
+  const histArr = historicalBars[sym];
+  const last = histArr[histArr.length - 1];
+  if (last == null || Math.abs(mid - last) > 1e-9) {
+    histArr.push(mid);
+    if (histArr.length > 100) histArr.shift();
+  }
+
+  const hist = historicalBars[sym];
+  const prev = cachedStockData[sym];
+  const prevClose = prev?.prevClose ?? mid;
+  const change = mid - prevClose;
+  const changePct = prevClose > 0 ? (change / prevClose) * 100 : 0;
+  const bid = tick.bid != null && tick.bid > 0 ? tick.bid : (prev?.bid ?? 0);
+  const ask = tick.ask != null && tick.ask > 0 ? tick.ask : (prev?.ask ?? 0);
+
+  cachedStockData[sym] = {
+    symbol: sym,
+    price: round2(mid),
+    change: round2(change),
+    changePct: round2(changePct),
+    volume: prev?.volume ?? 0,
+    high: Math.max(prev?.high ?? mid, mid),
+    low: prev?.low != null ? Math.min(prev.low, mid) : mid,
+    open: prev?.open ?? mid,
+    prevClose: round2(prevClose),
+    rsi: round2(calculateRSI(hist)),
+    macd: round2(calculateMACD(hist).macd),
+    macdSignal: round2(calculateMACD(hist).signal),
+    sma20: round2(calculateSMA(hist, 20)),
+    sma50: round2(calculateSMA(hist, 50)),
+    bollingerUpper: round2(calculateBollinger(hist, 20).upper),
+    bollingerLower: round2(calculateBollinger(hist, 20).lower),
+    atr: round2(calculateATR(hist)),
+    bid: round2(bid),
+    ask: round2(ask),
+  };
+}
+
+function applyStreamTickToCrypto(sym: string, tick: alpacaMarketStream.StreamTick): void {
+  const mid = midFromTick(tick);
+  if (mid == null || mid <= 0) return;
+
+  if (!historicalBars[sym]) historicalBars[sym] = [];
+  const histArr = historicalBars[sym];
+  const last = histArr[histArr.length - 1];
+  if (last == null || Math.abs(mid - last) > 1e-9) {
+    histArr.push(mid);
+    if (histArr.length > 100) histArr.shift();
+  }
+
+  const hist = historicalBars[sym];
+  const prev = cachedCryptoData[sym];
+  const prevClose = prev?.prevClose ?? mid;
+  const change = mid - prevClose;
+  const changePct = prevClose > 0 ? (change / prevClose) * 100 : 0;
+  const bid = tick.bid != null && tick.bid > 0 ? tick.bid : (prev?.bid ?? 0);
+  const ask = tick.ask != null && tick.ask > 0 ? tick.ask : (prev?.ask ?? 0);
+
+  cachedCryptoData[sym] = {
+    symbol: sym,
+    price: round2(mid),
+    change: round2(change),
+    changePct: round2(changePct),
+    volume: prev?.volume ?? 0,
+    high: Math.max(prev?.high ?? mid, mid),
+    low: prev?.low != null ? Math.min(prev.low, mid) : mid,
+    open: prev?.open ?? mid,
+    prevClose: round2(prevClose),
+    rsi: round2(calculateRSI(hist)),
+    macd: round2(calculateMACD(hist).macd),
+    macdSignal: round2(calculateMACD(hist).signal),
+    sma20: round2(calculateSMA(hist, 20)),
+    sma50: round2(calculateSMA(hist, 50)),
+    bollingerUpper: round2(calculateBollinger(hist, 20).upper),
+    bollingerLower: round2(calculateBollinger(hist, 20).lower),
+    atr: round2(calculateATR(hist)),
+    bid: round2(bid),
+    ask: round2(ask),
+  };
+}
+
+function mergeAlpacaWebSocketTicks(): void {
+  for (const [sym, tick] of Object.entries(alpacaMarketStream.getStockTicks())) {
+    applyStreamTickToStock(sym, tick);
+  }
+  for (const [sym, tick] of Object.entries(alpacaMarketStream.getCryptoTicks())) {
+    applyStreamTickToCrypto(sym, tick);
   }
 }
 
@@ -175,82 +221,99 @@ function syntheticPriceFromMark(symbol: string, mark: number): PriceData {
 }
 
 async function fetchAndCachePrices(): Promise<void> {
+  mergeAlpacaWebSocketTicks();
+
+  const stockWsOk = alpacaMarketStream.isStockStreamHealthy(WS_HEALTH_MAX_AGE_MS);
+  const cryptoWsOk = alpacaMarketStream.isCryptoStreamHealthy(WS_HEALTH_MAX_AGE_MS);
+  const stocksHavePrices = WATCHLIST_STOCKS.every((s) => (cachedStockData[s]?.price ?? 0) > 0);
+  const cryptosHavePrices = CRYPTO_SYMBOLS.every((s) => (cachedCryptoData[s]?.price ?? 0) > 0);
+
+  const needStockRest = !stockWsOk || !stocksHavePrices;
+  const needCryptoRest = !cryptoWsOk || !cryptosHavePrices;
   const now = Date.now();
+
+  if (!needStockRest && !needCryptoRest) {
+    if (now - lastPriceFetch < REST_BACKOFF_WHEN_WS_MS) return;
+    lastPriceFetch = now;
+    return;
+  }
+
   if (now - lastPriceFetch < PRICE_CACHE_TTL) return;
   lastPriceFetch = now;
 
   try {
-    // Fetch stock snapshots
-    const stockSnaps = await alpaca.getStockSnapshots(WATCHLIST_STOCKS);
-    for (const [sym, snap] of Object.entries(stockSnaps)) {
-      const price = snap.latestTrade?.p || snap.dailyBar?.c || 0;
-      const prevClose = snap.prevDailyBar?.c || snap.dailyBar?.o || price;
-      const change = price - prevClose;
-      const changePct = prevClose > 0 ? (change / prevClose) * 100 : 0;
+    if (needStockRest) {
+      const stockSnaps = await alpaca.getStockSnapshots(WATCHLIST_STOCKS);
+      for (const [sym, snap] of Object.entries(stockSnaps)) {
+        const price = snap.latestTrade?.p || snap.dailyBar?.c || 0;
+        const prevClose = snap.prevDailyBar?.c || snap.dailyBar?.o || price;
+        const change = price - prevClose;
+        const changePct = prevClose > 0 ? (change / prevClose) * 100 : 0;
 
-      // Update historical for indicators
-      if (!historicalBars[sym]) historicalBars[sym] = [];
-      historicalBars[sym].push(price);
-      if (historicalBars[sym].length > 100) historicalBars[sym].shift();
+        if (!historicalBars[sym]) historicalBars[sym] = [];
+        historicalBars[sym].push(price);
+        if (historicalBars[sym].length > 100) historicalBars[sym].shift();
 
-      const hist = historicalBars[sym];
-      cachedStockData[sym] = {
-        symbol: sym,
-        price: round2(price),
-        change: round2(change),
-        changePct: round2(changePct),
-        volume: snap.dailyBar?.v || 0,
-        high: snap.dailyBar?.h || price,
-        low: snap.dailyBar?.l || price,
-        open: snap.dailyBar?.o || price,
-        prevClose: round2(prevClose),
-        rsi: round2(calculateRSI(hist)),
-        macd: round2(calculateMACD(hist).macd),
-        macdSignal: round2(calculateMACD(hist).signal),
-        sma20: round2(calculateSMA(hist, 20)),
-        sma50: round2(calculateSMA(hist, 50)),
-        bollingerUpper: round2(calculateBollinger(hist, 20).upper),
-        bollingerLower: round2(calculateBollinger(hist, 20).lower),
-        atr: round2(calculateATR(hist)),
-        bid: snap.latestQuote?.bp || 0,
-        ask: snap.latestQuote?.ap || 0,
-      };
+        const hist = historicalBars[sym];
+        cachedStockData[sym] = {
+          symbol: sym,
+          price: round2(price),
+          change: round2(change),
+          changePct: round2(changePct),
+          volume: snap.dailyBar?.v || 0,
+          high: snap.dailyBar?.h || price,
+          low: snap.dailyBar?.l || price,
+          open: snap.dailyBar?.o || price,
+          prevClose: round2(prevClose),
+          rsi: round2(calculateRSI(hist)),
+          macd: round2(calculateMACD(hist).macd),
+          macdSignal: round2(calculateMACD(hist).signal),
+          sma20: round2(calculateSMA(hist, 20)),
+          sma50: round2(calculateSMA(hist, 50)),
+          bollingerUpper: round2(calculateBollinger(hist, 20).upper),
+          bollingerLower: round2(calculateBollinger(hist, 20).lower),
+          atr: round2(calculateATR(hist)),
+          bid: snap.latestQuote?.bp || 0,
+          ask: snap.latestQuote?.ap || 0,
+        };
+      }
     }
 
-    // Fetch crypto snapshots
-    const cryptoSnaps = await alpaca.getCryptoSnapshots(CRYPTO_SYMBOLS);
-    for (const [sym, snap] of Object.entries(cryptoSnaps)) {
-      const price = snap.latestTrade?.p || snap.dailyBar?.c || 0;
-      const prevClose = snap.dailyBar?.o || price;
-      const change = price - prevClose;
-      const changePct = prevClose > 0 ? (change / prevClose) * 100 : 0;
+    if (needCryptoRest) {
+      const cryptoSnaps = await alpaca.getCryptoSnapshots(CRYPTO_SYMBOLS);
+      for (const [sym, snap] of Object.entries(cryptoSnaps)) {
+        const price = snap.latestTrade?.p || snap.dailyBar?.c || 0;
+        const prevClose = snap.dailyBar?.o || price;
+        const change = price - prevClose;
+        const changePct = prevClose > 0 ? (change / prevClose) * 100 : 0;
 
-      if (!historicalBars[sym]) historicalBars[sym] = [];
-      historicalBars[sym].push(price);
-      if (historicalBars[sym].length > 100) historicalBars[sym].shift();
+        if (!historicalBars[sym]) historicalBars[sym] = [];
+        historicalBars[sym].push(price);
+        if (historicalBars[sym].length > 100) historicalBars[sym].shift();
 
-      const hist = historicalBars[sym];
-      cachedCryptoData[sym] = {
-        symbol: sym,
-        price: round2(price),
-        change: round2(change),
-        changePct: round2(changePct),
-        volume: snap.dailyBar?.v || 0,
-        high: snap.dailyBar?.h || price,
-        low: snap.dailyBar?.l || price,
-        open: snap.dailyBar?.o || price,
-        prevClose: round2(prevClose),
-        rsi: round2(calculateRSI(hist)),
-        macd: round2(calculateMACD(hist).macd),
-        macdSignal: round2(calculateMACD(hist).signal),
-        sma20: round2(calculateSMA(hist, 20)),
-        sma50: round2(calculateSMA(hist, 50)),
-        bollingerUpper: round2(calculateBollinger(hist, 20).upper),
-        bollingerLower: round2(calculateBollinger(hist, 20).lower),
-        atr: round2(calculateATR(hist)),
-        bid: snap.latestQuote?.bp || 0,
-        ask: snap.latestQuote?.ap || 0,
-      };
+        const hist = historicalBars[sym];
+        cachedCryptoData[sym] = {
+          symbol: sym,
+          price: round2(price),
+          change: round2(change),
+          changePct: round2(changePct),
+          volume: snap.dailyBar?.v || 0,
+          high: snap.dailyBar?.h || price,
+          low: snap.dailyBar?.l || price,
+          open: snap.dailyBar?.o || price,
+          prevClose: round2(prevClose),
+          rsi: round2(calculateRSI(hist)),
+          macd: round2(calculateMACD(hist).macd),
+          macdSignal: round2(calculateMACD(hist).signal),
+          sma20: round2(calculateSMA(hist, 20)),
+          sma50: round2(calculateSMA(hist, 50)),
+          bollingerUpper: round2(calculateBollinger(hist, 20).upper),
+          bollingerLower: round2(calculateBollinger(hist, 20).lower),
+          atr: round2(calculateATR(hist)),
+          bid: snap.latestQuote?.bp || 0,
+          ask: snap.latestQuote?.ap || 0,
+        };
+      }
     }
   } catch (err) {
     console.error("Error fetching prices:", err);
@@ -276,20 +339,6 @@ async function seedHistoricalBars(): Promise<void> {
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
-}
-
-function normalizeBrokerSymbol(symbol: string): string {
-  return symbol.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
-}
-
-function findMatchingPosition(
-  symbol: string,
-  alpacaPositions: alpaca.AlpacaPosition[],
-): alpaca.AlpacaPosition | undefined {
-  return alpacaPositions.find((p) => {
-    if (p.symbol === symbol) return true;
-    return normalizeBrokerSymbol(p.symbol) === normalizeBrokerSymbol(symbol);
-  });
 }
 
 // ============================================================
@@ -519,9 +568,11 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
     const side = signal.direction === "bullish" ? "buy" : "sell";
     const isCrypto = signal.symbol.includes("/");
 
-    const shouldRouteToListedOptions =
-      OPTIONS_TRADING_ENABLED &&
-      (signal.strategy === "options" || PREFER_LISTED_OPTIONS) &&
+    const optionsEnvOn =
+      process.env.OPTIONS_TRADING !== "0" && process.env.OPTIONS_TRADING !== "false";
+    const tryListedOptions =
+      optionsEnvOn &&
+      signal.strategy === "options" &&
       !isCrypto &&
       WATCHLIST_STOCKS.includes(signal.symbol);
 
@@ -533,7 +584,7 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
     let limitPrice: number | undefined = undefined;
     let openedListedOption = false;
 
-    if (shouldRouteToListedOptions) {
+    if (tryListedOptions) {
       const level = parseInt(String(account.options_approved_level ?? "0"), 10);
       if (level < 1) {
         console.warn(
@@ -541,33 +592,26 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
         );
       } else {
         const right = signal.direction === "bullish" ? "call" : "put";
-        const picked = await pickClosestAtmOption(
-          signal.symbol,
-          priceData.price,
-          right,
-          maxBudget,
-        );
+        const picked = await pickClosestAtmOption(signal.symbol, priceData.price, right);
         if (!picked) {
-          console.warn(
-            `[TRADE] No listed option contract for ${signal.symbol} within ~$${round2(maxBudget)} budget; using stock`,
-          );
-        } else {
-          const costPerContract = picked.premium * OPTION_MULTIPLIER;
-          if (costPerContract <= 0 || costPerContract > buyingPower * 0.5) return null;
-          const contracts = Math.max(
-            1,
-            Math.min(MAX_OPTION_CONTRACTS, Math.floor(maxBudget / costPerContract)),
-          );
-          if (contracts * costPerContract > buyingPower * 0.5) return null;
-
-          orderSymbol = picked.occSymbol;
-          quantity = contracts;
-          entryUnitPrice = picked.premium;
-          tradeType = "option";
-          orderType = "limit";
-          limitPrice = round2(picked.premium * 1.12);
-          openedListedOption = true;
+          console.warn(`[TRADE] No listed option contract for ${signal.symbol}; skip`);
+          return null;
         }
+        const costPerContract = picked.premium * OPTION_MULTIPLIER;
+        if (costPerContract <= 0 || costPerContract > buyingPower * 0.5) return null;
+        const contracts = Math.max(
+          1,
+          Math.min(MAX_OPTION_CONTRACTS, Math.floor(maxBudget / costPerContract)),
+        );
+        if (contracts * costPerContract > buyingPower * 0.5) return null;
+
+        orderSymbol = picked.occSymbol;
+        quantity = contracts;
+        entryUnitPrice = picked.premium;
+        tradeType = "option";
+        orderType = "limit";
+        limitPrice = round2(picked.premium * 1.12);
+        openedListedOption = true;
       }
     }
 
@@ -594,16 +638,6 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       time_in_force: isCrypto ? "gtc" : "day",
       limit_price: limitPrice,
     });
-
-    const filledQty = parseFloat(order.filled_qty);
-    if (!Number.isNaN(filledQty) && filledQty > 0) {
-      quantity = filledQty;
-    }
-
-    const filledAvgPrice = parseFloat(order.filled_avg_price ?? "");
-    if (!Number.isNaN(filledAvgPrice) && filledAvgPrice > 0) {
-      entryUnitPrice = filledAvgPrice;
-    }
 
     const trade: InsertTrade = {
       symbol: orderSymbol,
@@ -645,7 +679,7 @@ function resolveMarkForTrade(
 ): number | null {
   const pd = getSymbolPrice(trade.symbol);
   if (pd?.price && pd.price > 0) return pd.price;
-  const pos = findMatchingPosition(trade.symbol, alpacaPositions);
+  const pos = alpacaPositions.find((p) => p.symbol === trade.symbol);
   if (pos) {
     const cp = parseFloat(pos.current_price);
     if (!Number.isNaN(cp) && cp > 0) return cp;
@@ -671,26 +705,14 @@ async function liquidateBotTrade(
 
     const side = trade.side === "buy" ? "sell" : "buy";
     const isCrypto = trade.symbol.includes("/");
-    const matchedPosition = findMatchingPosition(trade.symbol, alpacaPositions);
-    const brokerQty = matchedPosition ? Math.abs(parseFloat(matchedPosition.qty)) : NaN;
-    const closeQty =
-      !Number.isNaN(brokerQty) && brokerQty > 0
-        ? Math.min(trade.quantity, brokerQty)
-        : trade.quantity;
 
-    if (matchedPosition && closeQty !== trade.quantity) {
-      console.log(
-        `[CLOSE] Adjusted ${trade.symbol} exit size from ${trade.quantity} to ${closeQty} based on live broker position`,
-      );
-    }
-
-    console.log(`[CLOSE] ${side} ${closeQty} ${trade.symbol} — ${reason}`);
+    console.log(`[CLOSE] ${side} ${trade.quantity} ${trade.symbol} — ${reason}`);
 
     await alpaca.cancelOppositeSideOpenOrders(trade.symbol, side as "buy" | "sell");
 
     await alpaca.submitOrder({
       symbol: trade.symbol,
-      qty: closeQty,
+      qty: trade.quantity,
       side: side as "buy" | "sell",
       type: "market",
       time_in_force: isCrypto ? "gtc" : "day",
@@ -702,11 +724,10 @@ async function liquidateBotTrade(
         : trade.entryPrice - mark;
     const totalPnl =
       trade.type === "option"
-        ? pnlPerUnit * OPTION_MULTIPLIER * closeQty
-        : pnlPerUnit * closeQty;
+        ? pnlPerUnit * OPTION_MULTIPLIER * trade.quantity
+        : pnlPerUnit * trade.quantity;
 
     await storage.updateTrade(trade.id, {
-      quantity: closeQty,
       exitPrice: mark,
       pnl: round2(totalPnl),
       status: "closed",
@@ -885,10 +906,21 @@ export function getAlpacaClock() { return cachedMarketClock; }
 
 let tradingInterval: ReturnType<typeof setInterval> | null = null;
 
+export function restartAlpacaMarketDataStreams(): void {
+  alpacaMarketStream.restartMarketDataStreams({
+    stocks: [...WATCHLIST_STOCKS],
+    crypto: [...CRYPTO_SYMBOLS],
+  });
+}
+
 export async function startTradingEngine() {
   if (tradingInterval) return;
 
   console.log("Trading engine starting — seeding data...");
+  alpacaMarketStream.startMarketDataStreams({
+    stocks: WATCHLIST_STOCKS,
+    crypto: CRYPTO_SYMBOLS,
+  });
   await seedHistoricalBars();
   await fetchAndCachePrices();
   await syncAlpacaState();
@@ -1003,6 +1035,7 @@ export function stopTradingEngine() {
     tradingInterval = null;
     console.log("Trading engine stopped");
   }
+  alpacaMarketStream.stopMarketDataStreams();
 }
 
 // ============================================================
@@ -1013,15 +1046,6 @@ export function getMarketData(): { stocks: PriceData[]; crypto: PriceData[] } {
   return {
     stocks: WATCHLIST_STOCKS.map(s => cachedStockData[s]).filter(Boolean),
     crypto: CRYPTO_SYMBOLS.map(s => cachedCryptoData[s]).filter(Boolean),
-  };
-}
-
-export function getWatchlistConfig() {
-  return {
-    stocks: [...WATCHLIST_STOCKS],
-    crypto: [...CRYPTO_SYMBOLS],
-    optionsEnabled: OPTIONS_TRADING_ENABLED,
-    preferListedOptions: PREFER_LISTED_OPTIONS,
   };
 }
 

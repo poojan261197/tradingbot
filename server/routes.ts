@@ -4,7 +4,8 @@ import { z } from "zod";
 import { storage } from "./storage";
 import {
   startTradingEngine, stopTradingEngine, getMarketData, getSymbolPrice,
-  getAlpacaPositions, getAlpacaAccount, getAlpacaClock, getWatchlistConfig, syncAlpacaState,
+  getAlpacaPositions, getAlpacaAccount, getAlpacaClock, syncAlpacaState,
+  restartAlpacaMarketDataStreams,
 } from "./trading-engine";
 import * as alpaca from "./alpaca-client";
 
@@ -60,6 +61,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
     await storage.saveAlpacaCredentials(parsed.data);
     await alpaca.refreshAlpacaCredentials();
+    restartAlpacaMarketDataStreams();
     try {
       await syncAlpacaState();
     } catch (e) {
@@ -71,6 +73,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.delete("/api/admin/alpaca-credentials", async (_req, res) => {
     await storage.clearAlpacaCredentials();
     await alpaca.refreshAlpacaCredentials();
+    restartAlpacaMarketDataStreams();
     try {
       await syncAlpacaState();
     } catch (e) {
@@ -93,57 +96,65 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     ]);
 
     const marketData = getMarketData();
-    const watchlists = getWatchlistConfig();
     const alpacaPositions = getAlpacaPositions();
     const alpacaAccount = getAlpacaAccount();
     const clock = getAlpacaClock();
 
-    // Format Alpaca positions for display
-    const positions = alpacaPositions.map((pos) => ({
-      id: 0,
-      symbol: pos.symbol,
-      side: pos.side,
-      type: pos.asset_class === "us_option" ? "option" : pos.asset_class === "crypto" ? "crypto" : "stock",
-      strategy: "existing",
-      quantity: parseFloat(pos.qty),
-      entryPrice: parseFloat(pos.avg_entry_price),
-      currentPrice: parseFloat(pos.current_price),
-      unrealizedPnl: parseFloat(pos.unrealized_pl),
-      unrealizedPnlPct: parseFloat(pos.unrealized_plpc) * 100,
-      confidence: 0,
-      timestamp: "",
-      signal: "Pre-existing Alpaca position",
-      marketValue: parseFloat(pos.market_value),
-      costBasis: parseFloat(pos.cost_basis),
-    }));
+    const openBotBySymbol = new Map(
+      botOpenTrades.map((t) => [t.symbol, t] as const),
+    );
+    const alpacaSymbols = new Set(alpacaPositions.map((p) => p.symbol));
 
-    // Also add bot-opened trades with current price
+    // One row per Alpaca position; overlay open bot trade metadata when this app opened it.
+    const positions = alpacaPositions.map((pos) => {
+      const bot = openBotBySymbol.get(pos.symbol);
+      const isBotLeg = bot != null;
+      return {
+        id: isBotLeg ? bot.id : 0,
+        symbol: pos.symbol,
+        side: pos.side,
+        type: pos.asset_class === "us_option" ? "option" : pos.asset_class === "crypto" ? "crypto" : "stock",
+        strategy: isBotLeg ? bot.strategy : "existing",
+        quantity: parseFloat(pos.qty),
+        entryPrice: parseFloat(pos.avg_entry_price),
+        currentPrice: parseFloat(pos.current_price),
+        unrealizedPnl: parseFloat(pos.unrealized_pl),
+        unrealizedPnlPct: parseFloat(pos.unrealized_plpc) * 100,
+        confidence: isBotLeg ? bot.confidence : 0,
+        timestamp: isBotLeg ? bot.timestamp : "",
+        signal: isBotLeg ? bot.signal : "Opened outside this bot (Alpaca position)",
+        marketValue: parseFloat(pos.market_value),
+        costBasis: parseFloat(pos.cost_basis),
+      };
+    });
+
+    // Bot-open rows only when Alpaca has not listed the position yet (timing / sync lag)
     for (const trade of botOpenTrades) {
+      if (alpacaSymbols.has(trade.symbol)) continue;
       const priceData = getSymbolPrice(trade.symbol);
-      if (priceData) {
-        const unrealizedPnl = trade.side === "buy"
-          ? (priceData.price - trade.entryPrice) * trade.quantity
-          : (trade.entryPrice - priceData.price) * trade.quantity;
-        positions.push({
-          id: trade.id,
-          symbol: trade.symbol,
-          side: trade.side,
-          type: trade.type,
-          strategy: trade.strategy,
-          quantity: trade.quantity,
-          entryPrice: trade.entryPrice,
-          currentPrice: priceData.price,
-          unrealizedPnl: Math.round(unrealizedPnl * 100) / 100,
-          unrealizedPnlPct: trade.entryPrice > 0
-            ? Math.round((unrealizedPnl / (trade.entryPrice * trade.quantity)) * 10000) / 100
-            : 0,
-          confidence: trade.confidence,
-          timestamp: trade.timestamp,
-          signal: trade.signal,
-          marketValue: trade.quantity * priceData.price,
-          costBasis: trade.quantity * trade.entryPrice,
-        });
-      }
+      if (!priceData) continue;
+      const unrealizedPnl = trade.side === "buy"
+        ? (priceData.price - trade.entryPrice) * trade.quantity
+        : (trade.entryPrice - priceData.price) * trade.quantity;
+      positions.push({
+        id: trade.id,
+        symbol: trade.symbol,
+        side: trade.side,
+        type: trade.type,
+        strategy: trade.strategy,
+        quantity: trade.quantity,
+        entryPrice: trade.entryPrice,
+        currentPrice: priceData.price,
+        unrealizedPnl: Math.round(unrealizedPnl * 100) / 100,
+        unrealizedPnlPct: trade.entryPrice > 0
+          ? Math.round((unrealizedPnl / (trade.entryPrice * trade.quantity)) * 10000) / 100
+          : 0,
+        confidence: trade.confidence,
+        timestamp: trade.timestamp,
+        signal: trade.signal,
+        marketValue: trade.quantity * priceData.price,
+        costBasis: trade.quantity * trade.entryPrice,
+      });
     }
 
     // Real account data
@@ -155,7 +166,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       portfolioValue: parseFloat(alpacaAccount.portfolio_value),
       longMarketValue: parseFloat(alpacaAccount.long_market_value),
       optionsBuyingPower: parseFloat(alpacaAccount.options_buying_power),
-      optionsApprovedLevel: parseInt(String(alpacaAccount.options_approved_level ?? "0"), 10),
       patternDayTrader: alpacaAccount.pattern_day_trader,
       tradingBlocked: alpacaAccount.trading_blocked,
     } : null;
@@ -175,7 +185,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       signals,
       equityCurve: equityCurve.slice(-100),
       marketData,
-      watchlists,
       isMarketOpen: clock?.is_open ?? false,
       nextOpen: clock?.next_open ?? null,
       nextClose: clock?.next_close ?? null,

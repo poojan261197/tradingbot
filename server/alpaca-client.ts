@@ -6,8 +6,21 @@
 import { storage } from "./storage";
 
 const BASE_URL = "https://paper-api.alpaca.markets/v2";
-const DATA_URL = "https://data.alpaca.markets/v2";
-const CRYPTO_DATA_URL = "https://data.alpaca.markets/v1beta3/crypto/us";
+/** Override with https://data.sandbox.alpaca.markets if Alpaca directs you to sandbox market data. */
+const DATA_API_ROOT = process.env.ALPACA_DATA_API_ROOT?.trim() || "https://data.alpaca.markets";
+const DATA_URL = `${DATA_API_ROOT}/v2`;
+const CRYPTO_DATA_URL = `${DATA_API_ROOT}/v1beta3/crypto/us`;
+/** Option snapshots: GET /v1beta1/options/snapshots and GET /v1beta1/options/snapshots/{underlying} */
+const OPTIONS_SNAPSHOTS_URL = `${DATA_API_ROOT}/v1beta1/options/snapshots`;
+
+function optionsFeed(): "opra" | "indicative" {
+  const f = process.env.ALPACA_OPTIONS_FEED?.trim().toLowerCase();
+  return f === "opra" ? "opra" : "indicative";
+}
+
+function appendOptionsFeed(params: URLSearchParams): void {
+  params.set("feed", optionsFeed());
+}
 
 /** Loaded from DB on startup / after Admin save; when null, env vars are used. */
 let credsCache: { key: string; secret: string } | null = null;
@@ -34,6 +47,11 @@ function getCreds(): { key: string; secret: string } {
     );
   }
   return { key, secret };
+}
+
+/** Same as REST auth — for WebSocket `auth` messages. */
+export function getAlpacaCredentialsOrThrow(): { key: string; secret: string } {
+  return getCreds();
 }
 
 function authHeaders(): Record<string, string> {
@@ -310,10 +328,14 @@ export function optionMidPrice(snap: OptionSnapshot | undefined): number | null 
   return null;
 }
 
-/** Paginated chain: GET /v1beta1/options/snapshots/{underlying} */
-export async function fetchOptionChain(
+function isNotFoundError(e: unknown): boolean {
+  return e instanceof Error && e.message.includes("404");
+}
+
+/** Primary: paginated GET /v1beta1/options/snapshots/{underlying} */
+async function fetchOptionChainViaUnderlyingPath(
   underlying: string,
-  query: Record<string, string | number | undefined> = {},
+  query: Record<string, string | number | undefined>,
 ): Promise<Record<string, OptionSnapshot>> {
   const merged: Record<string, OptionSnapshot> = {};
   let pageToken: string | undefined;
@@ -323,8 +345,9 @@ export async function fetchOptionChain(
       if (v !== undefined && v !== "") params.set(k, String(v));
     }
     params.set("limit", "1000");
+    appendOptionsFeed(params);
     if (pageToken) params.set("page_token", pageToken);
-    const url = `${DATA_URL}/v1beta1/options/snapshots/${encodeURIComponent(underlying)}?${params}`;
+    const url = `${OPTIONS_SNAPSHOTS_URL}/${encodeURIComponent(underlying)}?${params}`;
     const data = await alpacaFetch(url);
     Object.assign(merged, data.snapshots || {});
     pageToken = data.next_page_token || undefined;
@@ -332,17 +355,84 @@ export async function fetchOptionChain(
   return merged;
 }
 
-/** Up to 100 symbols per request — batched. */
-export async function getOptionContractSnapshots(
+/**
+ * Fallback chain: Trading API contract list (same filters) + batched market-data snapshots.
+ * Uses GET /v2/options/contracts on paper/live API, then GET /v1beta1/options/snapshots?symbols=...
+ */
+async function listTradableOptionSymbols(
+  underlying: string,
+  query: Record<string, string | number | undefined>,
+): Promise<string[]> {
+  const out: string[] = [];
+  let pageToken: string | undefined;
+  do {
+    const params = new URLSearchParams();
+    params.set("underlying_symbols", underlying);
+    params.set("status", "active");
+    params.set("limit", "1000");
+    for (const key of [
+      "expiration_date",
+      "expiration_date_gte",
+      "expiration_date_lte",
+      "type",
+      "strike_price_gte",
+      "strike_price_lte",
+    ] as const) {
+      const v = query[key];
+      if (v !== undefined && v !== "") params.set(key, String(v));
+    }
+    if (pageToken) params.set("page_token", pageToken);
+    const data = await alpacaFetch(`${BASE_URL}/options/contracts?${params}`);
+    for (const c of data.option_contracts ?? []) {
+      if (c.symbol) out.push(c.symbol);
+    }
+    pageToken = data.next_page_token ?? undefined;
+  } while (pageToken);
+  return out;
+}
+
+/** GET /v1beta1/options/snapshots?symbols= (up to 100 per request, paginated). */
+export async function fetchOptionSnapshotsForSymbols(
   symbols: string[],
 ): Promise<Record<string, OptionSnapshot>> {
-  const out: Record<string, OptionSnapshot> = {};
+  const merged: Record<string, OptionSnapshot> = {};
   const uniq = Array.from(new Set(symbols)).filter(Boolean);
   for (let i = 0; i < uniq.length; i += 100) {
     const chunk = uniq.slice(i, i + 100);
-    const params = new URLSearchParams({ symbols: chunk.join(",") });
-    const data = await alpacaFetch(`${DATA_URL}/v1beta1/options/snapshots?${params}`);
-    Object.assign(out, data.snapshots || {});
+    let pageToken: string | undefined;
+    do {
+      const params = new URLSearchParams({ symbols: chunk.join(",") });
+      appendOptionsFeed(params);
+      params.set("limit", "1000");
+      if (pageToken) params.set("page_token", pageToken);
+      const data = await alpacaFetch(`${OPTIONS_SNAPSHOTS_URL}?${params}`);
+      Object.assign(merged, data.snapshots || {});
+      pageToken = data.next_page_token || undefined;
+    } while (pageToken);
   }
-  return out;
+  return merged;
+}
+
+export async function fetchOptionChain(
+  underlying: string,
+  query: Record<string, string | number | undefined> = {},
+): Promise<Record<string, OptionSnapshot>> {
+  try {
+    return await fetchOptionChainViaUnderlyingPath(underlying, query);
+  } catch (e) {
+    if (!isNotFoundError(e)) throw e;
+    console.warn(
+      `[alpaca] option chain ${OPTIONS_SNAPSHOTS_URL}/${encodeURIComponent(underlying)} returned 404 — using /v2/options/contracts + snapshots batch`,
+    );
+    const syms = await listTradableOptionSymbols(underlying, query);
+    if (syms.length === 0) return {};
+    return fetchOptionSnapshotsForSymbols(syms);
+  }
+}
+
+/** Up to 100 OCC symbols per request — batched, with optional pagination per batch. */
+export async function getOptionContractSnapshots(
+  symbols: string[],
+): Promise<Record<string, OptionSnapshot>> {
+  return fetchOptionSnapshotsForSymbols(symbols);
 }

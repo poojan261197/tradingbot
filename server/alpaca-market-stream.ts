@@ -1,0 +1,376 @@
+/**
+ * Alpaca real-time market data WebSockets (stocks + crypto).
+ * @see https://docs.alpaca.markets/docs/streaming-market-data
+ *
+ * Constraints we respect:
+ * - One connection per stream endpoint (do not open duplicate stock sockets).
+ * - Subscribe only to explicit symbols (no `*` wildcards) to avoid symbol-limit (405) issues.
+ * - Process messages quickly; slow clients risk 407 disconnect.
+ * - RFC 7692 compression: enabled via ws perMessageDeflate.
+ */
+import WebSocket from "ws";
+import { getAlpacaCredentialsOrThrow } from "./alpaca-client";
+
+export type StreamTick = {
+  price?: number;
+  bid?: number;
+  ask?: number;
+  ts: number;
+};
+
+const WS_ENABLED = process.env.ALPACA_WS_ENABLED !== "0" && process.env.ALPACA_WS_ENABLED !== "false";
+
+const DATA_STREAM_HOST =
+  process.env.ALPACA_DATA_STREAM_USE_SANDBOX === "true"
+    ? "wss://stream.data.sandbox.alpaca.markets"
+    : "wss://stream.data.alpaca.markets";
+
+/** `iex` is widely available on free/paper; `sip` / `delayed_sip` need matching subscription. */
+const STOCK_FEED = process.env.ALPACA_STOCK_STREAM_FEED?.trim() || "iex";
+
+const stockTicks: Record<string, StreamTick> = {};
+const cryptoTicks: Record<string, StreamTick> = {};
+
+let stockWs: WebSocket | null = null;
+let cryptoWs: WebSocket | null = null;
+let stockSubscribed = false;
+let cryptoSubscribed = false;
+let stockLastDataAt = 0;
+let cryptoLastDataAt = 0;
+let stopped = true;
+
+let stockSymbols: string[] = [];
+let cryptoSymbols: string[] = [];
+
+let stockBackoffMs = 2000;
+let cryptoBackoffMs = 2000;
+let stockReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let cryptoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearTimer(t: ReturnType<typeof setTimeout> | null) {
+  if (t) clearTimeout(t);
+}
+
+function parseMessages(raw: WebSocket.RawData): unknown[] {
+  try {
+    const j = JSON.parse(String(raw));
+    return Array.isArray(j) ? j : [j];
+  } catch {
+    return [];
+  }
+}
+
+function mergeTick(
+  bucket: Record<string, StreamTick>,
+  sym: string,
+  patch: Partial<Pick<StreamTick, "price" | "bid" | "ask">>,
+) {
+  const prev = bucket[sym];
+  bucket[sym] = {
+    price: patch.price ?? prev?.price,
+    bid: patch.bid ?? prev?.bid,
+    ask: patch.ask ?? prev?.ask,
+    ts: Date.now(),
+  };
+}
+
+function handleStockMessages(raw: WebSocket.RawData) {
+  for (const msg of parseMessages(raw)) {
+    if (!msg || typeof msg !== "object") continue;
+    const m = msg as Record<string, unknown>;
+    const T = m.T as string | undefined;
+    if (T === "error") {
+      console.error("[alpaca-ws stocks]", JSON.stringify(m));
+      continue;
+    }
+    if (T === "success") {
+      if (m.msg === "authenticated" && stockWs?.readyState === WebSocket.OPEN && !stockSubscribed) {
+        subscribeStocks();
+      }
+      continue;
+    }
+    if (T === "subscription") {
+      stockLastDataAt = Date.now();
+      continue;
+    }
+
+    const S = m.S as string | undefined;
+    if (!S) continue;
+
+    if (T === "q") {
+      stockLastDataAt = Date.now();
+      const bp = Number(m.bp);
+      const ap = Number(m.ap);
+      mergeTick(stockTicks, S, {
+        bid: Number.isFinite(bp) ? bp : undefined,
+        ask: Number.isFinite(ap) ? ap : undefined,
+      });
+    } else if (T === "t") {
+      stockLastDataAt = Date.now();
+      const p = Number(m.p);
+      if (Number.isFinite(p) && p > 0) mergeTick(stockTicks, S, { price: p });
+    }
+  }
+}
+
+function handleCryptoMessages(raw: WebSocket.RawData) {
+  for (const msg of parseMessages(raw)) {
+    if (!msg || typeof msg !== "object") continue;
+    const m = msg as Record<string, unknown>;
+    const T = m.T as string | undefined;
+    if (T === "error") {
+      console.error("[alpaca-ws crypto]", JSON.stringify(m));
+      continue;
+    }
+    if (T === "success") {
+      if (m.msg === "authenticated" && cryptoWs?.readyState === WebSocket.OPEN && !cryptoSubscribed) {
+        subscribeCrypto();
+      }
+      continue;
+    }
+    if (T === "subscription") {
+      cryptoLastDataAt = Date.now();
+      continue;
+    }
+
+    const S = m.S as string | undefined;
+    if (!S) continue;
+
+    if (T === "q") {
+      cryptoLastDataAt = Date.now();
+      const bp = Number(m.bp);
+      const ap = Number(m.ap);
+      mergeTick(cryptoTicks, S, {
+        bid: Number.isFinite(bp) ? bp : undefined,
+        ask: Number.isFinite(ap) ? ap : undefined,
+      });
+    } else if (T === "t") {
+      cryptoLastDataAt = Date.now();
+      const p = Number(m.p);
+      if (Number.isFinite(p) && p > 0) mergeTick(cryptoTicks, S, { price: p });
+    }
+  }
+}
+
+function subscribeStocks() {
+  if (!stockWs || stockWs.readyState !== WebSocket.OPEN || stockSymbols.length === 0) return;
+  stockSubscribed = true;
+  stockWs.send(
+    JSON.stringify({
+      action: "subscribe",
+      trades: stockSymbols,
+      quotes: stockSymbols,
+    }),
+  );
+}
+
+function subscribeCrypto() {
+  if (!cryptoWs || cryptoWs.readyState !== WebSocket.OPEN || cryptoSymbols.length === 0) return;
+  cryptoSubscribed = true;
+  cryptoWs.send(
+    JSON.stringify({
+      action: "subscribe",
+      trades: cryptoSymbols,
+      quotes: cryptoSymbols,
+    }),
+  );
+}
+
+function scheduleStockReconnect() {
+  if (stopped) return;
+  clearTimer(stockReconnectTimer);
+  stockReconnectTimer = setTimeout(() => {
+    stockReconnectTimer = null;
+    connectStockSocket();
+  }, stockBackoffMs);
+  stockBackoffMs = Math.min(60_000, Math.floor(stockBackoffMs * 1.7));
+}
+
+function scheduleCryptoReconnect() {
+  if (stopped) return;
+  clearTimer(cryptoReconnectTimer);
+  cryptoReconnectTimer = setTimeout(() => {
+    cryptoReconnectTimer = null;
+    connectCryptoSocket();
+  }, cryptoBackoffMs);
+  cryptoBackoffMs = Math.min(60_000, Math.floor(cryptoBackoffMs * 1.7));
+}
+
+function connectStockSocket() {
+  if (stopped || !WS_ENABLED || stockSymbols.length === 0) return;
+
+  try {
+    getAlpacaCredentialsOrThrow();
+  } catch (e) {
+    console.warn("[alpaca-ws stocks] skipped (no credentials):", (e as Error).message);
+    return;
+  }
+
+  stockSubscribed = false;
+  if (stockWs) {
+    try {
+      stockWs.close();
+    } catch {
+      /* ignore */
+    }
+    stockWs = null;
+  }
+
+  const url = `${DATA_STREAM_HOST}/v2/${STOCK_FEED}`;
+  const ws = new WebSocket(url, { perMessageDeflate: true });
+  stockWs = ws;
+
+  ws.on("open", () => {
+    stockBackoffMs = 2000;
+    try {
+      const { key, secret } = getAlpacaCredentialsOrThrow();
+      ws.send(JSON.stringify({ action: "auth", key, secret }));
+    } catch (e) {
+      console.warn("[alpaca-ws stocks] auth failed:", e);
+      ws.close();
+    }
+  });
+
+  ws.on("message", (data) => handleStockMessages(data));
+
+  ws.on("close", (code, reason) => {
+    if (!stopped) {
+      console.warn(
+        `[alpaca-ws stocks] closed code=${code} reason=${reason.toString()} — reconnect in ${stockBackoffMs}ms`,
+      );
+      scheduleStockReconnect();
+    }
+  });
+
+  ws.on("error", (err) => {
+    console.warn("[alpaca-ws stocks] socket error:", err.message);
+  });
+}
+
+function connectCryptoSocket() {
+  if (stopped || !WS_ENABLED || cryptoSymbols.length === 0) return;
+
+  try {
+    getAlpacaCredentialsOrThrow();
+  } catch (e) {
+    console.warn("[alpaca-ws crypto] skipped (no credentials):", (e as Error).message);
+    return;
+  }
+
+  cryptoSubscribed = false;
+  if (cryptoWs) {
+    try {
+      cryptoWs.close();
+    } catch {
+      /* ignore */
+    }
+    cryptoWs = null;
+  }
+
+  const url = `${DATA_STREAM_HOST}/v1beta3/crypto/us`;
+  const ws = new WebSocket(url, { perMessageDeflate: true });
+  cryptoWs = ws;
+
+  ws.on("open", () => {
+    cryptoBackoffMs = 2000;
+    try {
+      const { key, secret } = getAlpacaCredentialsOrThrow();
+      ws.send(JSON.stringify({ action: "auth", key, secret }));
+    } catch (e) {
+      console.warn("[alpaca-ws crypto] auth failed:", e);
+      ws.close();
+    }
+  });
+
+  ws.on("message", (data) => handleCryptoMessages(data));
+
+  ws.on("close", (code, reason) => {
+    if (!stopped) {
+      console.warn(
+        `[alpaca-ws crypto] closed code=${code} reason=${reason.toString()} — reconnect in ${cryptoBackoffMs}ms`,
+      );
+      scheduleCryptoReconnect();
+    }
+  });
+
+  ws.on("error", (err) => {
+    console.warn("[alpaca-ws crypto] socket error:", err.message);
+  });
+}
+
+export function startMarketDataStreams(symbols: { stocks: string[]; crypto: string[] }): void {
+  if (!WS_ENABLED) {
+    console.log("[alpaca-ws] disabled (ALPACA_WS_ENABLED=0)");
+    return;
+  }
+  stopped = false;
+  stockSymbols = [...symbols.stocks];
+  cryptoSymbols = [...symbols.crypto];
+  connectStockSocket();
+  connectCryptoSocket();
+}
+
+export function stopMarketDataStreams(): void {
+  stopped = true;
+  clearTimer(stockReconnectTimer);
+  clearTimer(cryptoReconnectTimer);
+  stockReconnectTimer = null;
+  cryptoReconnectTimer = null;
+  stockSubscribed = false;
+  cryptoSubscribed = false;
+  if (stockWs) {
+    try {
+      stockWs.close();
+    } catch {
+      /* ignore */
+    }
+    stockWs = null;
+  }
+  if (cryptoWs) {
+    try {
+      cryptoWs.close();
+    } catch {
+      /* ignore */
+    }
+    cryptoWs = null;
+  }
+}
+
+export function restartMarketDataStreams(symbols: { stocks: string[]; crypto: string[] }): void {
+  stopMarketDataStreams();
+  for (const k of Object.keys(stockTicks)) delete stockTicks[k];
+  for (const k of Object.keys(cryptoTicks)) delete cryptoTicks[k];
+  stockLastDataAt = 0;
+  cryptoLastDataAt = 0;
+  startMarketDataStreams(symbols);
+}
+
+export function getStockTicks(): Readonly<Record<string, StreamTick>> {
+  return stockTicks;
+}
+
+export function getCryptoTicks(): Readonly<Record<string, StreamTick>> {
+  return cryptoTicks;
+}
+
+export function isStockStreamHealthy(maxAgeMs: number): boolean {
+  return (
+    !stopped &&
+    WS_ENABLED &&
+    stockWs?.readyState === WebSocket.OPEN &&
+    stockSubscribed &&
+    stockLastDataAt > 0 &&
+    Date.now() - stockLastDataAt < maxAgeMs
+  );
+}
+
+export function isCryptoStreamHealthy(maxAgeMs: number): boolean {
+  return (
+    !stopped &&
+    WS_ENABLED &&
+    cryptoWs?.readyState === WebSocket.OPEN &&
+    cryptoSubscribed &&
+    cryptoLastDataAt > 0 &&
+    Date.now() - cryptoLastDataAt < maxAgeMs
+  );
+}
