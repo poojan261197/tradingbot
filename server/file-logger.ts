@@ -1,10 +1,13 @@
 import fs from "fs";
 import path from "path";
+import {
+  formatTorontoLogTimestamp,
+  torontoCalendarYmd,
+} from "@shared/toronto-time";
 
 const LOG_DIR = process.env.LOG_DIR || path.join(process.cwd(), "logs");
 const logFileName =
-  process.env.LOG_FILE ||
-  `app-${new Date().toISOString().slice(0, 10)}.log`;
+  process.env.LOG_FILE || `app-${torontoCalendarYmd(new Date())}.log`;
 const LOG_PATH = path.join(LOG_DIR, logFileName);
 
 function ensureDir() {
@@ -27,7 +30,7 @@ function serialize(arg: unknown): string {
 
 function writeLine(level: string, parts: unknown[]) {
   const msg = parts.map(serialize).join(" ");
-  const line = `${new Date().toISOString()} [${level}] ${msg}\n`;
+  const line = `${formatTorontoLogTimestamp()} [${level}] ${msg}\n`;
   try {
     ensureDir();
     fs.appendFileSync(LOG_PATH, line, "utf8");

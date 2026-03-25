@@ -12,6 +12,7 @@ import type {
 } from "@shared/schema";
 import type { IStorage } from "./storage-types";
 import { DbStorage } from "./db-storage";
+import { torontoDateKeyFromIso } from "@shared/toronto-time";
 
 export type { IStorage } from "./storage-types";
 
@@ -56,6 +57,12 @@ export class MemStorage implements IStorage {
   async getTrades(): Promise<Trade[]> {
     return Array.from(this.trades.values()).sort(
       (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
+    );
+  }
+
+  async getTradesForTorontoDay(dayYmd: string): Promise<Trade[]> {
+    return (await this.getTrades()).filter(
+      (t) => torontoDateKeyFromIso(t.timestamp) === dayYmd,
     );
   }
 
@@ -104,6 +111,13 @@ export class MemStorage implements IStorage {
 
   async getSignals(limit = 50): Promise<Signal[]> {
     return Array.from(this.signals.values())
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+      .slice(0, limit);
+  }
+
+  async getSignalsForTorontoDay(dayYmd: string, limit = 500): Promise<Signal[]> {
+    return Array.from(this.signals.values())
+      .filter((s) => torontoDateKeyFromIso(s.timestamp) === dayYmd)
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
       .slice(0, limit);
   }

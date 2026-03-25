@@ -1,5 +1,10 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  formatTorontoDateTime,
+  formatTorontoTime,
+  torontoTodayYmd,
+} from "@shared/toronto-time";
 import { apiRequest } from "@/lib/queryClient";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -22,6 +27,8 @@ import {
 } from "recharts";
 
 interface DashboardData {
+  /** Toronto calendar day used for signals (YYYY-MM-DD). */
+  resolvedCalendarDay: string;
   portfolio: {
     cash: number;
     totalValue: number;
@@ -146,14 +153,12 @@ function formatPct(value: number): string {
 
 function formatTime(ts: string): string {
   if (!ts) return "—";
-  const d = new Date(ts);
-  return d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return formatTorontoTime(ts, { seconds: true });
 }
 
 function formatShortTime(ts: string): string {
   if (!ts) return "";
-  const d = new Date(ts);
-  return d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+  return formatTorontoTime(ts);
 }
 
 const STRATEGY_COLORS: Record<string, string> = {
@@ -205,21 +210,24 @@ export default function Dashboard() {
   const queryClient = useQueryClient();
   const [apiKeyId, setApiKeyId] = useState("");
   const [apiSecretKey, setApiSecretKey] = useState("");
+  const [signalsTradesDay, setSignalsTradesDay] = useState(() => torontoTodayYmd());
 
   const { data, isLoading } = useQuery<DashboardData>({
-    queryKey: ["/api/dashboard"],
+    queryKey: ["/api/dashboard", signalsTradesDay],
     queryFn: async () => {
-      const res = await apiRequest("GET", "/api/dashboard");
+      const q = `?day=${encodeURIComponent(signalsTradesDay)}`;
+      const res = await apiRequest("GET", `/api/dashboard${q}`);
       return res.json();
     },
     refetchInterval: 5000,
   });
 
-  // All bot-tracked trades (open + closed). /api/trades/closed only listed exits — open positions were hidden here.
+  // Bot trades opened on the selected Toronto calendar day
   const { data: botTrades } = useQuery<BotTradeRecord[]>({
-    queryKey: ["/api/trades"],
+    queryKey: ["/api/trades", signalsTradesDay],
     queryFn: async () => {
-      const res = await apiRequest("GET", "/api/trades");
+      const q = `?day=${encodeURIComponent(signalsTradesDay)}`;
+      const res = await apiRequest("GET", `/api/trades${q}`);
       return res.json();
     },
     refetchInterval: 10000,
@@ -306,7 +314,7 @@ export default function Dashboard() {
     performance: Math.round(Number(value) * 100 + (Math.random() * 20 - 10)),
   }));
 
-  const recentSignals = signals.slice(0, 20);
+  const recentSignals = signals.slice(0, 200);
   const dailyPnl = portfolio.dailyPnl;
   const dailyPnlPct = accountData && accountData.lastEquity > 0
     ? (dailyPnl / accountData.lastEquity) * 100
@@ -334,6 +342,12 @@ export default function Dashboard() {
             </div>
           </div>
           <div className="flex items-center gap-3">
+            <Button variant="outline" size="sm" className="h-8 text-xs gap-1.5" asChild>
+              <a href="#/charts" target="_blank" rel="noopener noreferrer">
+                <BarChart3 className="h-3.5 w-3.5" />
+                Candle charts
+              </a>
+            </Button>
             <div className="flex items-center gap-1.5">
               <CircleDot className={`h-2.5 w-2.5 ${isMarketOpen ? "text-green-500 animate-pulse-dot" : "text-amber-500"}`} />
               <span className="text-xs text-muted-foreground">
@@ -460,6 +474,21 @@ export default function Dashboard() {
 
         {/* Tabs */}
         <Tabs defaultValue="positions" className="w-full">
+          <div className="flex flex-wrap items-center gap-3 mb-3 px-1">
+            <Label htmlFor="signals-trades-day" className="text-xs text-muted-foreground whitespace-nowrap shrink-0">
+              Signals &amp; trades day
+            </Label>
+            <Input
+              id="signals-trades-day"
+              type="date"
+              className="h-8 w-[155px] text-xs font-mono"
+              value={signalsTradesDay}
+              onChange={(e) => setSignalsTradesDay(e.target.value)}
+            />
+            <span className="text-[11px] text-muted-foreground">
+              America/Toronto — filters Signals and Bot Trades (opened-at time).
+            </span>
+          </div>
           <TabsList className="w-full justify-start bg-muted/30 border border-border/50 overflow-x-auto">
             <TabsTrigger value="positions" className="text-xs" data-testid="tab-positions">
               Positions ({positions.length})
@@ -468,13 +497,13 @@ export default function Dashboard() {
               Options ({optionPositions.length})
             </TabsTrigger>
             <TabsTrigger value="history" className="text-xs" data-testid="tab-history">
-              Bot Trades
+              Bot Trades ({botTrades?.length ?? 0})
             </TabsTrigger>
             <TabsTrigger value="market" className="text-xs" data-testid="tab-market">
               Market Data
             </TabsTrigger>
             <TabsTrigger value="signals" className="text-xs" data-testid="tab-signals">
-              Signals
+              Signals ({signals.length})
             </TabsTrigger>
             <TabsTrigger value="agent" className="text-xs" data-testid="tab-agent">
               Agent Brain
@@ -627,7 +656,7 @@ export default function Dashboard() {
               <CardHeader className="py-3 px-4">
                 <CardTitle className="text-sm font-medium">Bot Trades</CardTitle>
                 <p className="text-[11px] text-muted-foreground font-normal">
-                  Open and closed trades recorded by this server (Alpaca orders also appear under Positions).
+                  Opened on {signalsTradesDay} (Toronto date). Alpaca fills also appear under Positions.
                 </p>
               </CardHeader>
               <CardContent className="p-0">
@@ -636,7 +665,8 @@ export default function Dashboard() {
                     <BarChart3 className="h-8 w-8 mb-2 opacity-50" />
                     <p className="text-sm">No bot trades yet</p>
                     <p className="text-xs opacity-60 text-center max-w-sm px-4">
-                      The bot opens positions when signals pass filters; they show here immediately. Restarting the server clears this list (in-memory only).
+                      No bot-opened trades on this calendar day, or SQLite not configured (use{" "}
+                      <code className="text-[10px]">npm run db:push</code>).
                     </p>
                   </div>
                 ) : (
@@ -655,7 +685,7 @@ export default function Dashboard() {
                         </tr>
                       </thead>
                       <tbody>
-                        {botTrades.slice(0, 40).map((trade) => (
+                        {botTrades.map((trade) => (
                           <tr key={trade.id} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
                             <td className="p-3 text-muted-foreground tabular-nums">{formatTime(trade.timestamp)}</td>
                             <td className="p-3 font-medium">{trade.symbol}</td>
@@ -777,12 +807,20 @@ export default function Dashboard() {
           {/* Signals */}
           <TabsContent value="signals" className="mt-3">
             <Card className="border-border/50">
-              <CardContent className="p-0">
+              <CardHeader className="py-3 px-4 pb-0">
+                <CardTitle className="text-sm font-medium">Strategy signals</CardTitle>
+                <p className="text-[11px] text-muted-foreground font-normal">
+                  Logged on {signalsTradesDay} (Toronto). Engine writes every tick while running.
+                </p>
+              </CardHeader>
+              <CardContent className="p-0 pt-2">
                 {recentSignals.length === 0 ? (
                   <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                     <Zap className="h-8 w-8 mb-2 opacity-50" />
-                    <p className="text-sm">No signals yet</p>
-                    <p className="text-xs opacity-60">Engine is generating signals...</p>
+                    <p className="text-sm">No signals for this day</p>
+                    <p className="text-xs opacity-60 text-center max-w-sm px-4">
+                      Pick another date or confirm the engine is running and SQLite is set up.
+                    </p>
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
@@ -964,7 +1002,7 @@ export default function Dashboard() {
                       {alpacaAdmin.source === "database" && alpacaAdmin.updatedAt && (
                         <span className="text-muted-foreground">
                           {" "}
-                          · updated {new Date(alpacaAdmin.updatedAt).toLocaleString()}
+                          · updated {formatTorontoDateTime(alpacaAdmin.updatedAt)}
                         </span>
                       )}
                     </p>
@@ -1030,7 +1068,7 @@ export default function Dashboard() {
       <footer className="border-t border-border/30 mt-8 py-4 px-4">
         <div className="max-w-[1600px] mx-auto flex items-center justify-between">
           <p className="text-[10px] text-muted-foreground">
-            Paper trading. Not financial advice.{!isMarketOpen && nextOpen ? ` Market opens ${new Date(nextOpen).toLocaleString()}.` : ""}
+            Paper trading. Not financial advice.{!isMarketOpen && nextOpen ? ` Market opens ${formatTorontoDateTime(nextOpen)}.` : ""}
           </p>
           <PerplexityAttribution />
         </div>

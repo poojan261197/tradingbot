@@ -1,7 +1,10 @@
 import type { Express } from "express";
 import { type Server } from "http";
 import { z } from "zod";
+import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
+import { isValidCalendarDayParam, torontoTodayYmd } from "@shared/toronto-time";
 import { storage } from "./storage";
+import { attachChartWebSocket } from "./chart-ws";
 import {
   startTradingEngine, stopTradingEngine, getMarketData, getSymbolPrice,
   getAlpacaPositions, getAlpacaAccount, getAlpacaClock, syncAlpacaState,
@@ -14,6 +17,13 @@ const alpacaCredsBodySchema = z.object({
   apiSecretKey: z.string().trim().min(8, "API secret is too short"),
 });
 
+function resolveQueryCalendarDay(queryDay: unknown): string {
+  if (typeof queryDay === "string" && isValidCalendarDayParam(queryDay)) {
+    return queryDay;
+  }
+  return torontoTodayYmd();
+}
+
 function maskKeyIdPreview(keyId: string): string {
   const k = keyId.trim();
   if (k.length <= 4) return "****";
@@ -21,6 +31,24 @@ function maskKeyIdPreview(keyId: string): string {
 }
 
 export async function registerRoutes(httpServer: Server, app: Express): Promise<void> {
+  attachChartWebSocket(httpServer);
+
+  const chartTimeframeSchema = z.enum(["1Min", "5Min", "15Min", "30Min", "1Hour"]);
+
+  app.get("/api/charts/bars", async (req, res) => {
+    try {
+      const tfRaw = typeof req.query.timeframe === "string" ? req.query.timeframe : "15Min";
+      const tfParsed = chartTimeframeSchema.safeParse(tfRaw);
+      const timeframe = tfParsed.success ? tfParsed.data : "15Min";
+      const limit = Math.min(500, Math.max(30, parseInt(String(req.query.limit ?? "200"), 10) || 200));
+      const bars = await alpaca.getStockBars([...CHART_PAGE_SYMBOLS], timeframe, limit);
+      res.json({ timeframe, symbols: [...CHART_PAGE_SYMBOLS], bars });
+    } catch (err) {
+      console.error("[charts/bars]", err);
+      res.status(500).json({ error: "Failed to fetch bars", message: (err as Error).message });
+    }
+  });
+
   app.get("/api/admin/alpaca-credentials", async (_req, res) => {
     const row = await storage.getAlpacaCredentials();
     const dbKey = row?.apiKeyId?.trim();
@@ -86,12 +114,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   startTradingEngine();
 
   // Dashboard summary — merges real Alpaca data + bot signals
-  app.get("/api/dashboard", async (_req, res) => {
+  app.get("/api/dashboard", async (req, res) => {
+    const calendarDay = resolveQueryCalendarDay(req.query.day);
     const [portfolio, agentReward, botOpenTrades, signals, equityCurve] = await Promise.all([
       storage.getPortfolio(),
       storage.getAgentReward(),
       storage.getOpenTrades(),
-      storage.getSignals(30),
+      storage.getSignalsForTorontoDay(calendarDay, 500),
       storage.getEquityCurve(),
     ]);
 
@@ -171,6 +200,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     } : null;
 
     res.json({
+      resolvedCalendarDay: calendarDay,
       portfolio: {
         ...portfolio,
         // Override with real Alpaca data
@@ -191,9 +221,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     });
   });
 
-  // All trades (bot)
-  app.get("/api/trades", async (_req, res) => {
-    const trades = await storage.getTrades();
+  // All trades (bot) — optional ?day=YYYY-MM-DD (Toronto calendar day, default today)
+  app.get("/api/trades", async (req, res) => {
+    const calendarDay = resolveQueryCalendarDay(req.query.day);
+    const trades = await storage.getTradesForTorontoDay(calendarDay);
     res.json(trades);
   });
 
@@ -237,9 +268,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.json(curve);
   });
 
-  // Signals
-  app.get("/api/signals", async (_req, res) => {
-    const signals = await storage.getSignals(50);
+  // Signals — optional ?day=YYYY-MM-DD (Toronto calendar day, default today)
+  app.get("/api/signals", async (req, res) => {
+    const calendarDay = resolveQueryCalendarDay(req.query.day);
+    const signals = await storage.getSignalsForTorontoDay(calendarDay, 500);
     res.json(signals);
   });
 

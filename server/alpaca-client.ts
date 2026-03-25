@@ -261,8 +261,9 @@ export async function getStockBars(
   timeframe: string = "1Day",
   limit: number = 50
 ): Promise<Record<string, StockBar[]>> {
+  const feed = process.env.ALPACA_STOCK_STREAM_FEED?.trim() || "iex";
   const data = await alpacaFetch(
-    `${DATA_URL}/stocks/bars?symbols=${symbols.join(",")}&timeframe=${timeframe}&limit=${limit}`
+    `${DATA_URL}/stocks/bars?symbols=${symbols.join(",")}&timeframe=${timeframe}&limit=${limit}&feed=${encodeURIComponent(feed)}`
   );
   return data.bars || {};
 }

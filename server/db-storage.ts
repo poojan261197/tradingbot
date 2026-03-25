@@ -23,6 +23,7 @@ import type {
   AlpacaCredentialsRow,
 } from "@shared/schema";
 import type { IStorage } from "./storage-types";
+import { torontoDateKeyFromIso } from "@shared/toronto-time";
 
 const DEFAULT_WEIGHTS = {
   momentum: 0.25,
@@ -99,6 +100,17 @@ export class DbStorage implements IStorage {
   async getTrades(): Promise<Trade[]> {
     await this.init();
     return this.db.select().from(trades).orderBy(desc(trades.timestamp)).all();
+  }
+
+  async getTradesForTorontoDay(dayYmd: string): Promise<Trade[]> {
+    await this.init();
+    const batch = this.db
+      .select()
+      .from(trades)
+      .orderBy(desc(trades.timestamp))
+      .limit(8000)
+      .all();
+    return batch.filter((t) => torontoDateKeyFromIso(t.timestamp) === dayYmd);
   }
 
   async getOpenTrades(): Promise<Trade[]> {
@@ -211,6 +223,19 @@ export class DbStorage implements IStorage {
       .orderBy(desc(signals.timestamp))
       .limit(limit)
       .all();
+  }
+
+  async getSignalsForTorontoDay(dayYmd: string, limit = 500): Promise<Signal[]> {
+    await this.init();
+    const batch = this.db
+      .select()
+      .from(signals)
+      .orderBy(desc(signals.timestamp))
+      .limit(12000)
+      .all();
+    return batch
+      .filter((s) => torontoDateKeyFromIso(s.timestamp) === dayYmd)
+      .slice(0, limit);
   }
 
   async createSignal(s: InsertSignal): Promise<Signal> {

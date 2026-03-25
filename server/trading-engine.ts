@@ -1,18 +1,104 @@
 import { storage } from "./storage";
 import type { Trade, InsertTrade, InsertSignal } from "@shared/schema";
+import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
+import { torontoCalendarYmd } from "@shared/toronto-time";
 import * as alpaca from "./alpaca-client";
 import * as alpacaMarketStream from "./alpaca-market-stream";
 import { pickClosestAtmOption } from "./options-picker";
 
+function parseEnvCommaList(key: string, fallback: string[]): string[] {
+  const raw = process.env[key];
+  if (raw == null || raw.trim() === "") return [...fallback];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function parseEnvFloat(
+  key: string,
+  fallback: number,
+  bounds?: { min?: number; max?: number },
+): number {
+  const raw = process.env[key];
+  if (raw == null || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  let v = n;
+  if (bounds?.min != null) v = Math.max(bounds.min, v);
+  if (bounds?.max != null) v = Math.min(bounds.max, v);
+  return v;
+}
+
+function parseEnvInt(
+  key: string,
+  fallback: number,
+  bounds?: { min?: number; max?: number },
+): number {
+  const raw = process.env[key];
+  if (raw == null || raw === "") return fallback;
+  const n = parseInt(raw, 10);
+  if (!Number.isFinite(n)) return fallback;
+  let v = n;
+  if (bounds?.min != null) v = Math.max(bounds.min, v);
+  if (bounds?.max != null) v = Math.min(bounds.max, v);
+  return v;
+}
+
 // ============================================================
-// CONFIGURATION
+// CONFIGURATION (env — see .env comments for defaults)
 // ============================================================
-const WATCHLIST_STOCKS = ["AAPL", "NVDA", "TSLA", "MSFT", "AMZN", "GOOGL", "META", "AMD", "NFLX", "SPY"];
-const CRYPTO_SYMBOLS = ["BTC/USD"];
-const MAX_POSITION_SIZE = 0.05; // 5% of buying power per trade
-const STOP_LOSS_PCT = 0.03; // 3% stop loss
-const TAKE_PROFIT_PCT = 0.06; // 6% take profit (2:1 reward/risk)
-const MAX_OPEN_TRADES = 5; // max positions opened by the bot
+const DEFAULT_WATCHLIST = [
+  "AAPL",
+  "NVDA",
+  "TSLA",
+  "MSFT",
+  "AMZN",
+  "GOOGL",
+  "META",
+  "AMD",
+  "NFLX",
+  "SPY",
+];
+const _watchlistParsed = parseEnvCommaList("TRADE_WATCHLIST", DEFAULT_WATCHLIST);
+const WATCHLIST_STOCKS = _watchlistParsed.length > 0 ? _watchlistParsed : DEFAULT_WATCHLIST;
+
+/** Alpaca stock stream: trading watchlist + chart page symbols (e.g. PLTR). */
+const ALPACA_STOCK_STREAM_SYMBOLS = Array.from(
+  new Set<string>([...WATCHLIST_STOCKS, ...CHART_PAGE_SYMBOLS]),
+);
+const DEFAULT_CRYPTO = ["BTC/USD"];
+const _cryptoParsed = parseEnvCommaList("TRADE_CRYPTO_SYMBOLS", DEFAULT_CRYPTO);
+const CRYPTO_SYMBOLS = _cryptoParsed.length > 0 ? _cryptoParsed : DEFAULT_CRYPTO;
+const MAX_POSITION_SIZE = parseEnvFloat("TRADE_MAX_POSITION_FRACTION", 0.05, {
+  min: 0.0001,
+  max: 1,
+});
+const STOP_LOSS_PCT = parseEnvFloat("TRADE_STOP_LOSS_PCT", 0.03, { min: 0.0001, max: 0.99 });
+const TAKE_PROFIT_PCT = parseEnvFloat("TRADE_TAKE_PROFIT_PCT", 0.06, { min: 0.0001, max: 0.99 });
+const MAX_OPEN_TRADES = parseEnvInt("TRADE_MAX_OPEN_TRADES", 5, { min: 1, max: 500 });
+const TRADE_BUDGET_CONFIDENCE_MULTIPLIER = parseEnvFloat(
+  "TRADE_BUDGET_CONFIDENCE_MULTIPLIER",
+  2,
+  { min: 0.01, max: 100 },
+);
+const TRADE_MIN_EFFECTIVE_CONFIDENCE = parseEnvFloat("TRADE_MIN_EFFECTIVE_CONFIDENCE", 0.15, {
+  min: 0,
+  max: 1,
+});
+const TRADE_MAX_ORDER_FRACTION_OF_BUYING_POWER = parseEnvFloat(
+  "TRADE_MAX_ORDER_FRACTION_OF_BUYING_POWER",
+  0.5,
+  { min: 0.01, max: 1 },
+);
+const TRADE_MIN_SIGNAL_STRENGTH = parseEnvFloat("TRADE_MIN_SIGNAL_STRENGTH", 0.35, {
+  min: 0,
+  max: 1,
+});
+const TRADE_ENTRY_PROBABILITY = parseEnvFloat("TRADE_ENTRY_PROBABILITY", 0.4, {
+  min: 0,
+  max: 1,
+});
 const OPTION_MULTIPLIER = 100; // shares per contract
 const MAX_OPTION_CONTRACTS = Math.min(
   10,
@@ -558,12 +644,16 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
   const weights = JSON.parse(agentState.strategyWeights);
   const strategyWeight = weights[signal.strategy] || 0.25;
   const effectiveConfidence = signal.strength * strategyWeight;
-  if (effectiveConfidence < 0.15) return null;
+  if (effectiveConfidence < TRADE_MIN_EFFECTIVE_CONFIDENCE) return null;
 
   try {
     const account = await alpaca.getAccount();
     const buyingPower = parseFloat(account.buying_power);
-    const maxBudget = buyingPower * MAX_POSITION_SIZE * effectiveConfidence * 2;
+    const maxBudget =
+      buyingPower *
+      MAX_POSITION_SIZE *
+      effectiveConfidence *
+      TRADE_BUDGET_CONFIDENCE_MULTIPLIER;
 
     const side = signal.direction === "bullish" ? "buy" : "sell";
     const isCrypto = signal.symbol.includes("/");
@@ -598,12 +688,13 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
           return null;
         }
         const costPerContract = picked.premium * OPTION_MULTIPLIER;
-        if (costPerContract <= 0 || costPerContract > buyingPower * 0.5) return null;
+        const maxBpFrac = TRADE_MAX_ORDER_FRACTION_OF_BUYING_POWER;
+        if (costPerContract <= 0 || costPerContract > buyingPower * maxBpFrac) return null;
         const contracts = Math.max(
           1,
           Math.min(MAX_OPTION_CONTRACTS, Math.floor(maxBudget / costPerContract)),
         );
-        if (contracts * costPerContract > buyingPower * 0.5) return null;
+        if (contracts * costPerContract > buyingPower * maxBpFrac) return null;
 
         orderSymbol = picked.occSymbol;
         quantity = contracts;
@@ -616,8 +707,18 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
     }
 
     if (!openedListedOption) {
-      quantity = Math.max(1, Math.floor(maxBudget / priceData.price));
-      if (quantity * priceData.price > buyingPower * 0.5) return null;
+      const maxNotional = buyingPower * TRADE_MAX_ORDER_FRACTION_OF_BUYING_POWER;
+      if (isCrypto) {
+        // Fractional coins — whole-coin Math.max(1, floor(...)) made min order ~1 BTC (always rejected).
+        let q = Math.min(maxBudget / priceData.price, maxNotional / priceData.price);
+        q = Math.floor(q * 100_000) / 100_000;
+        if (q <= 0 || q * priceData.price < 1) return null;
+        if (q * priceData.price > maxNotional) return null;
+        quantity = q;
+      } else {
+        quantity = Math.max(1, Math.floor(maxBudget / priceData.price));
+        if (quantity * priceData.price > maxNotional) return null;
+      }
       entryUnitPrice = priceData.price;
       tradeType = isCrypto ? "crypto" : "stock";
       orderType = "market";
@@ -657,14 +758,18 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
 
     const created = await storage.createTrade(trade);
 
-    await storage.createSignal({
-      symbol: signal.symbol,
-      strategy: signal.strategy,
-      direction: signal.direction,
-      strength: signal.strength,
-      reason: `EXECUTED: ${signal.reason} (Order ID: ${order.id}; ${orderSymbol})`,
-      timestamp: new Date().toISOString(),
-    });
+    try {
+      await storage.createSignal({
+        symbol: signal.symbol,
+        strategy: signal.strategy,
+        direction: signal.direction,
+        strength: signal.strength,
+        reason: `EXECUTED: ${signal.reason} (Order ID: ${order.id}; ${orderSymbol})`,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (e) {
+      console.error("[signals] createSignal (executed) failed:", e);
+    }
 
     return created;
   } catch (err) {
@@ -807,7 +912,7 @@ function isPreCloseEodWindow(): boolean {
 let lastFullAlpacaFlattenNyYmd: string | null = null;
 
 function nyCalendarYmd(): string {
-  return new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+  return torontoCalendarYmd(new Date());
 }
 
 async function endOfDayPass(): Promise<void> {
@@ -908,7 +1013,7 @@ let tradingInterval: ReturnType<typeof setInterval> | null = null;
 
 export function restartAlpacaMarketDataStreams(): void {
   alpacaMarketStream.restartMarketDataStreams({
-    stocks: [...WATCHLIST_STOCKS],
+    stocks: [...ALPACA_STOCK_STREAM_SYMBOLS],
     crypto: [...CRYPTO_SYMBOLS],
   });
 }
@@ -918,7 +1023,7 @@ export async function startTradingEngine() {
 
   console.log("Trading engine starting — seeding data...");
   alpacaMarketStream.startMarketDataStreams({
-    stocks: WATCHLIST_STOCKS,
+    stocks: ALPACA_STOCK_STREAM_SYMBOLS,
     crypto: CRYPTO_SYMBOLS,
   });
   await seedHistoricalBars();
@@ -967,47 +1072,54 @@ export async function startTradingEngine() {
       // Check exits for bot-opened trades
       await checkAndCloseTrades();
 
-      // Only open new trades during market hours (or crypto anytime)
+      // US stocks only while equity session is open; crypto (BTC) is evaluated every tick (24/7).
       const isOpen = cachedMarketClock?.is_open ?? false;
-      const botOpenTrades = await storage.getOpenTrades();
-      if (botOpenTrades.length >= MAX_OPEN_TRADES) return;
+      let openBotCount = (await storage.getOpenTrades()).length;
 
-      const symbols = isOpen ? WATCHLIST_STOCKS : CRYPTO_SYMBOLS;
-      const priceCache = isOpen ? cachedStockData : cachedCryptoData;
+      const symbols: string[] = [
+        ...(isOpen ? WATCHLIST_STOCKS : []),
+        ...CRYPTO_SYMBOLS,
+      ];
 
       for (const symbol of symbols) {
-        const priceData = priceCache[symbol];
+        const priceData = symbol.includes("/")
+          ? cachedCryptoData[symbol]
+          : cachedStockData[symbol];
         if (!priceData || priceData.price === 0) continue;
 
         // No new US stock/option entries in the pre-close flatten window
         if (!symbol.includes("/") && isPreCloseEodWindow()) continue;
 
-        const signals = [
+        const strategySignals = [
           momentumStrategy(priceData),
           meanReversionStrategy(priceData),
           sentimentStrategy(priceData),
         ];
-        if (!symbol.includes("/")) signals.push(optionsStrategy(priceData));
+        if (!symbol.includes("/")) strategySignals.push(optionsStrategy(priceData));
 
-        // Store signals for display
-        for (const sig of signals) {
-          await storage.createSignal({
-            symbol: sig.symbol,
-            strategy: sig.strategy,
-            direction: sig.direction,
-            strength: sig.strength,
-            reason: sig.reason,
-            timestamp: new Date().toISOString(),
-          });
+        // Always persist signals (do not skip when max open trades — that hid all signals)
+        for (const sig of strategySignals) {
+          try {
+            await storage.createSignal({
+              symbol: sig.symbol,
+              strategy: sig.strategy,
+              direction: sig.direction,
+              strength: sig.strength,
+              reason: sig.reason,
+              timestamp: new Date().toISOString(),
+            });
+          } catch (e) {
+            console.error("[signals] createSignal failed:", e);
+          }
         }
 
         // Pick best signal weighted by strategy weights
         const agentState = await storage.getAgentReward();
         const weights = agentState ? JSON.parse(agentState.strategyWeights) : {};
-        let bestSignal = signals[0];
+        let bestSignal = strategySignals[0]!;
         let bestScore = 0;
 
-        for (const sig of signals) {
+        for (const sig of strategySignals) {
           const weight = weights[sig.strategy] || 0.25;
           const score = sig.strength * weight;
           if (sig.direction !== "neutral" && score > bestScore) {
@@ -1017,9 +1129,14 @@ export async function startTradingEngine() {
         }
 
         // Execute if strong enough (with throttle — ~40% chance to prevent overtrading)
-        if (bestSignal.strength > 0.35 && bestSignal.direction !== "neutral") {
-          if (Math.random() > 0.6) {
-            await executeTrade(bestSignal, priceData);
+        if (
+          openBotCount < MAX_OPEN_TRADES &&
+          bestSignal.strength > TRADE_MIN_SIGNAL_STRENGTH &&
+          bestSignal.direction !== "neutral"
+        ) {
+          if (Math.random() < TRADE_ENTRY_PROBABILITY) {
+            const created = await executeTrade(bestSignal, priceData);
+            if (created) openBotCount += 1;
           }
         }
       }

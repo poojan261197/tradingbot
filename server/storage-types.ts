@@ -12,6 +12,8 @@ import type {
 
 export interface IStorage {
   getTrades(): Promise<Trade[]>;
+  /** Bot trades opened on this Toronto calendar day (opened-at timestamp). */
+  getTradesForTorontoDay(dayYmd: string): Promise<Trade[]>;
   getOpenTrades(): Promise<Trade[]>;
   getClosedTrades(): Promise<Trade[]>;
   createTrade(trade: InsertTrade): Promise<Trade>;
@@ -21,6 +23,8 @@ export interface IStorage {
   updateAgentReward(reward: Partial<InsertAgentReward>): Promise<AgentReward>;
 
   getSignals(limit?: number): Promise<Signal[]>;
+  /** Signals whose timestamp falls on this Toronto calendar day (newest first). */
+  getSignalsForTorontoDay(dayYmd: string, limit?: number): Promise<Signal[]>;
   createSignal(signal: InsertSignal): Promise<Signal>;
 
   getPortfolio(): Promise<Portfolio>;
