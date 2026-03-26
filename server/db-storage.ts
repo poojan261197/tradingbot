@@ -154,6 +154,12 @@ export class DbStorage implements IStorage {
         status: t.status ?? "open",
         signal: t.signal,
         confidence: t.confidence,
+        mlProbability: t.mlProbability ?? null,
+        mlConfidence: t.mlConfidence ?? null,
+        mlDecision: t.mlDecision ?? null,
+        mlThreshold: t.mlThreshold ?? null,
+        mlModel: t.mlModel ?? null,
+        mlFeaturesJson: t.mlFeaturesJson ?? null,
         timestamp: t.timestamp,
         closedAt: t.closedAt ?? null,
       })
@@ -252,7 +258,15 @@ export class DbStorage implements IStorage {
         strategy: s.strategy,
         direction: s.direction,
         strength: s.strength,
+        rawDirection: s.rawDirection ?? null,
+        rawStrength: s.rawStrength ?? null,
+        status: s.status ?? "candidate",
         reason: s.reason,
+        mlProbability: s.mlProbability ?? null,
+        mlConfidence: s.mlConfidence ?? null,
+        mlDecision: s.mlDecision ?? null,
+        mlThreshold: s.mlThreshold ?? null,
+        mlModel: s.mlModel ?? null,
         timestamp: s.timestamp,
       })
       .returning()

@@ -105,16 +105,86 @@ interface DashboardData {
     kellyRecommendedMaxPositionPct: number;
     kellyEnoughHistory: boolean;
   };
+  mlSummary: {
+    model: string;
+    generatedAt: string;
+    sampleSize: number;
+    tradesWithMl: number;
+    tradesWithFeatures: number;
+    enoughData: boolean;
+    averageProbability: number | null;
+    averageConfidence: number | null;
+    averageThreshold: number | null;
+    realizedWinRate: number | null;
+    brierScore: number | null;
+    calibration: Array<{
+      label: string;
+      minProbability: number;
+      maxProbability: number;
+      tradeCount: number;
+      winRate: number | null;
+      avgPnl: number | null;
+      avgProbability: number | null;
+    }>;
+    strategyBreakdown: Array<{
+      strategy: string;
+      tradeCount: number;
+      winRate: number | null;
+      avgPnl: number | null;
+      avgProbability: number | null;
+    }>;
+    featureInsights: Array<{
+      feature: string;
+      label: string;
+      winnerAverage: number | null;
+      loserAverage: number | null;
+      delta: number | null;
+    }>;
+    readiness: {
+      targetTrades: number;
+      collectedTrades: number;
+      remainingTrades: number;
+      progressRatio: number;
+      status: "not_ready" | "ready_to_train";
+      featureTradeWinRate: number | null;
+      recentTradeRatePerDay: number | null;
+      estimatedDaysToTarget: number | null;
+    };
+    featureQuality: {
+      completeFeatureTrades: number;
+      missingFeatureTrades: number;
+      nullFeatureCounts: Array<{
+        feature: string;
+        label: string;
+        count: number;
+      }>;
+      lowVarianceFeatures: Array<{
+        feature: string;
+        label: string;
+        stdDev: number;
+      }>;
+      highCorrelationPairs: Array<{
+        pair: string;
+        correlation: number;
+      }>;
+    };
+  };
   signals: Array<{
     id: number;
     symbol: string;
     strategy: string;
     direction: string;
     strength: number;
+    rawDirection: string;
+    rawStrength: number;
+    status: "candidate" | "filtered" | "executed";
     reason: string;
     timestamp: string;
+    mlProbability: number | null;
     mlConfidence: number | null;
     mlDecision: "allow" | "block" | "unknown";
+    mlThreshold: number | null;
+    mlModel: string | null;
   }>;
   equityCurve: Array<{ timestamp: string; value: number }>;
   marketData: {
@@ -171,6 +241,31 @@ interface AlpacaAdminStatus {
   updatedAt: string | null;
 }
 
+interface MlBackfillReport {
+  totalEligible: number;
+  results: Array<{
+    tradeId: number;
+    symbol: string;
+    assetType: "stock" | "crypto" | "option";
+    strategy: string;
+    entryTime: string;
+    reconstructable: boolean;
+    failureReason?: string;
+    expectedQuality?: "high" | "medium" | "low";
+    featurePreview?: Record<string, number>;
+  }>;
+  summary: {
+    reconstructable: number;
+    notReconstructable: number;
+    qualityBreakdown: {
+      high: number;
+      medium: number;
+      low: number;
+    };
+    failureReasons: Record<string, number>;
+  };
+}
+
 interface BotTradeRecord {
   id: number;
   symbol: string;
@@ -209,6 +304,22 @@ function formatPct(value: number): string {
 
 function formatRatioPct(value: number): string {
   return `${(value * 100).toFixed(2)}%`;
+}
+
+function formatRatioPctCompact(value: number | null): string {
+  return value == null ? "—" : `${(value * 100).toFixed(1)}%`;
+}
+
+function formatSignedNumber(value: number | null, digits = 2): string {
+  if (value == null) return "—";
+  return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}`;
+}
+
+function formatDaysEstimate(value: number | null): string {
+  if (value == null) return "—";
+  if (value === 0) return "Ready now";
+  if (value < 1) return "<1 day";
+  return `${value.toFixed(1)} days`;
 }
 
 function formatTime(ts: string): string {
@@ -270,6 +381,18 @@ function getRegimeBadgeClass(
   return "border-slate-500/30 bg-slate-500/10 text-slate-500";
 }
 
+function getSignalStatusBadgeClass(status: DashboardData["signals"][number]["status"]): string {
+  if (status === "executed") return "border-green-500/30 bg-green-500/10 text-green-500";
+  if (status === "filtered") return "border-red-500/30 bg-red-500/10 text-red-500";
+  return "border-blue-500/30 bg-blue-500/10 text-blue-500";
+}
+
+function getSignalStatusLabel(status: DashboardData["signals"][number]["status"]): string {
+  if (status === "executed") return "Executed";
+  if (status === "filtered") return "Filtered";
+  return "Candidate";
+}
+
 function KpiCard({ title, value, subtitle, icon: Icon, trend }: {
   title: string;
   value: string;
@@ -304,6 +427,7 @@ export default function Dashboard() {
   const [apiKeyId, setApiKeyId] = useState("");
   const [apiSecretKey, setApiSecretKey] = useState("");
   const [signalsTradesDay, setSignalsTradesDay] = useState(() => torontoTodayYmd());
+  const [mlBackfillReport, setMlBackfillReport] = useState<MlBackfillReport | null>(null);
 
   const { data, isLoading } = useQuery<DashboardData>({
     queryKey: ["/api/dashboard", signalsTradesDay],
@@ -376,6 +500,29 @@ export default function Dashboard() {
     },
   });
 
+  const runMlBackfillDryRun = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/ml/backfill", {
+        dryRun: true,
+      });
+      return res.json() as Promise<MlBackfillReport>;
+    },
+    onSuccess: (report) => {
+      setMlBackfillReport(report);
+      toast({
+        title: "Dry run complete",
+        description: `${report.summary.reconstructable} of ${report.totalEligible} trades look reconstructable.`,
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Dry run failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
   if (isLoading || !data) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
@@ -393,6 +540,7 @@ export default function Dashboard() {
     agentReward,
     positions,
     riskSummary,
+    mlSummary,
     signals,
     equityCurve,
     marketData,
@@ -1102,6 +1250,269 @@ export default function Dashboard() {
                 </p>
               </CardHeader>
               <CardContent className="p-0 pt-2">
+                <div className="px-4 pb-4">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          ML Readiness
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlSummary.readiness.collectedTrades}/{mlSummary.readiness.targetTrades} feature-rich trades
+                        </p>
+                      </div>
+                      <span
+                        className={`text-[10px] font-medium ${
+                          mlSummary.readiness.status === "ready_to_train"
+                            ? "text-green-500"
+                            : "text-amber-600 dark:text-amber-500"
+                        }`}
+                      >
+                        {mlSummary.readiness.status === "ready_to_train"
+                          ? "READY TO TRAIN"
+                          : "NOT READY"}
+                      </span>
+                    </div>
+                    <div className="mt-3 grid gap-3 md:grid-cols-4">
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Progress
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {formatRatioPctCompact(mlSummary.readiness.progressRatio)}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {mlSummary.readiness.remainingTrades} trades remaining
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Feature Win Rate
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {formatRatioPctCompact(mlSummary.readiness.featureTradeWinRate)}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Based on saved feature snapshots
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Trade Rate
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlSummary.readiness.recentTradeRatePerDay == null
+                            ? "—"
+                            : `${mlSummary.readiness.recentTradeRatePerDay.toFixed(2)}/day`}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Recent closed-trade pace
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          ETA To Target
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {formatDaysEstimate(mlSummary.readiness.estimatedDaysToTarget)}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          At the current collection pace
+                        </p>
+                      </div>
+                    </div>
+                    <div className="mt-3 h-2 overflow-hidden rounded-full bg-muted">
+                      <div
+                        className={`h-full rounded-full ${
+                          mlSummary.readiness.status === "ready_to_train" ? "bg-green-500" : "bg-amber-500"
+                        }`}
+                        style={{ width: `${Math.min(100, mlSummary.readiness.progressRatio * 100)}%` }}
+                      />
+                    </div>
+                    <div className="mt-3 flex items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={runMlBackfillDryRun.isPending}
+                        onClick={() => runMlBackfillDryRun.mutate()}
+                      >
+                        {runMlBackfillDryRun.isPending ? "Running…" : "Run Dry Run"}
+                      </Button>
+                      <span className="text-[10px] text-muted-foreground">
+                        Reconstruct older closed trades without writing to the database.
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                {mlBackfillReport && (
+                  <div className="px-4 pb-4">
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                      <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                        Backfill Dry Run
+                      </p>
+                      <div className="mt-2 grid gap-3 md:grid-cols-4">
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            Eligible
+                          </p>
+                          <p className="mt-1 text-sm font-medium">{mlBackfillReport.totalEligible}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            Reconstructable
+                          </p>
+                          <p className="mt-1 text-sm font-medium">{mlBackfillReport.summary.reconstructable}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            High Quality
+                          </p>
+                          <p className="mt-1 text-sm font-medium">{mlBackfillReport.summary.qualityBreakdown.high}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            Low Quality
+                          </p>
+                          <p className="mt-1 text-sm font-medium">{mlBackfillReport.summary.qualityBreakdown.low}</p>
+                        </div>
+                      </div>
+                      <div className="mt-3 grid gap-3 md:grid-cols-2">
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                          <p className="text-foreground">Quality breakdown</p>
+                          <p className="mt-1 text-muted-foreground">high: {mlBackfillReport.summary.qualityBreakdown.high}</p>
+                          <p className="text-muted-foreground">medium: {mlBackfillReport.summary.qualityBreakdown.medium}</p>
+                          <p className="text-muted-foreground">low: {mlBackfillReport.summary.qualityBreakdown.low}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                          <p className="text-foreground">Failure reasons</p>
+                          {Object.keys(mlBackfillReport.summary.failureReasons).length === 0 ? (
+                            <p className="mt-1 text-muted-foreground">No failures in this dry run.</p>
+                          ) : (
+                            Object.entries(mlBackfillReport.summary.failureReasons).map(([reason, count]) => (
+                              <p key={reason} className="mt-1 text-muted-foreground">
+                                {reason}: {count}
+                              </p>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <div className="px-4 pb-4">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Feature Quality Monitor
+                    </p>
+                    <div className="mt-2 grid gap-3 md:grid-cols-3">
+                      <div className="space-y-1.5 text-[11px]">
+                        <p className="text-foreground">
+                          Complete snapshots: {mlSummary.featureQuality.completeFeatureTrades}
+                        </p>
+                        <p className="text-muted-foreground">
+                          Missing fields: {mlSummary.featureQuality.missingFeatureTrades}
+                        </p>
+                        {mlSummary.featureQuality.nullFeatureCounts.length === 0 ? (
+                          <p className="text-muted-foreground">No null-heavy features flagged yet.</p>
+                        ) : (
+                          mlSummary.featureQuality.nullFeatureCounts.map((item) => (
+                            <p key={item.feature} className="text-muted-foreground">
+                              {item.label}: {item.count} missing
+                            </p>
+                          ))
+                        )}
+                      </div>
+                      <div className="space-y-1.5 text-[11px]">
+                        <p className="text-foreground">Low-variance features</p>
+                        {mlSummary.featureQuality.lowVarianceFeatures.length === 0 ? (
+                          <p className="text-muted-foreground">No low-variance features flagged yet.</p>
+                        ) : (
+                          mlSummary.featureQuality.lowVarianceFeatures.map((item) => (
+                            <p key={item.feature} className="text-muted-foreground">
+                              {item.label}: stdev {item.stdDev.toFixed(3)}
+                            </p>
+                          ))
+                        )}
+                      </div>
+                      <div className="space-y-1.5 text-[11px]">
+                        <p className="text-foreground">Highly correlated pairs</p>
+                        {mlSummary.featureQuality.highCorrelationPairs.length === 0 ? (
+                          <p className="text-muted-foreground">No redundant feature pairs flagged yet.</p>
+                        ) : (
+                          mlSummary.featureQuality.highCorrelationPairs.map((item) => (
+                            <p key={item.pair} className="text-muted-foreground">
+                              {item.pair}: {item.correlation.toFixed(2)}
+                            </p>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3 px-4 pb-4 md:grid-cols-4">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      ML Model
+                    </p>
+                    <p className="mt-1 text-sm font-medium">{mlSummary.model}</p>
+                    <p className="text-[10px] text-muted-foreground">
+                      Coverage {mlSummary.tradesWithFeatures}/{mlSummary.tradesWithMl} feature-rich trades
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Avg Probability
+                    </p>
+                    <p className="mt-1 text-sm font-medium">
+                      {formatRatioPctCompact(mlSummary.averageProbability)}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      Threshold {formatRatioPctCompact(mlSummary.averageThreshold)}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Realized Win Rate
+                    </p>
+                    <p className="mt-1 text-sm font-medium">
+                      {formatRatioPctCompact(mlSummary.realizedWinRate)}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      {mlSummary.enoughData ? "Enough data for calibration" : "Still warming up"}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Brier Score
+                    </p>
+                    <p className="mt-1 text-sm font-medium">
+                      {mlSummary.brierScore == null ? "—" : mlSummary.brierScore.toFixed(3)}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">Lower is better</p>
+                  </div>
+                </div>
+                {mlSummary.featureInsights.length > 0 && (
+                  <div className="px-4 pb-4">
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                      <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                        Feature Readiness
+                      </p>
+                      <div className="mt-2 space-y-1.5">
+                        {mlSummary.featureInsights.map((insight) => (
+                          <div
+                            key={insight.feature}
+                            className="flex items-center justify-between gap-4 text-[11px]"
+                          >
+                            <span className="text-foreground">{insight.label}</span>
+                            <span className="text-muted-foreground">
+                              winners {formatSignedNumber(insight.winnerAverage)} · losers {formatSignedNumber(insight.loserAverage)} · delta {formatSignedNumber(insight.delta)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
                 {recentSignals.length === 0 ? (
                   <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                     <Zap className="h-8 w-8 mb-2 opacity-50" />
@@ -1118,8 +1529,9 @@ export default function Dashboard() {
                           <th className="text-left p-3 text-muted-foreground font-medium">Time</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Strategy</th>
-                          <th className="text-left p-3 text-muted-foreground font-medium">Direction</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Signal</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Strength</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Status</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">ML</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Reason</th>
                         </tr>
@@ -1135,25 +1547,38 @@ export default function Dashboard() {
                               </Badge>
                             </td>
                             <td className="p-3">
-                              <span className={`flex items-center gap-1 ${sig.direction === "bullish" ? "text-profit" : sig.direction === "bearish" ? "text-loss" : "text-muted-foreground"}`}>
-                                {sig.direction === "bullish" ? <TrendingUp className="h-3 w-3" /> : sig.direction === "bearish" ? <TrendingDown className="h-3 w-3" /> : <Minus className="h-3 w-3" />}
-                                {sig.direction}
+                              <span className={`flex items-center gap-1 ${sig.rawDirection === "bullish" ? "text-profit" : sig.rawDirection === "bearish" ? "text-loss" : "text-muted-foreground"}`}>
+                                {sig.rawDirection === "bullish" ? <TrendingUp className="h-3 w-3" /> : sig.rawDirection === "bearish" ? <TrendingDown className="h-3 w-3" /> : <Minus className="h-3 w-3" />}
+                                {sig.rawDirection}
                               </span>
                             </td>
                             <td className="p-3">
                               <div className="flex items-center gap-1.5">
                                 <div className="w-10 h-1.5 bg-muted rounded-full overflow-hidden">
-                                  <div className={`h-full rounded-full ${sig.direction === "bullish" ? "bg-green-500" : sig.direction === "bearish" ? "bg-red-500" : "bg-yellow-500"}`} style={{ width: `${sig.strength * 100}%` }} />
+                                  <div className={`h-full rounded-full ${sig.rawDirection === "bullish" ? "bg-green-500" : sig.rawDirection === "bearish" ? "bg-red-500" : "bg-yellow-500"}`} style={{ width: `${sig.rawStrength * 100}%` }} />
                                 </div>
-                                <span className="tabular-nums text-muted-foreground">{(sig.strength * 100).toFixed(0)}%</span>
+                                <span className="tabular-nums text-muted-foreground">{(sig.rawStrength * 100).toFixed(0)}%</span>
                               </div>
                             </td>
                             <td className="p-3">
-                              {sig.mlConfidence == null ? (
+                              <Badge
+                                variant="outline"
+                                className={`text-[10px] ${getSignalStatusBadgeClass(sig.status)}`}
+                              >
+                                {getSignalStatusLabel(sig.status)}
+                              </Badge>
+                            </td>
+                            <td className="p-3">
+                              {sig.mlProbability == null ? (
                                 <span className="text-muted-foreground">—</span>
                               ) : (
                                 <Badge
                                   variant="outline"
+                                  title={
+                                    sig.mlModel
+                                      ? `${sig.mlModel} · probability ${(sig.mlProbability * 100).toFixed(0)}% · confidence ${sig.mlConfidence == null ? "—" : `${(sig.mlConfidence * 100).toFixed(0)}%`}`
+                                      : undefined
+                                  }
                                   className={`text-[10px] ${
                                     sig.mlDecision === "allow"
                                       ? "border-green-500/30 text-green-500"
@@ -1162,7 +1587,7 @@ export default function Dashboard() {
                                         : "border-border/50 text-muted-foreground"
                                   }`}
                                 >
-                                  {(sig.mlConfidence * 100).toFixed(0)}%
+                                  {(sig.mlProbability * 100).toFixed(0)}%
                                 </Badge>
                               )}
                             </td>

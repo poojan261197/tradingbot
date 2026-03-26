@@ -86,6 +86,12 @@ export class MemStorage implements IStorage {
       pnl: trade.pnl ?? null,
       closedAt: trade.closedAt ?? null,
       status: trade.status ?? "open",
+      mlProbability: trade.mlProbability ?? null,
+      mlConfidence: trade.mlConfidence ?? null,
+      mlDecision: trade.mlDecision ?? null,
+      mlThreshold: trade.mlThreshold ?? null,
+      mlModel: trade.mlModel ?? null,
+      mlFeaturesJson: trade.mlFeaturesJson ?? null,
     };
     this.trades.set(id, newTrade);
     return newTrade;
@@ -127,7 +133,18 @@ export class MemStorage implements IStorage {
 
   async createSignal(signal: InsertSignal): Promise<Signal> {
     const id = this.signalId++;
-    const newSignal: Signal = { ...signal, id };
+    const newSignal: Signal = {
+      ...signal,
+      id,
+      rawDirection: signal.rawDirection ?? null,
+      rawStrength: signal.rawStrength ?? null,
+      status: signal.status ?? "candidate",
+      mlProbability: signal.mlProbability ?? null,
+      mlConfidence: signal.mlConfidence ?? null,
+      mlDecision: signal.mlDecision ?? null,
+      mlThreshold: signal.mlThreshold ?? null,
+      mlModel: signal.mlModel ?? null,
+    };
     this.signals.set(id, newSignal);
     return newSignal;
   }

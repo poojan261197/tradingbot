@@ -15,6 +15,12 @@ export const trades = sqliteTable("trades", {
   status: text("status").notNull().default("open"),
   signal: text("signal").notNull(),
   confidence: real("confidence").notNull(),
+  mlProbability: real("ml_probability"),
+  mlConfidence: real("ml_confidence"),
+  mlDecision: text("ml_decision"),
+  mlThreshold: real("ml_threshold"),
+  mlModel: text("ml_model"),
+  mlFeaturesJson: text("ml_features_json"),
   timestamp: text("timestamp").notNull(),
   closedAt: text("closed_at"),
 });
@@ -36,7 +42,15 @@ export const signals = sqliteTable("signals", {
   strategy: text("strategy").notNull(),
   direction: text("direction").notNull(),
   strength: real("strength").notNull(),
+  rawDirection: text("raw_direction"),
+  rawStrength: real("raw_strength"),
+  status: text("status").notNull().default("candidate"),
   reason: text("reason").notNull(),
+  mlProbability: real("ml_probability"),
+  mlConfidence: real("ml_confidence"),
+  mlDecision: text("ml_decision"),
+  mlThreshold: real("ml_threshold"),
+  mlModel: text("ml_model"),
   timestamp: text("timestamp").notNull(),
 });
 

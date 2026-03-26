@@ -21,8 +21,8 @@ import {
   summarizeSectorExposure,
   type DynamicExitThresholds,
 } from "./risk/portfolio-risk";
-import { buildFeatureVector } from "./ml/feature-engineering";
-import { predictSignalProbability } from "./ml/predictor";
+import { buildFeatureVector, type MlFeatureVector } from "./ml/feature-engineering";
+import { predictSignalProbability, type MlPrediction } from "./ml/predictor";
 import { getSymbolSentiment, isSentimentAligned } from "./sentiment/sentiment-scorer";
 import { isNewsApiConfigured } from "./sentiment/news-aggregator";
 
@@ -630,7 +630,7 @@ function findMatchingPosition(
 // TECHNICAL INDICATORS
 // ============================================================
 
-function calculateRSI(prices: number[], period = 14): number {
+export function calculateRSI(prices: number[], period = 14): number {
   if (prices.length < period + 1) return 50;
   let gains = 0, losses = 0;
   for (let i = prices.length - period; i < prices.length; i++) {
@@ -644,13 +644,13 @@ function calculateRSI(prices: number[], period = 14): number {
   return 100 - (100 / (1 + avgGain / avgLoss));
 }
 
-function calculateSMA(prices: number[], period: number): number {
+export function calculateSMA(prices: number[], period: number): number {
   if (prices.length < period) return prices[prices.length - 1] || 0;
   const slice = prices.slice(-period);
   return slice.reduce((a, b) => a + b, 0) / period;
 }
 
-function calculateMACD(prices: number[]): { macd: number; signal: number } {
+export function calculateMACD(prices: number[]): { macd: number; signal: number } {
   const ema12 = calculateEMA(prices, 12);
   const ema26 = calculateEMA(prices, 26);
   const macd = ema12 - ema26;
@@ -667,7 +667,7 @@ function calculateEMA(prices: number[], period: number): number {
   return ema;
 }
 
-function calculateBollinger(prices: number[], period: number): { upper: number; lower: number } {
+export function calculateBollinger(prices: number[], period: number): { upper: number; lower: number } {
   const sma = calculateSMA(prices, period);
   const slice = prices.slice(-Math.min(period, prices.length));
   const variance = slice.reduce((sum, p) => sum + Math.pow(p - sma, 2), 0) / slice.length;
@@ -675,7 +675,7 @@ function calculateBollinger(prices: number[], period: number): { upper: number; 
   return { upper: sma + 2 * std, lower: sma - 2 * std };
 }
 
-function calculateATR(prices: number[], period = 14): number {
+export function calculateATR(prices: number[], period = 14): number {
   if (prices.length < 2) return 0;
   let sum = 0;
   const start = Math.max(1, prices.length - period);
@@ -689,15 +689,51 @@ function calculateATR(prices: number[], period = 14): number {
 // STRATEGY ENGINES
 // ============================================================
 
-interface StrategySignal {
+export interface StrategySignal {
   symbol: string;
   direction: "bullish" | "bearish" | "neutral";
   strength: number;
   strategy: string;
   reason: string;
+  mlPrediction?: MlPrediction | null;
+  mlFeatures?: MlFeatureVector | null;
 }
 
-function momentumStrategy(data: PriceData): StrategySignal {
+function buildMlTelemetryFields(prediction?: MlPrediction | null) {
+  return {
+    mlProbability: prediction?.probability ?? null,
+    mlConfidence: prediction?.confidence ?? null,
+    mlDecision: prediction?.decision ?? null,
+    mlThreshold: prediction?.threshold ?? null,
+    mlModel: prediction?.model ?? null,
+  };
+}
+
+function serializeMlFeatures(features?: MlFeatureVector | null): string | null {
+  if (!features) return null;
+  try {
+    return JSON.stringify(features);
+  } catch {
+    return null;
+  }
+}
+
+function buildSignalSnapshotFields(
+  signal: Pick<StrategySignal, "direction" | "strength" | "mlPrediction">,
+  status: "candidate" | "filtered" | "executed",
+) {
+  const isFiltered = status === "filtered";
+  return {
+    direction: isFiltered ? ("neutral" as const) : signal.direction,
+    strength: isFiltered ? 0 : signal.strength,
+    rawDirection: signal.direction,
+    rawStrength: signal.strength,
+    status,
+    ...buildMlTelemetryFields(signal.mlPrediction),
+  };
+}
+
+export function momentumStrategy(data: PriceData): StrategySignal {
   let score = 0;
   const reasons: string[] = [];
 
@@ -717,7 +753,7 @@ function momentumStrategy(data: PriceData): StrategySignal {
   return { symbol: data.symbol, direction, strength: Math.min(1, Math.abs(score)), strategy: "momentum", reason: reasons.join("; ") };
 }
 
-function meanReversionStrategy(data: PriceData): StrategySignal {
+export function meanReversionStrategy(data: PriceData): StrategySignal {
   let score = 0;
   const reasons: string[] = [];
 
@@ -739,7 +775,7 @@ function meanReversionStrategy(data: PriceData): StrategySignal {
   return { symbol: data.symbol, direction, strength: Math.min(1, Math.abs(score)), strategy: "mean_reversion", reason: reasons.join("; ") };
 }
 
-function sentimentStrategy(data: PriceData): StrategySignal {
+export function sentimentStrategy(data: PriceData): StrategySignal {
   let score = 0;
   const reasons: string[] = [];
 
@@ -758,7 +794,7 @@ function sentimentStrategy(data: PriceData): StrategySignal {
   return { symbol: data.symbol, direction, strength: Math.min(1, Math.abs(score)), strategy: "sentiment", reason: reasons.join("; ") };
 }
 
-function optionsStrategy(data: PriceData): StrategySignal {
+export function optionsStrategy(data: PriceData): StrategySignal {
   let score = 0;
   const reasons: string[] = [];
 
@@ -781,6 +817,68 @@ function optionsStrategy(data: PriceData): StrategySignal {
 
   const direction = score > 0.15 ? "bullish" : score < -0.15 ? "bearish" : "neutral";
   return { symbol: data.symbol, direction, strength: Math.min(1, Math.abs(score)), strategy: "options", reason: reasons.join("; ") };
+}
+
+export function buildPriceDataFromHistoricalBars(
+  symbol: string,
+  dailyBars: alpaca.StockBar[],
+  intradayBars: alpaca.StockBar[] = [],
+): PriceData | null {
+  const combinedBars = [...dailyBars, ...intradayBars].sort(
+    (left, right) => new Date(left.t).getTime() - new Date(right.t).getTime(),
+  );
+  if (combinedBars.length === 0) return null;
+
+  const latestBar = intradayBars[intradayBars.length - 1] ?? dailyBars[dailyBars.length - 1];
+  if (!latestBar) return null;
+
+  const previousCloseBar =
+    dailyBars.filter((bar) => new Date(bar.t).getTime() < new Date(latestBar.t).getTime()).at(-1) ??
+    latestBar;
+  const currentSessionBars = intradayBars.length > 0 ? intradayBars : [latestBar];
+  const priceHistory = combinedBars.map((bar) => bar.c);
+  const macd = calculateMACD(priceHistory);
+  const bollinger = calculateBollinger(priceHistory, 20);
+
+  return {
+    symbol,
+    price: round2(latestBar.c),
+    change: round2(latestBar.c - previousCloseBar.c),
+    changePct: previousCloseBar.c > 0 ? round2(((latestBar.c - previousCloseBar.c) / previousCloseBar.c) * 100) : 0,
+    volume: currentSessionBars.reduce((sum, bar) => sum + (bar.v || 0), 0),
+    high: Math.max(...currentSessionBars.map((bar) => bar.h)),
+    low: Math.min(...currentSessionBars.map((bar) => bar.l)),
+    open: currentSessionBars[0]?.o ?? latestBar.o,
+    prevClose: round2(previousCloseBar.c),
+    rsi: round2(calculateRSI(priceHistory)),
+    macd: round2(macd.macd),
+    macdSignal: round2(macd.signal),
+    sma20: round2(calculateSMA(priceHistory, 20)),
+    sma50: round2(calculateSMA(priceHistory, 50)),
+    bollingerUpper: round2(bollinger.upper),
+    bollingerLower: round2(bollinger.lower),
+    atr: round2(calculateATR(priceHistory)),
+    bid: round2(latestBar.c),
+    ask: round2(latestBar.c),
+  };
+}
+
+export function buildStrategySignalForPriceData(
+  strategy: string,
+  data: PriceData,
+): StrategySignal | null {
+  switch (strategy) {
+    case "momentum":
+      return momentumStrategy(data);
+    case "mean_reversion":
+      return meanReversionStrategy(data);
+    case "sentiment":
+      return sentimentStrategy(data);
+    case "options":
+      return optionsStrategy(data);
+    default:
+      return null;
+  }
 }
 
 // ============================================================
@@ -838,6 +936,7 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
   if (signal.direction === "neutral" || signal.strength < 0.3) return null;
 
   const marketRegime = getSymbolMarketRegime(signal.symbol);
+  const mlTelemetry = buildMlTelemetryFields(signal.mlPrediction);
 
   // ============================================================
   // SENTIMENT FILTER PHASE 1
@@ -863,9 +962,8 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
         await storage.createSignal({
           symbol: signal.symbol,
           strategy: signal.strategy,
-          direction: signal.direction,
-          strength: signal.strength,
           reason: `FILTERED: ${signal.reason} [Sentiment mismatch: ${sentimentScore.toFixed(2)}]${marketRegime ? ` [Regime: ${marketRegime.summary}]` : ""}`,
+          ...buildSignalSnapshotFields(signal, "filtered"),
           timestamp: new Date().toISOString(),
         });
         return null;
@@ -893,12 +991,11 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
     await storage.createSignal({
       symbol: signal.symbol,
       strategy: signal.strategy,
-      direction: signal.direction,
-      strength: signal.strength,
       reason: appendRegimeContext(
         `FILTERED: ${signal.reason} [Duplicate exposure: ${duplicateOpenTrade.symbol} already open]`,
         marketRegime,
       ),
+      ...buildSignalSnapshotFields(signal, "filtered"),
       timestamp: new Date().toISOString(),
     });
     return null;
@@ -924,12 +1021,11 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       await storage.createSignal({
         symbol: signal.symbol,
         strategy: signal.strategy,
-        direction: signal.direction,
-        strength: signal.strength,
         reason: appendRegimeContext(
           `FILTERED: ${signal.reason} [${correlationRisk.reason}]`,
           marketRegime,
         ),
+        ...buildSignalSnapshotFields(signal, "filtered"),
         timestamp: new Date().toISOString(),
       });
       return null;
@@ -945,12 +1041,11 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       await storage.createSignal({
         symbol: signal.symbol,
         strategy: signal.strategy,
-        direction: signal.direction,
-        strength: signal.strength,
         reason: appendRegimeContext(
           `FILTERED: ${signal.reason} [Sector cap hit: ${targetSector} at ${((currentSectorExposure?.weight ?? 0) * 100).toFixed(1)}%]`,
           marketRegime,
         ),
+        ...buildSignalSnapshotFields(signal, "filtered"),
         timestamp: new Date().toISOString(),
       });
       return null;
@@ -1100,6 +1195,8 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       status: "open",
       signal: `${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}`,
       confidence: effectiveConfidence,
+      ...mlTelemetry,
+      mlFeaturesJson: serializeMlFeatures(signal.mlFeatures),
       timestamp: new Date().toISOString(),
       closedAt: null,
     };
@@ -1110,9 +1207,8 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       await storage.createSignal({
         symbol: signal.symbol,
         strategy: signal.strategy,
-        direction: signal.direction,
-        strength: signal.strength,
         reason: `EXECUTED: ${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote} (Order ID: ${order.id}; ${orderSymbol})${marketRegime ? ` [Regime: ${marketRegime.summary}]` : ""}`,
+        ...buildSignalSnapshotFields(signal, "executed"),
         timestamp: new Date().toISOString(),
       });
     } catch (e) {
@@ -1482,6 +1578,8 @@ export async function startTradingEngine() {
           const signalWithMl: StrategySignal = {
             ...sig,
             reason: `${sig.reason} [ML ${(mlPrediction.probability * 100).toFixed(0)}%]`,
+            mlPrediction,
+            mlFeatures,
           };
           const compatibility = assessStrategyCompatibility(sig.strategy, marketRegime);
           if (compatibility.allowed && mlPrediction.decision === "allow") {
@@ -1517,9 +1615,11 @@ export async function startTradingEngine() {
             await storage.createSignal({
               symbol: evaluated.signal.symbol,
               strategy: evaluated.signal.strategy,
-              direction: evaluated.direction,
-              strength: evaluated.strength,
               reason: evaluated.reason,
+              ...buildSignalSnapshotFields(
+                evaluated.signal,
+                evaluated.allowed ? "candidate" : "filtered",
+              ),
               timestamp: new Date().toISOString(),
             });
           } catch (e) {

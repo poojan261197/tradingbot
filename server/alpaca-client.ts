@@ -268,6 +268,35 @@ export async function getStockBars(
   return data.bars || {};
 }
 
+export async function getStockBarsRange(
+  symbols: string[],
+  timeframe: string,
+  start: string,
+  end: string,
+): Promise<Map<string, StockBar[]>> {
+  const feed = process.env.ALPACA_STOCK_STREAM_FEED?.trim() || "iex";
+  const merged = new Map<string, StockBar[]>();
+  let pageToken: string | undefined;
+
+  do {
+    const params = new URLSearchParams({
+      symbols: symbols.join(","),
+      timeframe,
+      start,
+      end,
+      limit: "10000",
+      feed,
+    });
+    if (pageToken) params.set("page_token", pageToken);
+    const data = await alpacaFetch(`${DATA_URL}/stocks/bars?${params.toString()}`);
+    mergeBarPayload(merged, data.bars || {});
+    pageToken = data.next_page_token || undefined;
+  } while (pageToken);
+
+  sortBarMapOldestFirst(merged);
+  return merged;
+}
+
 // ============================================================
 // MARKET DATA — CRYPTO
 // ============================================================
@@ -292,6 +321,48 @@ export async function getCryptoBars(
     `${CRYPTO_DATA_URL}/bars?symbols=${symbols.join(",")}&timeframe=${timeframe}&limit=${limit}`
   );
   return data.bars || {};
+}
+
+export async function getCryptoBarsRange(
+  symbols: string[],
+  timeframe: string,
+  start: string,
+  end: string,
+): Promise<Map<string, StockBar[]>> {
+  const merged = new Map<string, StockBar[]>();
+  let pageToken: string | undefined;
+
+  do {
+    const params = new URLSearchParams({
+      symbols: symbols.join(","),
+      timeframe,
+      start,
+      end,
+      limit: "10000",
+    });
+    if (pageToken) params.set("page_token", pageToken);
+    const data = await alpacaFetch(`${CRYPTO_DATA_URL}/bars?${params.toString()}`);
+    mergeBarPayload(merged, data.bars || {});
+    pageToken = data.next_page_token || undefined;
+  } while (pageToken);
+
+  sortBarMapOldestFirst(merged);
+  return merged;
+}
+
+function mergeBarPayload(target: Map<string, StockBar[]>, payload: Record<string, StockBar[]>): void {
+  for (const [symbol, bars] of Object.entries(payload)) {
+    const nextBars = target.get(symbol) ?? [];
+    nextBars.push(...bars);
+    target.set(symbol, nextBars);
+  }
+}
+
+function sortBarMapOldestFirst(target: Map<string, StockBar[]>): void {
+  target.forEach((bars, symbol) => {
+    bars.sort((left, right) => new Date(left.t).getTime() - new Date(right.t).getTime());
+    target.set(symbol, bars);
+  });
 }
 
 // ============================================================

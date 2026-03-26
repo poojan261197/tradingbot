@@ -11,8 +11,7 @@ import {
   restartAlpacaMarketDataStreams, getPrimaryMarketRegime,
   getDynamicExitSnapshot, getHistoricalPriceSeries, getWatchlistConfig, getSymbolMarketRegime,
 } from "./trading-engine";
-import { buildFeatureVector } from "./ml/feature-engineering";
-import { predictSignalProbability } from "./ml/predictor";
+import { backfillTradeFeatures, summarizeHistoricalMlPerformance } from "./ml/model-training";
 import {
   computeKellySizing,
   resolveSectorForSymbol,
@@ -28,6 +27,12 @@ const alpacaCredsBodySchema = z.object({
   apiSecretKey: z.string().trim().min(8, "API secret is too short"),
 });
 
+const mlBackfillBodySchema = z.object({
+  dryRun: z.boolean(),
+  limit: z.number().int().positive().max(1000).optional(),
+  strategyFilter: z.string().trim().optional(),
+});
+
 function resolveQueryCalendarDay(queryDay: unknown): string {
   if (typeof queryDay === "string" && isValidCalendarDayParam(queryDay)) {
     return queryDay;
@@ -39,6 +44,20 @@ function maskKeyIdPreview(keyId: string): string {
   const k = keyId.trim();
   if (k.length <= 4) return "****";
   return `…${k.slice(-4)}`;
+}
+
+function normalizeMlDecision(value: string | null | undefined): "allow" | "block" | "unknown" {
+  return value === "allow" || value === "block" ? value : "unknown";
+}
+
+function normalizeSignalStatus(
+  value: string | null | undefined,
+  reason?: string | null,
+): "candidate" | "filtered" | "executed" {
+  if (value === "filtered" || value === "executed") return value;
+  if (reason?.startsWith("EXECUTED:")) return "executed";
+  if (reason?.startsWith("FILTERED:")) return "filtered";
+  return "candidate";
 }
 
 export async function registerRoutes(httpServer: Server, app: Express): Promise<void> {
@@ -121,18 +140,40 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.json({ ok: true });
   });
 
+  app.post("/api/admin/ml/backfill", async (req, res) => {
+    const parsed = mlBackfillBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const report = await backfillTradeFeatures(parsed.data);
+      res.json(report);
+    } catch (err) {
+      console.error("[admin/ml/backfill]", err);
+      res.status(500).json({
+        error: "Backfill failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
   // Start the trading engine
   startTradingEngine();
 
   // Dashboard summary — merges real Alpaca data + bot signals
   app.get("/api/dashboard", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
-    const [portfolio, agentReward, botOpenTrades, signals, equityCurve] = await Promise.all([
+    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades] = await Promise.all([
       storage.getPortfolio(),
       storage.getAgentReward(),
       storage.getOpenTrades(),
       storage.getSignalsForTorontoDay(calendarDay, 500),
       storage.getEquityCurve(),
+      storage.getClosedTrades(),
     ]);
 
     const marketData = getMarketData();
@@ -141,6 +182,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const clock = getAlpacaClock();
     const marketRegime = getPrimaryMarketRegime();
     const watchlistConfig = getWatchlistConfig();
+    const mlSummary = summarizeHistoricalMlPerformance(closedTrades.slice(0, 500));
 
     const openBotBySymbol = new Map(
       botOpenTrades.map((t) => [t.symbol, t] as const),
@@ -166,6 +208,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         unrealizedPnl: parseFloat(pos.unrealized_pl),
         unrealizedPnlPct: parseFloat(pos.unrealized_plpc) * 100,
         confidence: isBotLeg ? bot.confidence : 0,
+        mlProbability: isBotLeg ? bot.mlProbability : null,
+        mlConfidence: isBotLeg ? bot.mlConfidence : null,
+        mlDecision: isBotLeg ? normalizeMlDecision(bot.mlDecision) : "unknown",
+        mlModel: isBotLeg ? bot.mlModel : null,
         timestamp: isBotLeg ? bot.timestamp : "",
         signal: isBotLeg ? bot.signal : "Opened outside this bot (Alpaca position)",
         marketValue: parseFloat(pos.market_value),
@@ -201,6 +247,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           ? Math.round((unrealizedPnl / (trade.entryPrice * trade.quantity)) * 10000) / 100
           : 0,
         confidence: trade.confidence,
+        mlProbability: trade.mlProbability,
+        mlConfidence: trade.mlConfidence,
+        mlDecision: normalizeMlDecision(trade.mlDecision),
+        mlModel: trade.mlModel,
         timestamp: trade.timestamp,
         signal: trade.signal,
         marketValue: trade.quantity * priceData.price,
@@ -270,33 +320,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             return sum + Math.abs(pos.costBasis) * stopPct;
           }, 0) / portfolioValue
         : 0;
-    const enrichedSignals = signals.map((signal) => {
-      const priceData = getSymbolPrice(signal.symbol);
-      const symbolRegime = getSymbolMarketRegime(signal.symbol);
-      if (!priceData) {
-        return {
-          ...signal,
-          mlConfidence: null,
-          mlDecision: "unknown" as const,
-        };
-      }
-      const mlFeatures = buildFeatureVector({
-        signal: {
-          symbol: signal.symbol,
-          strategy: signal.strategy,
-          direction: signal.direction as "bullish" | "bearish" | "neutral",
-          strength: signal.strength,
-        },
-        price: priceData,
-        marketRegime: symbolRegime,
-      });
-      const prediction = predictSignalProbability(mlFeatures);
-      return {
-        ...signal,
-        mlConfidence: prediction.probability,
-        mlDecision: prediction.decision,
-      };
-    });
+    const enrichedSignals = signals.map((signal) => ({
+      ...signal,
+      rawDirection: signal.rawDirection ?? signal.direction,
+      rawStrength: signal.rawStrength ?? signal.strength,
+      status: normalizeSignalStatus(signal.status, signal.reason),
+      mlProbability: signal.mlProbability ?? null,
+      mlConfidence: signal.mlConfidence ?? null,
+      mlDecision: normalizeMlDecision(signal.mlDecision),
+      mlThreshold: signal.mlThreshold ?? null,
+      mlModel: signal.mlModel ?? null,
+    }));
 
     res.json({
       resolvedCalendarDay: calendarDay,
@@ -329,6 +363,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         kellyRecommendedMaxPositionPct: kellySnapshot.recommendedMaxPositionPct,
         kellyEnoughHistory: kellySnapshot.enoughHistory,
       },
+      mlSummary,
       signals: enrichedSignals,
       equityCurve: equityCurve.slice(-100),
       marketData,
