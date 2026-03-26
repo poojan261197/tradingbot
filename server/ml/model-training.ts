@@ -1,4 +1,4 @@
-import type { Trade } from "@shared/schema";
+import type { MlModelRow, Trade } from "@shared/schema";
 import { storage } from "../storage";
 import * as alpaca from "../alpaca-client";
 import {
@@ -85,6 +85,47 @@ export interface MlTrainingSummary {
   featureQuality: MlFeatureQualitySummary;
 }
 
+export interface MlCalibrationReportBucket {
+  label: string;
+  minProbability: number;
+  maxProbability: number;
+  tradeCount: number;
+  winRate: number | null;
+  predictedRate: number | null;
+  avgPnl: number | null;
+}
+
+export interface MlCalibrationReportModelSummary {
+  model: string;
+  auc: number | null;
+  brier: number | null;
+  buckets: MlCalibrationReportBucket[];
+}
+
+export interface MlFeatureCoefficientSummary {
+  feature: string;
+  label: string;
+  coefficient: number | null;
+  status: "used" | "dropped";
+  note?: string;
+}
+
+export interface MlTrainingReport {
+  status: "not_ready" | "trained";
+  baselineModel: string;
+  candidateModel: string | null;
+  sampleSize: number;
+  trainSampleCount: number;
+  holdoutSampleCount: number;
+  heuristic: MlCalibrationReportModelSummary;
+  candidate: MlCalibrationReportModelSummary | null;
+  featureCoefficients: MlFeatureCoefficientSummary[];
+  droppedFeatures: string[];
+  deploymentReady: boolean;
+  trainedAt: string | null;
+  note?: string;
+}
+
 export interface BackfillReport {
   totalEligible: number;
   results: BackfillResult[];
@@ -140,6 +181,43 @@ interface ReconstructedTradeFeatures {
   quality: "high" | "medium" | "low";
 }
 
+interface LogisticNormalizationStats {
+  mean: number;
+  stdDev: number;
+}
+
+interface PreparedTrainingSample {
+  trade: Trade;
+  features: MlFeatureRecord;
+  label: 0 | 1;
+}
+
+interface PreparedTrainingDataset {
+  samples: PreparedTrainingSample[];
+  trainSamples: PreparedTrainingSample[];
+  holdoutSamples: PreparedTrainingSample[];
+  droppedFeatures: MlNumericFeatureKey[];
+  usedFeatures: MlNumericFeatureKey[];
+}
+
+interface TrainedLogisticModelArtifact {
+  version: "logistic-v1";
+  modelType: "logistic_regression";
+  featureNames: MlNumericFeatureKey[];
+  droppedFeatures: MlNumericFeatureKey[];
+  coefficients: number[];
+  intercept: number;
+  normalization: Record<string, LogisticNormalizationStats>;
+  metadata: {
+    classWeights: { win: number; loss: number };
+    learningRate: number;
+    epochs: number;
+    l2Penalty: number;
+    trainSampleCount: number;
+    holdoutSampleCount: number;
+  };
+}
+
 const FEATURE_LABELS: Record<MlNumericFeatureKey, string> = {
   signalStrength: "Signal strength",
   trendBias: "Trend bias",
@@ -159,6 +237,20 @@ const HIGH_CORRELATION_THRESHOLD = 0.9;
 const BACKFILL_DELAY_MS = 200;
 const DAILY_HISTORY_BUFFER_DAYS = 70;
 const INTRADAY_HISTORY_BUFFER_DAYS = 2;
+const TRAIN_TEST_SPLIT = 0.8;
+const LOGISTIC_MODEL_VERSION = "logistic-v1" as const;
+const LOGISTIC_CLASS_WEIGHT_WIN = 1;
+const LOGISTIC_CLASS_WEIGHT_LOSS = 1.15;
+const LOGISTIC_EPOCHS = clampInt(process.env.ML_LOGISTIC_EPOCHS, 900, 100, 5000);
+const LOGISTIC_LEARNING_RATE = clampNumber(process.env.ML_LOGISTIC_LEARNING_RATE, 0.08, 0.001, 1);
+const LOGISTIC_L2_PENALTY = clampNumber(process.env.ML_LOGISTIC_L2_PENALTY, 0.03, 0, 1);
+const CALIBRATION_REPORT_BUCKETS = [
+  { label: "<50%", min: 0, max: 0.5 },
+  { label: "50-60%", min: 0.5, max: 0.6 },
+  { label: "60-70%", min: 0.6, max: 0.7 },
+  { label: "70-80%", min: 0.7, max: 0.8 },
+  { label: "80%+", min: 0.8, max: 1.000001 },
+] as const;
 
 export function summarizeHistoricalMlPerformance(
   trades: Trade[],
@@ -216,6 +308,158 @@ export function summarizeHistoricalMlPerformance(
     readiness: summarizeReadiness(closedTrades, featureTrades, generatedAt),
     featureQuality: summarizeFeatureQuality(featureTrades),
   };
+}
+
+export function buildCalibrationReport(
+  trades: Trade[],
+  latestModel?: MlModelRow | null,
+): MlTrainingReport {
+  const dataset = prepareTrainingDataset(trades);
+  if (!dataset) {
+    return {
+      status: "not_ready",
+      baselineModel: "heuristic-v1",
+      candidateModel: latestModel?.version ?? null,
+      sampleSize: 0,
+      trainSampleCount: 0,
+      holdoutSampleCount: 0,
+      heuristic: {
+        model: "heuristic-v1",
+        auc: null,
+        brier: null,
+        buckets: buildCalibrationBuckets([]),
+      },
+      candidate: null,
+      featureCoefficients: [],
+      droppedFeatures: [],
+      deploymentReady: false,
+      trainedAt: latestModel?.trainedAt ?? null,
+      note: "Not enough feature-rich closed trades to build a chronological holdout report yet.",
+    };
+  }
+
+  const heuristicSamples = dataset.holdoutSamples.map((sample) => ({
+    probability: clamp(sample.trade.mlProbability ?? 0.5, 0, 1),
+    actual: sample.label,
+    pnl: sample.trade.pnl ?? null,
+  }));
+  const stored = parseStoredTrainingReport(latestModel);
+
+  return {
+    status: stored?.status ?? "not_ready",
+    baselineModel: "heuristic-v1",
+    candidateModel: stored?.candidateModel ?? null,
+    sampleSize: dataset.samples.length,
+    trainSampleCount: dataset.trainSamples.length,
+    holdoutSampleCount: dataset.holdoutSamples.length,
+    heuristic: {
+      model: "heuristic-v1",
+      auc: computeAuc(heuristicSamples),
+      brier: computeBrierScore(heuristicSamples),
+      buckets: buildCalibrationBuckets(heuristicSamples),
+    },
+    candidate: stored?.candidate ?? null,
+    featureCoefficients: stored?.featureCoefficients ?? buildDroppedFeatureNotes(dataset.droppedFeatures),
+    droppedFeatures: stored?.droppedFeatures ?? dataset.droppedFeatures,
+    deploymentReady: stored?.deploymentReady ?? false,
+    trainedAt: stored?.trainedAt ?? latestModel?.trainedAt ?? null,
+    note:
+      stored?.note ??
+      "Low-variance features are still persisted in snapshots, but the training pipeline excludes them from logistic inputs to reduce overfitting at the current sample size.",
+  };
+}
+
+export async function trainLogisticModel(opts?: {
+  persist?: boolean;
+}): Promise<MlTrainingReport> {
+  const trades = await storage.getClosedTrades();
+  const dataset = prepareTrainingDataset(trades);
+  if (!dataset) {
+    throw new Error(`Need at least ${ML_READY_TRADE_TARGET} feature-rich closed trades before training.`);
+  }
+  if (dataset.usedFeatures.length === 0) {
+    throw new Error("No usable features remained after low-variance filtering.");
+  }
+
+  const artifact = fitLogisticRegression(dataset);
+  const trainPredictions = scoreSamples(dataset.trainSamples, artifact);
+  const holdoutPredictions = scoreSamples(dataset.holdoutSamples, artifact);
+  const heuristicHoldout = dataset.holdoutSamples.map((sample) => ({
+    probability: clamp(sample.trade.mlProbability ?? 0.5, 0, 1),
+    actual: sample.label,
+    pnl: sample.trade.pnl ?? null,
+  }));
+
+  const trainAuc = computeAuc(trainPredictions);
+  const holdoutAuc = computeAuc(holdoutPredictions);
+  const trainBrier = computeBrierScore(trainPredictions);
+  const holdoutBrier = computeBrierScore(holdoutPredictions);
+  const heuristicHoldoutAuc = computeAuc(heuristicHoldout);
+  const heuristicHoldoutBrier = computeBrierScore(heuristicHoldout);
+  const deploymentReady =
+    holdoutAuc != null &&
+    heuristicHoldoutAuc != null &&
+    holdoutBrier != null &&
+    heuristicHoldoutBrier != null &&
+    holdoutAuc > heuristicHoldoutAuc &&
+    holdoutBrier < heuristicHoldoutBrier;
+
+  const trainedAt = new Date().toISOString();
+  const report: MlTrainingReport = {
+    status: "trained",
+    baselineModel: "heuristic-v1",
+    candidateModel: artifact.version,
+    sampleSize: dataset.samples.length,
+    trainSampleCount: dataset.trainSamples.length,
+    holdoutSampleCount: dataset.holdoutSamples.length,
+    heuristic: {
+      model: "heuristic-v1",
+      auc: heuristicHoldoutAuc,
+      brier: heuristicHoldoutBrier,
+      buckets: buildCalibrationBuckets(heuristicHoldout),
+    },
+    candidate: {
+      model: artifact.version,
+      auc: holdoutAuc,
+      brier: holdoutBrier,
+      buckets: buildCalibrationBuckets(holdoutPredictions),
+    },
+    featureCoefficients: buildCoefficientSummary(artifact),
+    droppedFeatures: artifact.droppedFeatures,
+    deploymentReady,
+    trainedAt,
+    note:
+      "Training uses a chronological 80/20 split with z-score normalization from the training window only. Low-variance features stay in stored snapshots but are excluded from logistic inputs for now.",
+  };
+
+  if (opts?.persist !== false) {
+    await storage.saveMlModel({
+      version: artifact.version,
+      modelType: artifact.modelType,
+      featureNamesJson: JSON.stringify(artifact.featureNames),
+      droppedFeatureNamesJson: JSON.stringify(artifact.droppedFeatures),
+      coefficientsJson: JSON.stringify(artifact.coefficients),
+      intercept: round(artifact.intercept, 6),
+      normalizationJson: JSON.stringify(artifact.normalization),
+      trainSampleCount: dataset.trainSamples.length,
+      holdoutSampleCount: dataset.holdoutSamples.length,
+      trainAuc,
+      holdoutAuc,
+      trainBrier,
+      holdoutBrier,
+      metadataJson: JSON.stringify({
+        ...artifact.metadata,
+        heuristicHoldoutAuc,
+        heuristicHoldoutBrier,
+        deploymentReady,
+      }),
+      reportJson: JSON.stringify(report),
+      trainedAt,
+    });
+  }
+
+  logCalibrationReport(report, trainAuc, trainBrier);
+  return report;
 }
 
 export async function backfillTradeFeatures(opts: {
@@ -416,6 +660,213 @@ function summarizeFeatureQuality(featureTrades: ParsedFeatureTrade[]): MlFeature
     lowVarianceFeatures: lowVarianceFeatures.slice(0, 5),
     highCorrelationPairs: highCorrelationPairs.slice(0, 5),
   };
+}
+
+function prepareTrainingDataset(trades: Trade[]): PreparedTrainingDataset | null {
+  const samples = trades
+    .filter((trade) => trade.status === "closed" && trade.pnl != null)
+    .map(parseFeatureTrade)
+    .filter((entry): entry is ParsedFeatureTrade => entry != null && entry.missingKeys.length === 0)
+    .sort((left, right) => (resolveTradeTime(left.trade) ?? 0) - (resolveTradeTime(right.trade) ?? 0))
+    .map((entry) => ({
+      trade: entry.trade,
+      features: entry.features,
+      label: (isWinningTrade(entry.trade) ? 1 : 0) as 0 | 1,
+    }));
+
+  if (samples.length < ML_READY_TRADE_TARGET) {
+    return null;
+  }
+
+  const splitIndex = Math.min(
+    samples.length - 1,
+    Math.max(1, Math.floor(samples.length * TRAIN_TEST_SPLIT)),
+  );
+  const trainSamples = samples.slice(0, splitIndex);
+  const holdoutSamples = samples.slice(splitIndex);
+  if (trainSamples.length === 0 || holdoutSamples.length === 0) {
+    return null;
+  }
+
+  // We keep persisting the full snapshot, but low-variance features are excluded from the
+  // training matrix until we have a larger dataset and can justify keeping them.
+  const droppedFeatures = FEATURE_KEYS.filter((key) => {
+    const values = trainSamples.map((sample) => sample.features[key]).filter(isFiniteNumber);
+    return values.length >= 2 && standardDeviation(values) < LOW_VARIANCE_STDDEV_THRESHOLD;
+  });
+  const usedFeatures = FEATURE_KEYS.filter((key) => !droppedFeatures.includes(key));
+
+  return {
+    samples,
+    trainSamples,
+    holdoutSamples,
+    droppedFeatures,
+    usedFeatures,
+  };
+}
+
+function fitLogisticRegression(dataset: PreparedTrainingDataset): TrainedLogisticModelArtifact {
+  const normalization = buildNormalizationStats(dataset.trainSamples, dataset.usedFeatures);
+  const trainVectors = dataset.trainSamples.map((sample) =>
+    normalizeFeatureVector(sample.features, dataset.usedFeatures, normalization),
+  );
+  const labels = dataset.trainSamples.map((sample) => sample.label);
+  const weights = new Array(dataset.usedFeatures.length).fill(0);
+  const positiveRate = clamp(
+    labels.reduce((sum, value) => sum + value, 0 as number) / Math.max(1, labels.length),
+    0.05,
+    0.95,
+  );
+  let intercept = Math.log(positiveRate / (1 - positiveRate));
+
+  for (let epoch = 0; epoch < LOGISTIC_EPOCHS; epoch++) {
+    const gradWeights = new Array(dataset.usedFeatures.length).fill(0);
+    let gradIntercept = 0;
+
+    for (let index = 0; index < trainVectors.length; index++) {
+      const vector = trainVectors[index]!;
+      const label = labels[index]!;
+      const probability = sigmoid(dot(weights, vector) + intercept);
+      const sampleWeight = label === 1 ? LOGISTIC_CLASS_WEIGHT_WIN : LOGISTIC_CLASS_WEIGHT_LOSS;
+      const error = (probability - label) * sampleWeight;
+      for (let featureIndex = 0; featureIndex < vector.length; featureIndex++) {
+        gradWeights[featureIndex] += error * vector[featureIndex]!;
+      }
+      gradIntercept += error;
+    }
+
+    const learningRate = LOGISTIC_LEARNING_RATE * (1 - (epoch / LOGISTIC_EPOCHS) * 0.35);
+    for (let featureIndex = 0; featureIndex < weights.length; featureIndex++) {
+      const regularizedGradient =
+        gradWeights[featureIndex]! / trainVectors.length + LOGISTIC_L2_PENALTY * weights[featureIndex]!;
+      weights[featureIndex] -= learningRate * regularizedGradient;
+    }
+    intercept -= learningRate * (gradIntercept / trainVectors.length);
+  }
+
+  return {
+    version: LOGISTIC_MODEL_VERSION,
+    modelType: "logistic_regression",
+    featureNames: dataset.usedFeatures,
+    droppedFeatures: dataset.droppedFeatures,
+    coefficients: weights.map((value) => round(value, 6)),
+    intercept: round(intercept, 6),
+    normalization,
+    metadata: {
+      classWeights: {
+        win: LOGISTIC_CLASS_WEIGHT_WIN,
+        loss: LOGISTIC_CLASS_WEIGHT_LOSS,
+      },
+      learningRate: LOGISTIC_LEARNING_RATE,
+      epochs: LOGISTIC_EPOCHS,
+      l2Penalty: LOGISTIC_L2_PENALTY,
+      trainSampleCount: dataset.trainSamples.length,
+      holdoutSampleCount: dataset.holdoutSamples.length,
+    },
+  };
+}
+
+function buildNormalizationStats(
+  samples: PreparedTrainingSample[],
+  features: MlNumericFeatureKey[],
+): Record<string, LogisticNormalizationStats> {
+  const stats: Record<string, LogisticNormalizationStats> = {};
+  for (const feature of features) {
+    const values = samples.map((sample) => sample.features[feature]).filter(isFiniteNumber);
+    const mean = values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length);
+    const stdDev = standardDeviation(values);
+    stats[feature] = {
+      mean: round(mean, 8),
+      stdDev: round(stdDev > 1e-6 ? stdDev : 1, 8),
+    };
+  }
+  return stats;
+}
+
+function normalizeFeatureVector(
+  features: MlFeatureRecord,
+  featureNames: MlNumericFeatureKey[],
+  normalization: Record<string, LogisticNormalizationStats>,
+): number[] {
+  return featureNames.map((feature) => {
+    const raw = features[feature] ?? 0;
+    const stats = normalization[feature]!;
+    return (raw - stats.mean) / stats.stdDev;
+  });
+}
+
+function scoreSamples(
+  samples: PreparedTrainingSample[],
+  artifact: TrainedLogisticModelArtifact,
+): Array<{ probability: number; actual: 0 | 1; pnl: number | null }> {
+  return samples.map((sample) => ({
+    probability: round(
+      sigmoid(
+        dot(
+          artifact.coefficients,
+          normalizeFeatureVector(sample.features, artifact.featureNames, artifact.normalization),
+        ) + artifact.intercept,
+      ),
+      4,
+    ),
+    actual: sample.label,
+    pnl: sample.trade.pnl ?? null,
+  }));
+}
+
+function buildCalibrationBuckets(
+  predictions: Array<{ probability: number; actual: 0 | 1; pnl: number | null }>,
+): MlCalibrationReportBucket[] {
+  return CALIBRATION_REPORT_BUCKETS.map((bucket) => {
+    const bucketRows = predictions.filter(
+      (row) => row.probability >= bucket.min && row.probability < bucket.max,
+    );
+    return {
+      label: bucket.label,
+      minProbability: bucket.min,
+      maxProbability: Math.min(bucket.max, 1),
+      tradeCount: bucketRows.length,
+      winRate: averageOf(bucketRows.map((row) => row.actual)),
+      predictedRate: averageOf(bucketRows.map((row) => row.probability)),
+      avgPnl: averageOf(bucketRows.map((row) => row.pnl)),
+    };
+  });
+}
+
+function buildCoefficientSummary(
+  artifact: TrainedLogisticModelArtifact,
+): MlFeatureCoefficientSummary[] {
+  const used = artifact.featureNames.map((feature, index) => ({
+    feature,
+    label: FEATURE_LABELS[feature],
+    coefficient: artifact.coefficients[index] ?? null,
+    status: "used" as const,
+  }));
+  const dropped = buildDroppedFeatureNotes(artifact.droppedFeatures);
+  return [...used, ...dropped].sort(
+    (left, right) => Math.abs(right.coefficient ?? 0) - Math.abs(left.coefficient ?? 0),
+  );
+}
+
+function buildDroppedFeatureNotes(
+  droppedFeatures: MlNumericFeatureKey[],
+): MlFeatureCoefficientSummary[] {
+  return droppedFeatures.map((feature) => ({
+    feature,
+    label: FEATURE_LABELS[feature],
+    coefficient: null,
+    status: "dropped",
+    note: "Dropped from logistic training inputs due to low variance in the training window.",
+  }));
+}
+
+function parseStoredTrainingReport(latestModel?: MlModelRow | null): MlTrainingReport | null {
+  if (!latestModel?.reportJson) return null;
+  try {
+    return JSON.parse(latestModel.reportJson) as MlTrainingReport;
+  } catch {
+    return null;
+  }
 }
 
 async function reconstructTradeForBackfill(
@@ -668,6 +1119,33 @@ function resolveTradeTime(trade: Trade): number | null {
   return Number.isFinite(time) ? time : null;
 }
 
+function computeAuc(
+  predictions: Array<{ probability: number; actual: 0 | 1 }>,
+): number | null {
+  const positives = predictions.filter((row) => row.actual === 1);
+  const negatives = predictions.filter((row) => row.actual === 0);
+  if (positives.length === 0 || negatives.length === 0) return null;
+  let score = 0;
+  for (const positive of positives) {
+    for (const negative of negatives) {
+      if (positive.probability > negative.probability) {
+        score += 1;
+      } else if (positive.probability === negative.probability) {
+        score += 0.5;
+      }
+    }
+  }
+  return round(score / (positives.length * negatives.length), 4);
+}
+
+function computeBrierScore(
+  predictions: Array<{ probability: number; actual: 0 | 1 }>,
+): number | null {
+  return averageOf(
+    predictions.map((row) => Math.pow(row.probability - row.actual, 2)),
+  );
+}
+
 function averageOf(values: Array<number | null | undefined>): number | null {
   const filtered = values.filter((value): value is number => Number.isFinite(value));
   if (filtered.length === 0) return null;
@@ -702,6 +1180,26 @@ function pearsonCorrelation(left: number[], right: number[]): number | null {
   return numerator / denominator;
 }
 
+function dot(left: number[], right: number[]): number {
+  let total = 0;
+  for (let index = 0; index < left.length; index++) {
+    total += (left[index] ?? 0) * (right[index] ?? 0);
+  }
+  return total;
+}
+
+function sigmoid(value: number): number {
+  return 1 / (1 + Math.exp(-value));
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function isFiniteNumber(value: number | null | undefined): value is number {
+  return Number.isFinite(value);
+}
+
 function isWinningTrade(trade: Trade): boolean {
   return (trade.pnl ?? 0) > 0;
 }
@@ -718,6 +1216,17 @@ function clampInt(
   max: number,
 ): number {
   const parsed = parseInt(raw ?? "", 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+function clampNumber(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const parsed = Number(raw ?? "");
   if (!Number.isFinite(parsed)) return fallback;
   return Math.min(max, Math.max(min, parsed));
 }
@@ -761,4 +1270,57 @@ function logBackfillReport(
     console.log("Backfill persisted to DB.");
   }
   console.log("========================");
+}
+
+function logCalibrationReport(
+  report: MlTrainingReport,
+  trainAuc: number | null,
+  trainBrier: number | null,
+): void {
+  console.log("=== CALIBRATION REPORT ===");
+  console.log(
+    `Model: ${report.baselineModel} -> ${report.candidateModel ?? "not-trained"}`,
+  );
+  console.log(
+    `Samples: ${report.sampleSize} (${report.trainSampleCount} train / ${report.holdoutSampleCount} holdout)`,
+  );
+  console.log("");
+  console.log("Bucket analysis (holdout set):");
+  const heuristicBuckets = new Map(report.heuristic.buckets.map((bucket) => [bucket.label, bucket]));
+  const candidateBuckets = new Map(
+    (report.candidate?.buckets ?? []).map((bucket) => [bucket.label, bucket]),
+  );
+  for (const label of CALIBRATION_REPORT_BUCKETS.map((bucket) => bucket.label)) {
+    const heuristic = heuristicBuckets.get(label);
+    const candidate = candidateBuckets.get(label);
+    console.log(
+      `  ${label}: heuristic n=${heuristic?.tradeCount ?? 0} win=${formatPct(heuristic?.winRate)} pred=${formatPct(heuristic?.predictedRate)} | ` +
+      `candidate n=${candidate?.tradeCount ?? 0} win=${formatPct(candidate?.winRate)} pred=${formatPct(candidate?.predictedRate)}`,
+    );
+  }
+  console.log("");
+  console.log(
+    `Metrics: heuristic AUC=${formatMetric(report.heuristic.auc)} Brier=${formatMetric(report.heuristic.brier)} | ` +
+    `candidate AUC=${formatMetric(report.candidate?.auc)} Brier=${formatMetric(report.candidate?.brier)}`,
+  );
+  console.log(
+    `Train set: candidate AUC=${formatMetric(trainAuc)} Brier=${formatMetric(trainBrier)}`,
+  );
+  console.log("Feature coefficients:");
+  for (const feature of report.featureCoefficients) {
+    const detail =
+      feature.status === "dropped"
+        ? `${feature.feature}: dropped (${feature.note ?? "low variance"})`
+        : `${feature.feature}: ${feature.coefficient != null ? feature.coefficient.toFixed(4) : "n/a"}`;
+    console.log(`  ${detail}`);
+  }
+  console.log("==========================");
+}
+
+function formatPct(value: number | null | undefined): string {
+  return value == null ? "n/a" : `${round(value * 100, 2).toFixed(2)}%`;
+}
+
+function formatMetric(value: number | null | undefined): string {
+  return value == null ? "n/a" : value.toFixed(4);
 }

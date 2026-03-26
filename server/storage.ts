@@ -12,6 +12,12 @@ import type {
   NewsSentiment,
   InsertNewsSentiment,
   ExternalApiKeysRow,
+  MlModelRow,
+  InsertMlModel,
+  ShadowEvaluationRow,
+  InsertShadowEvaluation,
+  MlRuntimeConfigRow,
+  InsertMlRuntimeConfig,
 } from "@shared/schema";
 import type { IStorage } from "./storage-types";
 import { DbStorage } from "./db-storage";
@@ -28,6 +34,17 @@ export class MemStorage implements IStorage {
   private portfolioState: Portfolio;
   private equityCurve: { timestamp: string; value: number }[] = [];
   private alpacaCreds: AlpacaCredentialsRow | undefined;
+  private latestMlModel: MlModelRow | undefined;
+  private shadowEvaluations: Map<number, ShadowEvaluationRow> = new Map();
+  private shadowEvaluationId = 1;
+  private mlRuntimeConfig: MlRuntimeConfigRow = {
+    id: 1,
+    liveModel: "heuristic-v1",
+    shadowModel: "logistic-v1",
+    shadowModeEnabled: 1,
+    promotedAt: null,
+    updatedAt: new Date().toISOString(),
+  };
 
   constructor() {
     const now = new Date().toISOString();
@@ -237,6 +254,111 @@ export class MemStorage implements IStorage {
 
   async clearExternalApiKeys(): Promise<void> {
     this.externalKeys = undefined;
+  }
+
+  async getLatestMlModel(): Promise<MlModelRow | undefined> {
+    return this.latestMlModel;
+  }
+
+  async saveMlModel(model: InsertMlModel): Promise<MlModelRow> {
+    const nextId = (this.latestMlModel?.id ?? 0) + 1;
+    const row: MlModelRow = {
+      id: nextId,
+      version: model.version,
+      modelType: model.modelType,
+      featureNamesJson: model.featureNamesJson,
+      droppedFeatureNamesJson: model.droppedFeatureNamesJson,
+      coefficientsJson: model.coefficientsJson,
+      intercept: model.intercept,
+      normalizationJson: model.normalizationJson,
+      trainSampleCount: model.trainSampleCount,
+      holdoutSampleCount: model.holdoutSampleCount,
+      trainAuc: model.trainAuc ?? null,
+      holdoutAuc: model.holdoutAuc ?? null,
+      trainBrier: model.trainBrier ?? null,
+      holdoutBrier: model.holdoutBrier ?? null,
+      metadataJson: model.metadataJson ?? null,
+      reportJson: model.reportJson ?? null,
+      trainedAt: model.trainedAt,
+    };
+    this.latestMlModel = row;
+    return row;
+  }
+
+  async getRecentShadowEvaluations(limit = 250): Promise<ShadowEvaluationRow[]> {
+    return Array.from(this.shadowEvaluations.values())
+      .sort((a, b) => new Date(b.entryTime).getTime() - new Date(a.entryTime).getTime())
+      .slice(0, limit);
+  }
+
+  async createShadowEvaluation(evaluation: InsertShadowEvaluation): Promise<ShadowEvaluationRow> {
+    const id = this.shadowEvaluationId++;
+    const row: ShadowEvaluationRow = {
+      id,
+      tradeId: evaluation.tradeId ?? null,
+      symbol: evaluation.symbol,
+      strategy: evaluation.strategy,
+      direction: evaluation.direction,
+      strength: evaluation.strength,
+      liveModel: evaluation.liveModel,
+      liveProbability: evaluation.liveProbability,
+      liveDecision: evaluation.liveDecision,
+      heuristicProbability: evaluation.heuristicProbability,
+      heuristicDecision: evaluation.heuristicDecision,
+      logisticProbability: evaluation.logisticProbability ?? null,
+      logisticDecision: evaluation.logisticDecision ?? null,
+      agreedOnDecision: evaluation.agreedOnDecision ?? 0,
+      outcome: evaluation.outcome ?? null,
+      pnl: evaluation.pnl ?? null,
+      entryTime: evaluation.entryTime,
+      resolvedAt: evaluation.resolvedAt ?? null,
+    };
+    this.shadowEvaluations.set(id, row);
+    return row;
+  }
+
+  async updateShadowEvaluation(
+    id: number,
+    updates: Partial<ShadowEvaluationRow>,
+  ): Promise<ShadowEvaluationRow | undefined> {
+    const existing = this.shadowEvaluations.get(id);
+    if (!existing) return undefined;
+    const updated = { ...existing, ...updates };
+    this.shadowEvaluations.set(id, updated);
+    return updated;
+  }
+
+  async resolveShadowEvaluationsForTrade(
+    tradeId: number,
+    resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
+  ): Promise<void> {
+    for (const [id, row] of Array.from(this.shadowEvaluations.entries())) {
+      if (row.tradeId !== tradeId) continue;
+      this.shadowEvaluations.set(id, {
+        ...row,
+        outcome: resolution.outcome,
+        pnl: resolution.pnl,
+        resolvedAt: resolution.resolvedAt,
+      });
+    }
+  }
+
+  async getMlRuntimeConfig(): Promise<MlRuntimeConfigRow> {
+    return this.mlRuntimeConfig;
+  }
+
+  async saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>): Promise<MlRuntimeConfigRow> {
+    this.mlRuntimeConfig = {
+      ...this.mlRuntimeConfig,
+      ...config,
+      id: 1,
+      liveModel: config.liveModel ?? this.mlRuntimeConfig.liveModel,
+      shadowModel: config.shadowModel ?? this.mlRuntimeConfig.shadowModel,
+      shadowModeEnabled: config.shadowModeEnabled ?? this.mlRuntimeConfig.shadowModeEnabled,
+      promotedAt: config.promotedAt ?? this.mlRuntimeConfig.promotedAt,
+      updatedAt: config.updatedAt ?? new Date().toISOString(),
+    };
+    return this.mlRuntimeConfig;
   }
 }
 

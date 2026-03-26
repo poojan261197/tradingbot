@@ -12,6 +12,9 @@ import {
   alpacaCredentials,
   newsSentiment,
   externalApiKeys,
+  mlModels,
+  shadowEvaluations,
+  mlRuntimeConfig,
 } from "@shared/schema";
 import type {
   Trade,
@@ -26,6 +29,12 @@ import type {
   NewsSentiment,
   InsertNewsSentiment,
   ExternalApiKeysRow,
+  MlModelRow,
+  InsertMlModel,
+  ShadowEvaluationRow,
+  InsertShadowEvaluation,
+  MlRuntimeConfigRow,
+  InsertMlRuntimeConfig,
 } from "@shared/schema";
 import type { IStorage } from "./storage-types";
 import { torontoDateKeyFromIso } from "@shared/toronto-time";
@@ -429,10 +438,183 @@ export class DbStorage implements IStorage {
         })
         .run();
     }
+
+    const mlRuntimeRows = this.db.select().from(mlRuntimeConfig).where(eq(mlRuntimeConfig.id, 1)).all();
+    if (mlRuntimeRows.length === 0) {
+      this.db.insert(mlRuntimeConfig).values({
+        id: 1,
+        liveModel: "heuristic-v1",
+        shadowModel: "logistic-v1",
+        shadowModeEnabled: 1,
+        promotedAt: null,
+        updatedAt: now,
+      }).run();
+    }
   }
 
   async clearExternalApiKeys(): Promise<void> {
     await this.init();
     this.db.delete(externalApiKeys).where(eq(externalApiKeys.id, 1)).run();
+  }
+
+  async getLatestMlModel(): Promise<MlModelRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(mlModels)
+      .orderBy(desc(mlModels.trainedAt), desc(mlModels.id))
+      .limit(1)
+      .get();
+  }
+
+  async saveMlModel(model: InsertMlModel): Promise<MlModelRow> {
+    await this.init();
+    return this.db
+      .insert(mlModels)
+      .values({
+        version: model.version,
+        modelType: model.modelType,
+        featureNamesJson: model.featureNamesJson,
+        droppedFeatureNamesJson: model.droppedFeatureNamesJson,
+        coefficientsJson: model.coefficientsJson,
+        intercept: model.intercept,
+        normalizationJson: model.normalizationJson,
+        trainSampleCount: model.trainSampleCount,
+        holdoutSampleCount: model.holdoutSampleCount,
+        trainAuc: model.trainAuc ?? null,
+        holdoutAuc: model.holdoutAuc ?? null,
+        trainBrier: model.trainBrier ?? null,
+        holdoutBrier: model.holdoutBrier ?? null,
+        metadataJson: model.metadataJson ?? null,
+        reportJson: model.reportJson ?? null,
+        trainedAt: model.trainedAt,
+      })
+      .returning()
+      .get();
+  }
+
+  async getRecentShadowEvaluations(limit = 250): Promise<ShadowEvaluationRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(shadowEvaluations)
+      .orderBy(desc(shadowEvaluations.entryTime), desc(shadowEvaluations.id))
+      .limit(limit)
+      .all();
+  }
+
+  async createShadowEvaluation(evaluation: InsertShadowEvaluation): Promise<ShadowEvaluationRow> {
+    await this.init();
+    return this.db
+      .insert(shadowEvaluations)
+      .values({
+        tradeId: evaluation.tradeId ?? null,
+        symbol: evaluation.symbol,
+        strategy: evaluation.strategy,
+        direction: evaluation.direction,
+        strength: evaluation.strength,
+        liveModel: evaluation.liveModel,
+        liveProbability: evaluation.liveProbability,
+        liveDecision: evaluation.liveDecision,
+        heuristicProbability: evaluation.heuristicProbability,
+        heuristicDecision: evaluation.heuristicDecision,
+        logisticProbability: evaluation.logisticProbability ?? null,
+        logisticDecision: evaluation.logisticDecision ?? null,
+        agreedOnDecision: evaluation.agreedOnDecision ?? 0,
+        outcome: evaluation.outcome ?? null,
+        pnl: evaluation.pnl ?? null,
+        entryTime: evaluation.entryTime,
+        resolvedAt: evaluation.resolvedAt ?? null,
+      })
+      .returning()
+      .get();
+  }
+
+  async updateShadowEvaluation(
+    id: number,
+    updates: Partial<ShadowEvaluationRow>,
+  ): Promise<ShadowEvaluationRow | undefined> {
+    await this.init();
+    const existing = this.db
+      .select()
+      .from(shadowEvaluations)
+      .where(eq(shadowEvaluations.id, id))
+      .limit(1)
+      .get();
+    if (!existing) return undefined;
+    const merged = { ...existing, ...updates };
+    const { id: _rowId, ...data } = merged;
+    return this.db
+      .update(shadowEvaluations)
+      .set(data)
+      .where(eq(shadowEvaluations.id, id))
+      .returning()
+      .get();
+  }
+
+  async resolveShadowEvaluationsForTrade(
+    tradeId: number,
+    resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
+  ): Promise<void> {
+    await this.init();
+    this.db
+      .update(shadowEvaluations)
+      .set({
+        outcome: resolution.outcome,
+        pnl: resolution.pnl,
+        resolvedAt: resolution.resolvedAt,
+      })
+      .where(eq(shadowEvaluations.tradeId, tradeId))
+      .run();
+  }
+
+  async getMlRuntimeConfig(): Promise<MlRuntimeConfigRow> {
+    await this.init();
+    const row = this.db
+      .select()
+      .from(mlRuntimeConfig)
+      .where(eq(mlRuntimeConfig.id, 1))
+      .limit(1)
+      .get();
+    if (row) return row;
+    const now = new Date().toISOString();
+    return this.db
+      .insert(mlRuntimeConfig)
+      .values({
+        id: 1,
+        liveModel: "heuristic-v1",
+        shadowModel: "logistic-v1",
+        shadowModeEnabled: 1,
+        promotedAt: null,
+        updatedAt: now,
+      })
+      .returning()
+      .get();
+  }
+
+  async saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>): Promise<MlRuntimeConfigRow> {
+    await this.init();
+    const current = await this.getMlRuntimeConfig();
+    const merged = {
+      ...current,
+      ...config,
+      id: 1,
+      updatedAt: config.updatedAt ?? new Date().toISOString(),
+    };
+    return this.db
+      .insert(mlRuntimeConfig)
+      .values(merged)
+      .onConflictDoUpdate({
+        target: mlRuntimeConfig.id,
+        set: {
+          liveModel: merged.liveModel,
+          shadowModel: merged.shadowModel,
+          shadowModeEnabled: merged.shadowModeEnabled,
+          promotedAt: merged.promotedAt,
+          updatedAt: merged.updatedAt,
+        },
+      })
+      .returning()
+      .get();
   }
 }

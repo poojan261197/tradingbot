@@ -11,7 +11,13 @@ import {
   restartAlpacaMarketDataStreams, getPrimaryMarketRegime,
   getDynamicExitSnapshot, getHistoricalPriceSeries, getWatchlistConfig, getSymbolMarketRegime,
 } from "./trading-engine";
-import { backfillTradeFeatures, summarizeHistoricalMlPerformance } from "./ml/model-training";
+import {
+  backfillTradeFeatures,
+  buildCalibrationReport,
+  summarizeHistoricalMlPerformance,
+  trainLogisticModel,
+} from "./ml/model-training";
+import { summarizeShadowEvaluations } from "./ml/shadow-evaluation";
 import {
   computeKellySizing,
   resolveSectorForSymbol,
@@ -31,6 +37,14 @@ const mlBackfillBodySchema = z.object({
   dryRun: z.boolean(),
   limit: z.number().int().positive().max(1000).optional(),
   strategyFilter: z.string().trim().optional(),
+});
+
+const mlTrainBodySchema = z.object({
+  persist: z.boolean().optional(),
+});
+
+const mlPromoteBodySchema = z.object({
+  modelVersion: z.string().trim().optional(),
 });
 
 function resolveQueryCalendarDay(queryDay: unknown): string {
@@ -161,19 +175,86 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
-  // Start the trading engine
-  startTradingEngine();
+  app.post("/api/admin/ml/train", async (req, res) => {
+    const parsed = mlTrainBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const report = await trainLogisticModel({ persist: parsed.data.persist !== false });
+      res.json(report);
+    } catch (err) {
+      console.error("[admin/ml/train]", err);
+      res.status(500).json({
+        error: "Training failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/ml/promote", async (req, res) => {
+    const parsed = mlPromoteBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const [shadowRows, runtimeConfig, latestModel] = await Promise.all([
+        storage.getRecentShadowEvaluations(500),
+        storage.getMlRuntimeConfig(),
+        storage.getLatestMlModel(),
+      ]);
+      const shadowSummary = summarizeShadowEvaluations(shadowRows, runtimeConfig);
+      const targetModel = parsed.data.modelVersion || latestModel?.version || "logistic-v1";
+      if (!latestModel || latestModel.version !== targetModel) {
+        return res.status(400).json({
+          error: "Promotion failed",
+          message: `No trained ${targetModel} model is available to promote.`,
+        });
+      }
+      if (!shadowSummary.promotionGate.canPromote) {
+        return res.status(400).json({
+          error: "Promotion gate not met",
+          shadowSummary,
+        });
+      }
+
+      const updated = await storage.saveMlRuntimeConfig({
+        liveModel: targetModel,
+        shadowModel: runtimeConfig.liveModel,
+        shadowModeEnabled: 1,
+        promotedAt: new Date().toISOString(),
+      });
+      res.json({ ok: true, runtimeConfig: updated, shadowSummary });
+    } catch (err) {
+      console.error("[admin/ml/promote]", err);
+      res.status(500).json({
+        error: "Promotion failed",
+        message: (err as Error).message,
+      });
+    }
+  });
 
   // Dashboard summary — merges real Alpaca data + bot signals
   app.get("/api/dashboard", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
-    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades] = await Promise.all([
+    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowRows, runtimeConfig] = await Promise.all([
       storage.getPortfolio(),
       storage.getAgentReward(),
       storage.getOpenTrades(),
       storage.getSignalsForTorontoDay(calendarDay, 500),
       storage.getEquityCurve(),
       storage.getClosedTrades(),
+      storage.getLatestMlModel(),
+      storage.getRecentShadowEvaluations(500),
+      storage.getMlRuntimeConfig(),
     ]);
 
     const marketData = getMarketData();
@@ -183,6 +264,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const marketRegime = getPrimaryMarketRegime();
     const watchlistConfig = getWatchlistConfig();
     const mlSummary = summarizeHistoricalMlPerformance(closedTrades.slice(0, 500));
+    const mlTrainingReport = buildCalibrationReport(closedTrades.slice(0, 500), latestMlModel);
+    const shadowSummary = summarizeShadowEvaluations(shadowRows, runtimeConfig);
 
     const openBotBySymbol = new Map(
       botOpenTrades.map((t) => [t.symbol, t] as const),
@@ -364,6 +447,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         kellyEnoughHistory: kellySnapshot.enoughHistory,
       },
       mlSummary,
+      mlTrainingReport,
+      shadowSummary,
       signals: enrichedSignals,
       equityCurve: equityCurve.slice(-100),
       marketData,

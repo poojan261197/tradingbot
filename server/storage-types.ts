@@ -11,6 +11,12 @@ import type {
   NewsSentiment,
   InsertNewsSentiment,
   ExternalApiKeysRow,
+  MlModelRow,
+  InsertMlModel,
+  ShadowEvaluationRow,
+  InsertShadowEvaluation,
+  MlRuntimeConfigRow,
+  InsertMlRuntimeConfig,
 } from "@shared/schema";
 
 export interface IStorage {
@@ -49,4 +55,18 @@ export interface IStorage {
   getExternalApiKeys(): Promise<ExternalApiKeysRow | undefined>;
   saveExternalApiKeys(keys: { finnhubApiKey?: string }): Promise<void>;
   clearExternalApiKeys(): Promise<void>;
+
+  getLatestMlModel(): Promise<MlModelRow | undefined>;
+  saveMlModel(model: InsertMlModel): Promise<MlModelRow>;
+
+  getRecentShadowEvaluations(limit?: number): Promise<ShadowEvaluationRow[]>;
+  createShadowEvaluation(evaluation: InsertShadowEvaluation): Promise<ShadowEvaluationRow>;
+  updateShadowEvaluation(id: number, updates: Partial<ShadowEvaluationRow>): Promise<ShadowEvaluationRow | undefined>;
+  resolveShadowEvaluationsForTrade(
+    tradeId: number,
+    resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
+  ): Promise<void>;
+
+  getMlRuntimeConfig(): Promise<MlRuntimeConfigRow>;
+  saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>): Promise<MlRuntimeConfigRow>;
 }

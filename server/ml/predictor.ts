@@ -1,3 +1,4 @@
+import type { MlModelRow } from "@shared/schema";
 import type { MlFeatureVector } from "./feature-engineering";
 
 const ML_PREDICTION_THRESHOLD = clamp(
@@ -13,7 +14,7 @@ export interface MlPrediction {
   decision: "allow" | "block";
   score: number;
   summary: string;
-  model: "heuristic-v1";
+  model: "heuristic-v1" | "logistic-v1";
 }
 
 export function predictSignalProbability(features: MlFeatureVector): MlPrediction {
@@ -61,6 +62,52 @@ export function predictSignalProbability(features: MlFeatureVector): MlPredictio
         : `ML confidence too low (${round(probability * 100, 1)}%)`,
     model: "heuristic-v1",
   };
+}
+
+export function predictSignalProbabilityFromModel(
+  features: MlFeatureVector,
+  model: MlModelRow,
+): MlPrediction | null {
+  if (model.version !== "logistic-v1") return null;
+  try {
+    const featureNames = JSON.parse(model.featureNamesJson) as Array<keyof MlFeatureVector>;
+    const coefficients = JSON.parse(model.coefficientsJson) as number[];
+    const normalization = JSON.parse(model.normalizationJson) as Record<
+      string,
+      { mean: number; stdDev: number }
+    >;
+    if (!Array.isArray(featureNames) || !Array.isArray(coefficients) || featureNames.length !== coefficients.length) {
+      return null;
+    }
+
+    let score = Number(model.intercept ?? 0);
+    for (let index = 0; index < featureNames.length; index++) {
+      const featureName = featureNames[index]!;
+      const coefficient = Number(coefficients[index] ?? 0);
+      const rawValue = Number(features[featureName] ?? 0);
+      const stats = normalization[featureName] ?? { mean: 0, stdDev: 1 };
+      const normalized = stats.stdDev > 0 ? (rawValue - stats.mean) / stats.stdDev : rawValue - stats.mean;
+      score += normalized * coefficient;
+    }
+
+    const probability = sigmoid(score);
+    const confidence = clamp(0.5 + Math.abs(probability - 0.5) * 1.5, 0, 1);
+    const decision: "allow" | "block" = probability >= ML_PREDICTION_THRESHOLD ? "allow" : "block";
+    return {
+      probability: round(probability, 4),
+      confidence: round(confidence, 4),
+      threshold: ML_PREDICTION_THRESHOLD,
+      decision,
+      score: round(score, 4),
+      summary:
+        decision === "allow"
+          ? `Logistic model supports trade (${round(probability * 100, 1)}%)`
+          : `Logistic model would skip (${round(probability * 100, 1)}%)`,
+      model: "logistic-v1",
+    };
+  } catch {
+    return null;
+  }
 }
 
 function sigmoid(value: number): number {

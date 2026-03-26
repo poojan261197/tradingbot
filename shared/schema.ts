@@ -120,4 +120,63 @@ export const externalApiKeys = sqliteTable("external_api_keys", {
   updatedAt: text("updated_at").notNull(),
 });
 
+export const mlModels = sqliteTable("ml_models", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  version: text("version").notNull(),
+  modelType: text("model_type").notNull(),
+  featureNamesJson: text("feature_names_json").notNull(),
+  droppedFeatureNamesJson: text("dropped_feature_names_json").notNull(),
+  coefficientsJson: text("coefficients_json").notNull(),
+  intercept: real("intercept").notNull(),
+  normalizationJson: text("normalization_json").notNull(),
+  trainSampleCount: integer("train_sample_count").notNull(),
+  holdoutSampleCount: integer("holdout_sample_count").notNull(),
+  trainAuc: real("train_auc"),
+  holdoutAuc: real("holdout_auc"),
+  trainBrier: real("train_brier"),
+  holdoutBrier: real("holdout_brier"),
+  metadataJson: text("metadata_json"),
+  reportJson: text("report_json"),
+  trainedAt: text("trained_at").notNull(),
+});
+
+export const shadowEvaluations = sqliteTable("shadow_evaluations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  tradeId: integer("trade_id"),
+  symbol: text("symbol").notNull(),
+  strategy: text("strategy").notNull(),
+  direction: text("direction").notNull(),
+  strength: real("strength").notNull(),
+  liveModel: text("live_model").notNull(),
+  liveProbability: real("live_probability").notNull(),
+  liveDecision: text("live_decision").notNull(),
+  heuristicProbability: real("heuristic_probability").notNull(),
+  heuristicDecision: text("heuristic_decision").notNull(),
+  logisticProbability: real("logistic_probability"),
+  logisticDecision: text("logistic_decision"),
+  agreedOnDecision: integer("agreed_on_decision").notNull().default(0),
+  outcome: text("outcome"),
+  pnl: real("pnl"),
+  entryTime: text("entry_time").notNull(),
+  resolvedAt: text("resolved_at"),
+});
+
+export const mlRuntimeConfig = sqliteTable("ml_runtime_config", {
+  id: integer("id").primaryKey(),
+  liveModel: text("live_model").notNull().default("heuristic-v1"),
+  shadowModel: text("shadow_model"),
+  shadowModeEnabled: integer("shadow_mode_enabled").notNull().default(1),
+  promotedAt: text("promoted_at"),
+  updatedAt: text("updated_at").notNull(),
+});
+
 export type ExternalApiKeysRow = typeof externalApiKeys.$inferSelect;
+export const insertMlModelSchema = createInsertSchema(mlModels).omit({ id: true });
+export type MlModelRow = typeof mlModels.$inferSelect;
+export type InsertMlModel = z.infer<typeof insertMlModelSchema>;
+export const insertShadowEvaluationSchema = createInsertSchema(shadowEvaluations).omit({ id: true });
+export const insertMlRuntimeConfigSchema = createInsertSchema(mlRuntimeConfig).omit({ id: true });
+export type ShadowEvaluationRow = typeof shadowEvaluations.$inferSelect;
+export type InsertShadowEvaluation = z.infer<typeof insertShadowEvaluationSchema>;
+export type MlRuntimeConfigRow = typeof mlRuntimeConfig.$inferSelect;
+export type InsertMlRuntimeConfig = z.infer<typeof insertMlRuntimeConfigSchema>;

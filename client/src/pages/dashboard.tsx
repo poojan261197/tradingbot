@@ -169,6 +169,81 @@ interface DashboardData {
       }>;
     };
   };
+  mlTrainingReport: {
+    status: "not_ready" | "trained";
+    baselineModel: string;
+    candidateModel: string | null;
+    sampleSize: number;
+    trainSampleCount: number;
+    holdoutSampleCount: number;
+    heuristic: {
+      model: string;
+      auc: number | null;
+      brier: number | null;
+      buckets: Array<{
+        label: string;
+        minProbability: number;
+        maxProbability: number;
+        tradeCount: number;
+        winRate: number | null;
+        predictedRate: number | null;
+        avgPnl: number | null;
+      }>;
+    };
+    candidate: {
+      model: string;
+      auc: number | null;
+      brier: number | null;
+      buckets: Array<{
+        label: string;
+        minProbability: number;
+        maxProbability: number;
+        tradeCount: number;
+        winRate: number | null;
+        predictedRate: number | null;
+        avgPnl: number | null;
+      }>;
+    } | null;
+    featureCoefficients: Array<{
+      feature: string;
+      label: string;
+      coefficient: number | null;
+      status: "used" | "dropped";
+      note?: string;
+    }>;
+    droppedFeatures: string[];
+    deploymentReady: boolean;
+    trainedAt: string | null;
+    note?: string;
+  };
+  shadowSummary: {
+    liveModel: string;
+    shadowModel: string | null;
+    shadowModeEnabled: boolean;
+    promotedAt: string | null;
+    totalEvaluations: number;
+    resolvedEvaluations: number;
+    agreementRate: number | null;
+    agreementTradeCount: number;
+    agreementResolvedCount: number;
+    agreementWinRate: number | null;
+    disagreementCount: number;
+    disagreementResolvedCount: number;
+    disagreementWinRate: number | null;
+    heuristicTradeCount: number;
+    logisticTradeCount: number;
+    heuristicRealizedWinRate: number | null;
+    logisticRealizedWinRate: number | null;
+    heuristicOnlyWins: number;
+    logisticOnlyWins: number;
+    unresolvedLogisticOnlyCalls: number;
+    promotionGate: {
+      minimumEvaluationsMet: boolean;
+      disagreementEdgeMet: boolean;
+      realizedWinRateMet: boolean;
+      canPromote: boolean;
+    };
+  };
   signals: Array<{
     id: number;
     symbol: string;
@@ -330,6 +405,17 @@ function formatTime(ts: string): string {
 function formatShortTime(ts: string): string {
   if (!ts) return "";
   return formatTorontoTime(ts);
+}
+
+function formatShortDate(ts: string): string {
+  if (!ts) return "";
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Toronto",
+    month: "short",
+    day: "numeric",
+  }).format(date);
 }
 
 const STRATEGY_COLORS: Record<string, string> = {
@@ -523,6 +609,52 @@ export default function Dashboard() {
     },
   });
 
+  const trainMlModel = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/ml/train", {
+        persist: true,
+      });
+      return res.json() as Promise<DashboardData["mlTrainingReport"]>;
+    },
+    onSuccess: async (report) => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      toast({
+        title: "Training complete",
+        description: report.deploymentReady
+          ? "Logistic candidate beat the heuristic on the holdout gate."
+          : "Logistic candidate trained. Review holdout metrics before deploying.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Training failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const promoteMlModel = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/ml/promote", {});
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      toast({
+        title: "Model promoted",
+        description: "The logistic model is now the live filter and the heuristic stays in shadow mode.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Promotion blocked",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
   if (isLoading || !data) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
@@ -541,6 +673,8 @@ export default function Dashboard() {
     positions,
     riskSummary,
     mlSummary,
+    mlTrainingReport,
+    shadowSummary,
     signals,
     equityCurve,
     marketData,
@@ -1445,6 +1579,225 @@ export default function Dashboard() {
                             </p>
                           ))
                         )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div className="px-4 pb-4">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Calibration Report
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlTrainingReport.baselineModel}
+                          {mlTrainingReport.candidateModel ? ` → ${mlTrainingReport.candidateModel}` : " → candidate pending"}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {mlTrainingReport.sampleSize} samples · {mlTrainingReport.trainSampleCount} train / {mlTrainingReport.holdoutSampleCount} holdout
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`text-[10px] font-medium ${
+                            mlTrainingReport.deploymentReady
+                              ? "text-green-500"
+                              : mlTrainingReport.status === "trained"
+                                ? "text-amber-600 dark:text-amber-500"
+                                : "text-muted-foreground"
+                          }`}
+                        >
+                          {mlTrainingReport.deploymentReady
+                            ? "DEPLOYMENT GATE PASSED"
+                            : mlTrainingReport.status === "trained"
+                              ? "REVIEW HOLDOUT"
+                              : "NOT TRAINED"}
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={trainMlModel.isPending || mlSummary.readiness.status !== "ready_to_train"}
+                          onClick={() => trainMlModel.mutate()}
+                        >
+                          {trainMlModel.isPending ? "Training…" : "Train Logistic Model"}
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="mt-3 grid gap-3 md:grid-cols-4">
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Heuristic AUC</p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlTrainingReport.heuristic.auc == null ? "—" : mlTrainingReport.heuristic.auc.toFixed(3)}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Brier {mlTrainingReport.heuristic.brier == null ? "—" : mlTrainingReport.heuristic.brier.toFixed(3)}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Candidate AUC</p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlTrainingReport.candidate?.auc == null ? "—" : mlTrainingReport.candidate.auc.toFixed(3)}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Brier {mlTrainingReport.candidate?.brier == null ? "—" : mlTrainingReport.candidate.brier.toFixed(3)}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Dropped Features</p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlTrainingReport.droppedFeatures.length}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {mlTrainingReport.droppedFeatures.length === 0
+                            ? "Training used all persisted features"
+                            : mlTrainingReport.droppedFeatures.join(", ")}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Last Training</p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlTrainingReport.trainedAt ? formatTime(mlTrainingReport.trainedAt) : "—"}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {mlTrainingReport.trainedAt ? formatShortDate(mlTrainingReport.trainedAt) : "No saved model yet"}
+                        </p>
+                      </div>
+                    </div>
+                    <p className="mt-3 text-[10px] text-muted-foreground">
+                      {mlTrainingReport.note}
+                    </p>
+                    <div className="mt-3 grid gap-3 lg:grid-cols-2">
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Holdout Buckets
+                        </p>
+                        <div className="mt-2 space-y-1.5 text-[11px]">
+                          {mlTrainingReport.heuristic.buckets.map((bucket, index) => {
+                            const candidateBucket = mlTrainingReport.candidate?.buckets[index];
+                            return (
+                              <div key={bucket.label} className="flex items-start justify-between gap-4">
+                                <span className="text-foreground">{bucket.label}</span>
+                                <span className="text-right text-muted-foreground">
+                                  H {bucket.tradeCount} · {formatRatioPctCompact(bucket.winRate)} vs {formatRatioPctCompact(bucket.predictedRate)}
+                                  {candidateBucket
+                                    ? ` | C ${candidateBucket.tradeCount} · ${formatRatioPctCompact(candidateBucket.winRate)} vs ${formatRatioPctCompact(candidateBucket.predictedRate)}`
+                                    : ""}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Feature Coefficients
+                        </p>
+                        <div className="mt-2 space-y-1.5 text-[11px]">
+                          {mlTrainingReport.featureCoefficients.length === 0 ? (
+                            <p className="text-muted-foreground">Train the candidate model to inspect coefficients.</p>
+                          ) : (
+                            mlTrainingReport.featureCoefficients.slice(0, 8).map((item) => (
+                              <div key={item.feature} className="flex items-start justify-between gap-4">
+                                <span className="text-foreground">{item.label}</span>
+                                <span className="text-right text-muted-foreground">
+                                  {item.status === "dropped"
+                                    ? "dropped"
+                                    : formatSignedNumber(item.coefficient)}
+                                </span>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div className="px-4 pb-4">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Shadow Mode
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          Live {shadowSummary.liveModel}
+                          {shadowSummary.shadowModel ? ` · Shadow ${shadowSummary.shadowModel}` : ""}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Logs both models on every signal while only the live model controls execution.
+                        </p>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={
+                          promoteMlModel.isPending ||
+                          !shadowSummary.promotionGate.canPromote ||
+                          shadowSummary.liveModel === "logistic-v1"
+                        }
+                        onClick={() => promoteMlModel.mutate()}
+                      >
+                        {promoteMlModel.isPending
+                          ? "Promoting…"
+                          : shadowSummary.liveModel === "logistic-v1"
+                            ? "Logistic Live"
+                            : "Promote To Live"}
+                      </Button>
+                    </div>
+                    <div className="mt-3 grid gap-3 md:grid-cols-4">
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Agreement Rate</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.agreementRate)}</p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {shadowSummary.totalEvaluations} shadow evaluations
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Disagreement Edge</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.disagreementWinRate)}</p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Logistic right on disagreements
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Heuristic Win Rate</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.heuristicRealizedWinRate)}</p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {shadowSummary.heuristicTradeCount} resolved live-model trades
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Logistic Win Rate</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.logisticRealizedWinRate)}</p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {shadowSummary.logisticTradeCount} resolved shadow-trade votes
+                        </p>
+                      </div>
+                    </div>
+                    <div className="mt-3 grid gap-3 lg:grid-cols-2">
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                        <p className="text-foreground">Decision stats</p>
+                        <p className="mt-1 text-muted-foreground">Resolved evaluations: {shadowSummary.resolvedEvaluations}</p>
+                        <p className="text-muted-foreground">Agreements with outcomes: {shadowSummary.agreementResolvedCount}</p>
+                        <p className="text-muted-foreground">Agreement win rate: {formatRatioPctCompact(shadowSummary.agreementWinRate)}</p>
+                        <p className="text-muted-foreground">Resolved disagreements: {shadowSummary.disagreementResolvedCount}</p>
+                        <p className="text-muted-foreground">Unresolved logistic-only calls: {shadowSummary.unresolvedLogisticOnlyCalls}</p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                        <p className="text-foreground">Promotion gate</p>
+                        <p className={shadowSummary.promotionGate.minimumEvaluationsMet ? "mt-1 text-green-500" : "mt-1 text-muted-foreground"}>
+                          {shadowSummary.promotionGate.minimumEvaluationsMet ? "Passed" : "Waiting"}: 20+ evaluations
+                        </p>
+                        <p className={shadowSummary.promotionGate.disagreementEdgeMet ? "text-green-500" : "text-muted-foreground"}>
+                          {shadowSummary.promotionGate.disagreementEdgeMet ? "Passed" : "Waiting"}: disagreement win rate &gt; 55%
+                        </p>
+                        <p className={shadowSummary.promotionGate.realizedWinRateMet ? "text-green-500" : "text-muted-foreground"}>
+                          {shadowSummary.promotionGate.realizedWinRateMet ? "Passed" : "Waiting"}: logistic realized win rate &ge; heuristic
+                        </p>
+                        <p className="mt-1 text-muted-foreground">
+                          Heuristic-only wins: {shadowSummary.heuristicOnlyWins} · Logistic-only wins: {shadowSummary.logisticOnlyWins}
+                        </p>
                       </div>
                     </div>
                   </div>

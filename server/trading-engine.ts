@@ -22,7 +22,11 @@ import {
   type DynamicExitThresholds,
 } from "./risk/portfolio-risk";
 import { buildFeatureVector, type MlFeatureVector } from "./ml/feature-engineering";
-import { predictSignalProbability, type MlPrediction } from "./ml/predictor";
+import {
+  predictSignalProbability,
+  predictSignalProbabilityFromModel,
+  type MlPrediction,
+} from "./ml/predictor";
 import { getSymbolSentiment, isSentimentAligned } from "./sentiment/sentiment-scorer";
 import { isNewsApiConfigured } from "./sentiment/news-aggregator";
 
@@ -697,6 +701,18 @@ export interface StrategySignal {
   reason: string;
   mlPrediction?: MlPrediction | null;
   mlFeatures?: MlFeatureVector | null;
+  shadowEvaluationId?: number | null;
+}
+
+interface ShadowDecisionSnapshot {
+  liveModel: string;
+  livePrediction: MlPrediction;
+  heuristicPrediction: MlPrediction;
+  logisticPrediction: MlPrediction | null;
+  liveDecision: "trade" | "skip";
+  heuristicDecision: "trade" | "skip";
+  logisticDecision: "trade" | "skip" | "unknown";
+  agreedOnDecision: boolean;
 }
 
 function buildMlTelemetryFields(prediction?: MlPrediction | null) {
@@ -706,6 +722,38 @@ function buildMlTelemetryFields(prediction?: MlPrediction | null) {
     mlDecision: prediction?.decision ?? null,
     mlThreshold: prediction?.threshold ?? null,
     mlModel: prediction?.model ?? null,
+  };
+}
+
+function toTradeDecision(prediction: MlPrediction | null | undefined): "trade" | "skip" | "unknown" {
+  if (!prediction) return "unknown";
+  return prediction.decision === "allow" ? "trade" : "skip";
+}
+
+function chooseLiveMlPrediction(
+  activeModel: string,
+  heuristicPrediction: MlPrediction,
+  logisticPrediction: MlPrediction | null,
+): ShadowDecisionSnapshot {
+  const livePrediction =
+    activeModel === "logistic-v1" && logisticPrediction != null
+      ? logisticPrediction
+      : heuristicPrediction;
+  const heuristicDecision = toTradeDecision(heuristicPrediction);
+  const logisticDecision = toTradeDecision(logisticPrediction);
+  const liveDecision = toTradeDecision(livePrediction);
+  return {
+    liveModel: livePrediction.model,
+    livePrediction,
+    heuristicPrediction,
+    logisticPrediction,
+    liveDecision: liveDecision === "unknown" ? "skip" : liveDecision,
+    heuristicDecision: heuristicDecision === "unknown" ? "skip" : heuristicDecision,
+    logisticDecision,
+    agreedOnDecision:
+      logisticDecision !== "unknown" && heuristicDecision !== "unknown"
+        ? heuristicDecision === logisticDecision
+        : false,
   };
 }
 
@@ -1202,6 +1250,11 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
     };
 
     const created = await storage.createTrade(trade);
+    if (signal.shadowEvaluationId != null) {
+      await storage.updateShadowEvaluation(signal.shadowEvaluationId, {
+        tradeId: created.id,
+      });
+    }
 
     try {
       await storage.createSignal({
@@ -1294,6 +1347,11 @@ async function liquidateBotTrade(
       pnl: round2(totalPnl),
       status: "closed",
       closedAt: new Date().toISOString(),
+    });
+    await storage.resolveShadowEvaluationsForTrade(trade.id, {
+      outcome: totalPnl > 0 ? "win" : "loss",
+      pnl: round2(totalPnl),
+      resolvedAt: new Date().toISOString(),
     });
 
     const reward = await calculateReward({
@@ -1546,6 +1604,10 @@ export async function startTradingEngine() {
       // US stocks only while equity session is open; crypto (BTC) is evaluated every tick (24/7).
       const isOpen = cachedMarketClock?.is_open ?? false;
       let openBotCount = (await storage.getOpenTrades()).length;
+      const [runtimeConfig, latestMlModel] = await Promise.all([
+        storage.getMlRuntimeConfig(),
+        storage.getLatestMlModel(),
+      ]);
 
       const symbols: string[] = [
         ...(isOpen ? WATCHLIST_STOCKS : []),
@@ -1574,44 +1636,79 @@ export async function startTradingEngine() {
             price: priceData,
             marketRegime,
           });
-          const mlPrediction = predictSignalProbability(mlFeatures);
+          const heuristicPrediction = predictSignalProbability(mlFeatures);
+          const logisticPrediction = latestMlModel
+            ? predictSignalProbabilityFromModel(mlFeatures, latestMlModel)
+            : null;
+          const shadowSnapshot = chooseLiveMlPrediction(
+            runtimeConfig.liveModel,
+            heuristicPrediction,
+            logisticPrediction,
+          );
+          const livePrediction = shadowSnapshot.livePrediction;
           const signalWithMl: StrategySignal = {
             ...sig,
-            reason: `${sig.reason} [ML ${(mlPrediction.probability * 100).toFixed(0)}%]`,
-            mlPrediction,
+            reason: `${sig.reason} [ML ${(livePrediction.probability * 100).toFixed(0)}%]`,
+            mlPrediction: livePrediction,
             mlFeatures,
           };
           const compatibility = assessStrategyCompatibility(sig.strategy, marketRegime);
-          if (compatibility.allowed && mlPrediction.decision === "allow") {
+          if (compatibility.allowed && livePrediction.decision === "allow") {
             return {
               signal: signalWithMl,
               allowed: true,
               direction: signalWithMl.direction,
               strength: signalWithMl.strength,
-              mlProbability: mlPrediction.probability,
+              mlProbability: livePrediction.probability,
               reason: appendRegimeContext(signalWithMl.reason, marketRegime),
+              shadowSnapshot,
             };
           }
 
           const blockReason = !compatibility.allowed
             ? compatibility.reason
-            : mlPrediction.summary;
+            : livePrediction.summary;
           return {
             signal: signalWithMl,
             allowed: false,
             direction: "neutral" as const,
             strength: 0,
-            mlProbability: mlPrediction.probability,
+            mlProbability: livePrediction.probability,
             reason: appendRegimeContext(
               `FILTERED: ${blockReason}. ${signalWithMl.reason}`,
               marketRegime,
             ),
+            shadowSnapshot,
           };
         });
 
         // Always persist signals (do not skip when max open trades — that hid all signals)
         for (const evaluated of evaluatedSignals) {
           try {
+            const entryTime = new Date().toISOString();
+            const shadowEvaluation = await storage.createShadowEvaluation({
+              tradeId: null,
+              symbol: evaluated.signal.symbol,
+              strategy: evaluated.signal.strategy,
+              direction: evaluated.signal.direction,
+              strength: evaluated.signal.strength,
+              liveModel: evaluated.shadowSnapshot.liveModel,
+              liveProbability: evaluated.shadowSnapshot.livePrediction.probability,
+              liveDecision: evaluated.shadowSnapshot.liveDecision,
+              heuristicProbability: evaluated.shadowSnapshot.heuristicPrediction.probability,
+              heuristicDecision: evaluated.shadowSnapshot.heuristicDecision,
+              logisticProbability: evaluated.shadowSnapshot.logisticPrediction?.probability ?? null,
+              logisticDecision:
+                evaluated.shadowSnapshot.logisticDecision === "unknown"
+                  ? null
+                  : evaluated.shadowSnapshot.logisticDecision,
+              agreedOnDecision: evaluated.shadowSnapshot.agreedOnDecision ? 1 : 0,
+              outcome: null,
+              pnl: null,
+              entryTime,
+              resolvedAt: null,
+            });
+            evaluated.signal.shadowEvaluationId = shadowEvaluation.id;
             await storage.createSignal({
               symbol: evaluated.signal.symbol,
               strategy: evaluated.signal.strategy,
@@ -1620,7 +1717,7 @@ export async function startTradingEngine() {
                 evaluated.signal,
                 evaluated.allowed ? "candidate" : "filtered",
               ),
-              timestamp: new Date().toISOString(),
+              timestamp: entryTime,
             });
           } catch (e) {
             console.error("[signals] createSignal failed:", e);
