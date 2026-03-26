@@ -5,6 +5,26 @@ import { torontoCalendarYmd } from "@shared/toronto-time";
 import * as alpaca from "./alpaca-client";
 import * as alpacaMarketStream from "./alpaca-market-stream";
 import { pickClosestAtmOption } from "./options-picker";
+import {
+  assessStrategyCompatibility,
+  classifyMarketRegime,
+  getRegimeAdjustedWeight,
+  getRegimePositionSizeMultiplier,
+  type MarketRegimeSnapshot,
+  type RegimeBar,
+} from "./regime/market-regime";
+import {
+  assessCorrelationRisk,
+  computeKellySizing,
+  deriveDynamicExitThresholds,
+  resolveSectorForSymbol,
+  summarizeSectorExposure,
+  type DynamicExitThresholds,
+} from "./risk/portfolio-risk";
+import { buildFeatureVector } from "./ml/feature-engineering";
+import { predictSignalProbability } from "./ml/predictor";
+import { getSymbolSentiment, isSentimentAligned } from "./sentiment/sentiment-scorer";
+import { isNewsApiConfigured } from "./sentiment/news-aggregator";
 
 function parseEnvCommaList(key: string, fallback: string[]): string[] {
   const raw = process.env[key];
@@ -13,6 +33,30 @@ function parseEnvCommaList(key: string, fallback: string[]): string[] {
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
+}
+
+function parseSymbolList(
+  rawValues: Array<string | undefined>,
+  fallback: string[],
+  assetClass: "stock" | "crypto",
+): string[] {
+  const raw = rawValues.find((value) => value != null && value.trim() !== "");
+  const source = raw ? raw.split(",") : fallback;
+  const normalized = source
+    .map((sym) => sym.trim().toUpperCase())
+    .map((sym) => {
+      if (assetClass === "crypto") {
+        const compact = sym.replace(/\s+/g, "");
+        if (!compact.includes("/") && compact.endsWith("USD") && compact.length > 3) {
+          return `${compact.slice(0, -3)}/USD`;
+        }
+        return compact;
+      }
+      return sym.replace(/[^A-Z.]/g, "");
+    })
+    .filter((sym) => sym.length > 0);
+
+  return Array.from(new Set(normalized));
 }
 
 function parseEnvFloat(
@@ -50,25 +94,51 @@ function parseEnvInt(
 // ============================================================
 const DEFAULT_WATCHLIST = [
   "AAPL",
-  "NVDA",
-  "TSLA",
   "MSFT",
+  "NVDA",
   "AMZN",
+  "TSLA",
   "GOOGL",
   "META",
-  "AMD",
   "NFLX",
   "SPY",
+  "QQQ",
+  "IWM",
+  "DIA",
+  "SMH",
+  "SOXL",
+  "AMD",
+  "PLTR",
+  "COIN",
+  "MSTR",
+  "AVGO",
+  "UBER",
 ];
-const _watchlistParsed = parseEnvCommaList("TRADE_WATCHLIST", DEFAULT_WATCHLIST);
-const WATCHLIST_STOCKS = _watchlistParsed.length > 0 ? _watchlistParsed : DEFAULT_WATCHLIST;
+const _watchlistParsed = parseSymbolList(
+  [process.env.TRADE_WATCHLIST, process.env.WATCHLIST_STOCKS],
+  DEFAULT_WATCHLIST,
+  "stock",
+);
+export const WATCHLIST_STOCKS = _watchlistParsed.length > 0 ? _watchlistParsed : DEFAULT_WATCHLIST;
 
 /** Alpaca stock stream: trading watchlist + chart page symbols (e.g. PLTR). */
 const ALPACA_STOCK_STREAM_SYMBOLS = Array.from(
   new Set<string>([...WATCHLIST_STOCKS, ...CHART_PAGE_SYMBOLS]),
 );
-const DEFAULT_CRYPTO = ["BTC/USD"];
-const _cryptoParsed = parseEnvCommaList("TRADE_CRYPTO_SYMBOLS", DEFAULT_CRYPTO);
+const DEFAULT_CRYPTO = [
+  "BTC/USD",
+  "ETH/USD",
+  "SOL/USD",
+  "LTC/USD",
+  "BCH/USD",
+  "DOGE/USD",
+  "LINK/USD",
+];
+const _cryptoParsed = parseSymbolList(
+  [process.env.TRADE_CRYPTO_SYMBOLS, process.env.WATCHLIST_CRYPTO, process.env.CRYPTO_SYMBOLS],
+  DEFAULT_CRYPTO,
+  "crypto",
+);
 const CRYPTO_SYMBOLS = _cryptoParsed.length > 0 ? _cryptoParsed : DEFAULT_CRYPTO;
 const MAX_POSITION_SIZE = parseEnvFloat("TRADE_MAX_POSITION_FRACTION", 0.05, {
   min: 0.0001,
@@ -99,6 +169,38 @@ const TRADE_ENTRY_PROBABILITY = parseEnvFloat("TRADE_ENTRY_PROBABILITY", 0.4, {
   min: 0,
   max: 1,
 });
+const TRADE_CORRELATION_LOOKBACK = parseEnvInt("TRADE_CORRELATION_LOOKBACK", 20, {
+  min: 10,
+  max: 60,
+});
+const TRADE_CORRELATION_REDUCE_AT = parseEnvFloat("TRADE_CORRELATION_REDUCE_AT", 0.6, {
+  min: 0.1,
+  max: 0.99,
+});
+const TRADE_MAX_CORRELATION = parseEnvFloat("TRADE_MAX_CORRELATION", 0.82, {
+  min: 0.2,
+  max: 0.99,
+});
+const TRADE_ATR_STOP_MULTIPLIER = parseEnvFloat("TRADE_ATR_STOP_MULTIPLIER", 1.35, {
+  min: 0.25,
+  max: 5,
+});
+const TRADE_TAKE_PROFIT_RR = parseEnvFloat("TRADE_TAKE_PROFIT_RR", 2, {
+  min: 0.5,
+  max: 5,
+});
+const KELLY_FRACTION = parseEnvFloat("KELLY_FRACTION", 0.3, {
+  min: 0,
+  max: 1,
+});
+const MAX_SECTOR_EXPOSURE = parseEnvFloat("MAX_SECTOR_EXPOSURE", 0.25, {
+  min: 0.05,
+  max: 1,
+});
+const OPTIONS_TRADING_ENABLED =
+  process.env.OPTIONS_TRADING !== "0" && process.env.OPTIONS_TRADING !== "false";
+const PREFER_LISTED_OPTIONS =
+  process.env.PREFER_LISTED_OPTIONS !== "0" && process.env.PREFER_LISTED_OPTIONS !== "false";
 const OPTION_MULTIPLIER = 100; // shares per contract
 const MAX_OPTION_CONTRACTS = Math.min(
   10,
@@ -156,6 +258,8 @@ const WS_HEALTH_MAX_AGE_MS = Math.min(
 
 // Historical bar cache for indicators
 let historicalBars: Record<string, number[]> = {};
+let historicalRegimeBars: Record<string, RegimeBar[]> = {};
+let cachedMarketRegimes: Record<string, MarketRegimeSnapshot> = {};
 
 // Marks (premium per share) for open option legs — refreshed each engine tick
 let cachedOptionMarks: Record<string, number> = {};
@@ -185,6 +289,56 @@ function midFromTick(tick: alpacaMarketStream.StreamTick): number | undefined {
   const { bid, ask } = tick;
   if (bid != null && ask != null && bid > 0 && ask > 0) return (bid + ask) / 2;
   return undefined;
+}
+
+function upsertRegimeBar(
+  symbol: string,
+  bar: { h: number; l: number; c: number; t?: string | null },
+): void {
+  if (!Number.isFinite(bar.h) || !Number.isFinite(bar.l) || !Number.isFinite(bar.c)) {
+    return;
+  }
+
+  const next: RegimeBar = {
+    high: bar.h,
+    low: bar.l,
+    close: bar.c,
+    timestamp: bar.t ?? new Date().toISOString(),
+  };
+
+  const history = historicalRegimeBars[symbol] ?? [];
+  const last = history[history.length - 1];
+  const nextKey = next.timestamp?.slice(0, 10);
+  const lastKey = last?.timestamp?.slice(0, 10);
+
+  if (last && nextKey && lastKey && lastKey === nextKey) {
+    history[history.length - 1] = next;
+  } else {
+    history.push(next);
+    if (history.length > 100) history.shift();
+  }
+
+  historicalRegimeBars[symbol] = history;
+}
+
+function refreshRegime(symbol: string): void {
+  const bars = historicalRegimeBars[symbol];
+  if (!bars || bars.length === 0) return;
+  cachedMarketRegimes[symbol] = classifyMarketRegime(symbol, bars, new Date().toISOString());
+}
+
+function refreshAllRegimes(): void {
+  for (const symbol of [...WATCHLIST_STOCKS, ...CRYPTO_SYMBOLS]) {
+    refreshRegime(symbol);
+  }
+}
+
+function appendRegimeContext(
+  reason: string,
+  marketRegime: MarketRegimeSnapshot | null | undefined,
+): string {
+  if (!marketRegime) return reason;
+  return `${reason} [Regime: ${marketRegime.summary}]`;
 }
 
 function applyStreamTickToStock(sym: string, tick: alpacaMarketStream.StreamTick): void {
@@ -341,6 +495,14 @@ async function fetchAndCachePrices(): Promise<void> {
         if (historicalBars[sym].length > 100) historicalBars[sym].shift();
 
         const hist = historicalBars[sym];
+        if (snap.dailyBar) {
+          upsertRegimeBar(sym, {
+            h: snap.dailyBar.h,
+            l: snap.dailyBar.l,
+            c: snap.dailyBar.c,
+            t: snap.dailyBar.t,
+          });
+        }
         cachedStockData[sym] = {
           symbol: sym,
           price: round2(price),
@@ -378,6 +540,14 @@ async function fetchAndCachePrices(): Promise<void> {
         if (historicalBars[sym].length > 100) historicalBars[sym].shift();
 
         const hist = historicalBars[sym];
+        if (snap.dailyBar) {
+          upsertRegimeBar(sym, {
+            h: snap.dailyBar.h,
+            l: snap.dailyBar.l,
+            c: snap.dailyBar.c,
+            t: snap.dailyBar.t,
+          });
+        }
         cachedCryptoData[sym] = {
           symbol: sym,
           price: round2(price),
@@ -401,6 +571,8 @@ async function fetchAndCachePrices(): Promise<void> {
         };
       }
     }
+
+    refreshAllRegimes();
   } catch (err) {
     console.error("Error fetching prices:", err);
   }
@@ -412,11 +584,24 @@ async function seedHistoricalBars(): Promise<void> {
     const bars = await alpaca.getStockBars(WATCHLIST_STOCKS, "1Day", 50);
     for (const [sym, barList] of Object.entries(bars)) {
       historicalBars[sym] = barList.map((b) => b.c);
+      historicalRegimeBars[sym] = barList.map((b) => ({
+        high: b.h,
+        low: b.l,
+        close: b.c,
+        timestamp: b.t,
+      }));
     }
     const cryptoBars = await alpaca.getCryptoBars(CRYPTO_SYMBOLS, "1Day", 50);
     for (const [sym, barList] of Object.entries(cryptoBars)) {
       historicalBars[sym] = barList.map((b) => b.c);
+      historicalRegimeBars[sym] = barList.map((b) => ({
+        high: b.h,
+        low: b.l,
+        close: b.c,
+        timestamp: b.t,
+      }));
     }
+    refreshAllRegimes();
     console.log("Historical bars seeded for indicators");
   } catch (err) {
     console.error("Error seeding historical bars:", err);
@@ -425,6 +610,20 @@ async function seedHistoricalBars(): Promise<void> {
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function normalizeBrokerSymbol(symbol: string): string {
+  return symbol.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+}
+
+function findMatchingPosition(
+  symbol: string,
+  alpacaPositions: alpaca.AlpacaPosition[],
+): alpaca.AlpacaPosition | undefined {
+  return alpacaPositions.find((p) => {
+    if (p.symbol === symbol) return true;
+    return normalizeBrokerSymbol(p.symbol) === normalizeBrokerSymbol(symbol);
+  });
 }
 
 // ============================================================
@@ -638,31 +837,170 @@ async function updateStrategyWeights(strategy: string, reward: number) {
 async function executeTrade(signal: StrategySignal, priceData: PriceData) {
   if (signal.direction === "neutral" || signal.strength < 0.3) return null;
 
+  const marketRegime = getSymbolMarketRegime(signal.symbol);
+
+  // ============================================================
+  // SENTIMENT FILTER PHASE 1
+  // Validate technical signal against real news sentiment
+  // ============================================================
+  let sentimentScore = 0;
+  let sentimentConfidence = 0;
+
+  if (isNewsApiConfigured() && !signal.symbol.includes("/")) {
+    const sentiment = await getSymbolSentiment(signal.symbol);
+    sentimentScore = sentiment.score;
+    sentimentConfidence = sentiment.confidence;
+
+    // Only filter if we have confident sentiment data
+    if (sentimentConfidence > 0.3) {
+      const tradeSide = signal.direction === "bullish" ? "buy" : "sell";
+      const aligned = isSentimentAligned(sentimentScore, tradeSide, 0.3);
+
+      if (!aligned) {
+        console.log(
+          `[SENTIMENT FILTER] Skipping ${signal.symbol} ${tradeSide}: sentiment=${sentimentScore.toFixed(2)} conflicts with ${signal.direction} signal`
+        );
+        await storage.createSignal({
+          symbol: signal.symbol,
+          strategy: signal.strategy,
+          direction: signal.direction,
+          strength: signal.strength,
+          reason: `FILTERED: ${signal.reason} [Sentiment mismatch: ${sentimentScore.toFixed(2)}]${marketRegime ? ` [Regime: ${marketRegime.summary}]` : ""}`,
+          timestamp: new Date().toISOString(),
+        });
+        return null;
+      }
+    }
+  }
+
   const agentState = await storage.getAgentReward();
   if (!agentState) return null;
 
   const weights = JSON.parse(agentState.strategyWeights);
-  const strategyWeight = weights[signal.strategy] || 0.25;
+  const strategyWeight = getRegimeAdjustedWeight(
+    weights[signal.strategy] || 0.25,
+    signal.strategy,
+    marketRegime,
+  );
   const effectiveConfidence = signal.strength * strategyWeight;
   if (effectiveConfidence < TRADE_MIN_EFFECTIVE_CONFIDENCE) return null;
+
+  const openTrades = await storage.getOpenTrades();
+  const duplicateOpenTrade = openTrades.find(
+    (trade) => normalizeBrokerSymbol(trade.symbol) === normalizeBrokerSymbol(signal.symbol),
+  );
+  if (duplicateOpenTrade) {
+    await storage.createSignal({
+      symbol: signal.symbol,
+      strategy: signal.strategy,
+      direction: signal.direction,
+      strength: signal.strength,
+      reason: appendRegimeContext(
+        `FILTERED: ${signal.reason} [Duplicate exposure: ${duplicateOpenTrade.symbol} already open]`,
+        marketRegime,
+      ),
+      timestamp: new Date().toISOString(),
+    });
+    return null;
+  }
 
   try {
     const account = await alpaca.getAccount();
     const buyingPower = parseFloat(account.buying_power);
+    const portfolioValue = parseFloat(account.portfolio_value);
+    const regimeSizeMultiplier = getRegimePositionSizeMultiplier(marketRegime);
+    const openRiskSymbols = openTrades
+      .map((trade) => trade.symbol)
+      .filter((sym) => sym !== signal.symbol && historicalBars[sym]?.length > TRADE_CORRELATION_LOOKBACK);
+    const correlationRisk = assessCorrelationRisk({
+      symbol: signal.symbol,
+      openSymbols: openRiskSymbols,
+      priceHistory: historicalBars,
+      maxCorrelation: TRADE_MAX_CORRELATION,
+      reduceAt: TRADE_CORRELATION_REDUCE_AT,
+      lookback: TRADE_CORRELATION_LOOKBACK,
+    });
+    if (!correlationRisk.allowed) {
+      await storage.createSignal({
+        symbol: signal.symbol,
+        strategy: signal.strategy,
+        direction: signal.direction,
+        strength: signal.strength,
+        reason: appendRegimeContext(
+          `FILTERED: ${signal.reason} [${correlationRisk.reason}]`,
+          marketRegime,
+        ),
+        timestamp: new Date().toISOString(),
+      });
+      return null;
+    }
+    const exposurePositions = currentExposurePositions(openTrades);
+    const sectorExposures = summarizeSectorExposure({
+      positions: exposurePositions,
+      portfolioValue,
+    });
+    const targetSector = resolveSectorForSymbol(signal.symbol);
+    const currentSectorExposure = sectorExposures.find((item) => item.sector === targetSector);
+    if ((currentSectorExposure?.weight ?? 0) >= MAX_SECTOR_EXPOSURE) {
+      await storage.createSignal({
+        symbol: signal.symbol,
+        strategy: signal.strategy,
+        direction: signal.direction,
+        strength: signal.strength,
+        reason: appendRegimeContext(
+          `FILTERED: ${signal.reason} [Sector cap hit: ${targetSector} at ${((currentSectorExposure?.weight ?? 0) * 100).toFixed(1)}%]`,
+          marketRegime,
+        ),
+        timestamp: new Date().toISOString(),
+      });
+      return null;
+    }
+    const sectorRoomMultiplier =
+      currentSectorExposure == null
+        ? 1
+        : Math.max(0.25, (MAX_SECTOR_EXPOSURE - currentSectorExposure.weight) / MAX_SECTOR_EXPOSURE);
+    const kellySizing = computeKellySizing({
+      winRate: agentState.winRate,
+      totalTrades: agentState.totalTrades,
+      rewardRiskRatio: TRADE_TAKE_PROFIT_RR,
+      kellyFraction: KELLY_FRACTION,
+      baseMaxPositionPct: MAX_POSITION_SIZE,
+    });
+    const kellyMultiplier = kellySizing.multiplier;
+    const sectorRiskNote =
+      sectorRoomMultiplier < 1
+        ? ` [Sector ${targetSector} room x${sectorRoomMultiplier.toFixed(2)}]`
+        : "";
+    const kellyRiskNote =
+      kellySizing.enoughHistory
+        ? ` [Kelly x${kellyMultiplier.toFixed(2)} @ ${(kellySizing.recommendedMaxPositionPct * 100).toFixed(1)}%]`
+        : "";
+    const correlationRiskNote =
+      correlationRisk.sizeMultiplier < 1 && correlationRisk.reason
+        ? ` [${correlationRisk.reason}; size x${correlationRisk.sizeMultiplier.toFixed(2)}]`
+        : "";
     const maxBudget =
       buyingPower *
       MAX_POSITION_SIZE *
       effectiveConfidence *
-      TRADE_BUDGET_CONFIDENCE_MULTIPLIER;
+      TRADE_BUDGET_CONFIDENCE_MULTIPLIER *
+      regimeSizeMultiplier *
+      correlationRisk.sizeMultiplier *
+      sectorRoomMultiplier *
+      kellyMultiplier;
 
     const side = signal.direction === "bullish" ? "buy" : "sell";
     const isCrypto = signal.symbol.includes("/");
+    if (isCrypto && side === "sell") {
+      console.log(
+        `[TRADE] Skipping bearish crypto entry for ${signal.symbol}; Alpaca crypto paper trading is long-only here`,
+      );
+      return null;
+    }
 
-    const optionsEnvOn =
-      process.env.OPTIONS_TRADING !== "0" && process.env.OPTIONS_TRADING !== "false";
     const tryListedOptions =
-      optionsEnvOn &&
-      signal.strategy === "options" &&
+      OPTIONS_TRADING_ENABLED &&
+      (signal.strategy === "options" || PREFER_LISTED_OPTIONS) &&
       !isCrypto &&
       WATCHLIST_STOCKS.includes(signal.symbol);
 
@@ -740,6 +1078,16 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       limit_price: limitPrice,
     });
 
+    const filledQty = parseFloat(order.filled_qty);
+    if (!Number.isNaN(filledQty) && filledQty > 0) {
+      quantity = filledQty;
+    }
+
+    const filledAvgPrice = parseFloat(order.filled_avg_price ?? "");
+    if (!Number.isNaN(filledAvgPrice) && filledAvgPrice > 0) {
+      entryUnitPrice = filledAvgPrice;
+    }
+
     const trade: InsertTrade = {
       symbol: orderSymbol,
       side,
@@ -750,7 +1098,7 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       exitPrice: null,
       pnl: null,
       status: "open",
-      signal: signal.reason,
+      signal: `${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}`,
       confidence: effectiveConfidence,
       timestamp: new Date().toISOString(),
       closedAt: null,
@@ -764,7 +1112,7 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
         strategy: signal.strategy,
         direction: signal.direction,
         strength: signal.strength,
-        reason: `EXECUTED: ${signal.reason} (Order ID: ${order.id}; ${orderSymbol})`,
+        reason: `EXECUTED: ${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote} (Order ID: ${order.id}; ${orderSymbol})${marketRegime ? ` [Regime: ${marketRegime.summary}]` : ""}`,
         timestamp: new Date().toISOString(),
       });
     } catch (e) {
@@ -784,7 +1132,7 @@ function resolveMarkForTrade(
 ): number | null {
   const pd = getSymbolPrice(trade.symbol);
   if (pd?.price && pd.price > 0) return pd.price;
-  const pos = alpacaPositions.find((p) => p.symbol === trade.symbol);
+  const pos = findMatchingPosition(trade.symbol, alpacaPositions);
   if (pos) {
     const cp = parseFloat(pos.current_price);
     if (!Number.isNaN(cp) && cp > 0) return cp;
@@ -810,14 +1158,26 @@ async function liquidateBotTrade(
 
     const side = trade.side === "buy" ? "sell" : "buy";
     const isCrypto = trade.symbol.includes("/");
+    const matchedPosition = findMatchingPosition(trade.symbol, alpacaPositions);
+    const brokerQty = matchedPosition ? Math.abs(parseFloat(matchedPosition.qty)) : NaN;
+    const closeQty =
+      !Number.isNaN(brokerQty) && brokerQty > 0
+        ? Math.min(trade.quantity, brokerQty)
+        : trade.quantity;
 
-    console.log(`[CLOSE] ${side} ${trade.quantity} ${trade.symbol} — ${reason}`);
+    if (matchedPosition && closeQty !== trade.quantity) {
+      console.log(
+        `[CLOSE] Adjusted ${trade.symbol} exit size from ${trade.quantity} to ${closeQty} based on live broker position`,
+      );
+    }
+
+    console.log(`[CLOSE] ${side} ${closeQty} ${trade.symbol} - ${reason}`);
 
     await alpaca.cancelOppositeSideOpenOrders(trade.symbol, side as "buy" | "sell");
 
     await alpaca.submitOrder({
       symbol: trade.symbol,
-      qty: trade.quantity,
+      qty: closeQty,
       side: side as "buy" | "sell",
       type: "market",
       time_in_force: isCrypto ? "gtc" : "day",
@@ -829,10 +1189,11 @@ async function liquidateBotTrade(
         : trade.entryPrice - mark;
     const totalPnl =
       trade.type === "option"
-        ? pnlPerUnit * OPTION_MULTIPLIER * trade.quantity
-        : pnlPerUnit * trade.quantity;
+        ? pnlPerUnit * OPTION_MULTIPLIER * closeQty
+        : pnlPerUnit * closeQty;
 
     await storage.updateTrade(trade.id, {
+      quantity: closeQty,
       exitPrice: mark,
       pnl: round2(totalPnl),
       status: "closed",
@@ -965,12 +1326,26 @@ async function checkAndCloseTrades() {
       ? priceData.price - trade.entryPrice
       : trade.entryPrice - priceData.price;
     const pnlPct = trade.entryPrice > 0 ? pnlPerUnit / trade.entryPrice : 0;
+    const dynamicThresholds = deriveDynamicExitThresholds({
+      price: priceData.price,
+      atr: priceData.atr,
+      baseStopLossPct: STOP_LOSS_PCT,
+      baseTakeProfitPct: TAKE_PROFIT_PCT,
+      atrStopMultiplier: TRADE_ATR_STOP_MULTIPLIER,
+      rewardRiskRatio: TRADE_TAKE_PROFIT_RR,
+    });
 
     let shouldClose = false;
     let reason = "";
 
-    if (pnlPct <= -STOP_LOSS_PCT) { shouldClose = true; reason = "Stop loss triggered"; }
-    if (pnlPct >= TAKE_PROFIT_PCT) { shouldClose = true; reason = "Take profit hit"; }
+    if (pnlPct <= -dynamicThresholds.stopLossPct) {
+      shouldClose = true;
+      reason = `Dynamic stop loss triggered (${(dynamicThresholds.stopLossPct * 100).toFixed(2)}%)`;
+    }
+    if (pnlPct >= dynamicThresholds.takeProfitPct) {
+      shouldClose = true;
+      reason = `Dynamic take profit hit (${(dynamicThresholds.takeProfitPct * 100).toFixed(2)}%)`;
+    }
 
     const tradeAge = (Date.now() - new Date(trade.timestamp).getTime()) / 1000;
     if (tradeAge > 1800) { shouldClose = true; reason = "Time-based exit (30min)"; }
@@ -1096,16 +1471,55 @@ export async function startTradingEngine() {
           sentimentStrategy(priceData),
         ];
         if (!symbol.includes("/")) strategySignals.push(optionsStrategy(priceData));
+        const marketRegime = getSymbolMarketRegime(symbol);
+        const evaluatedSignals = strategySignals.map((sig) => {
+          const mlFeatures = buildFeatureVector({
+            signal: sig,
+            price: priceData,
+            marketRegime,
+          });
+          const mlPrediction = predictSignalProbability(mlFeatures);
+          const signalWithMl: StrategySignal = {
+            ...sig,
+            reason: `${sig.reason} [ML ${(mlPrediction.probability * 100).toFixed(0)}%]`,
+          };
+          const compatibility = assessStrategyCompatibility(sig.strategy, marketRegime);
+          if (compatibility.allowed && mlPrediction.decision === "allow") {
+            return {
+              signal: signalWithMl,
+              allowed: true,
+              direction: signalWithMl.direction,
+              strength: signalWithMl.strength,
+              mlProbability: mlPrediction.probability,
+              reason: appendRegimeContext(signalWithMl.reason, marketRegime),
+            };
+          }
+
+          const blockReason = !compatibility.allowed
+            ? compatibility.reason
+            : mlPrediction.summary;
+          return {
+            signal: signalWithMl,
+            allowed: false,
+            direction: "neutral" as const,
+            strength: 0,
+            mlProbability: mlPrediction.probability,
+            reason: appendRegimeContext(
+              `FILTERED: ${blockReason}. ${signalWithMl.reason}`,
+              marketRegime,
+            ),
+          };
+        });
 
         // Always persist signals (do not skip when max open trades — that hid all signals)
-        for (const sig of strategySignals) {
+        for (const evaluated of evaluatedSignals) {
           try {
             await storage.createSignal({
-              symbol: sig.symbol,
-              strategy: sig.strategy,
-              direction: sig.direction,
-              strength: sig.strength,
-              reason: sig.reason,
+              symbol: evaluated.signal.symbol,
+              strategy: evaluated.signal.strategy,
+              direction: evaluated.direction,
+              strength: evaluated.strength,
+              reason: evaluated.reason,
               timestamp: new Date().toISOString(),
             });
           } catch (e) {
@@ -1116,12 +1530,18 @@ export async function startTradingEngine() {
         // Pick best signal weighted by strategy weights
         const agentState = await storage.getAgentReward();
         const weights = agentState ? JSON.parse(agentState.strategyWeights) : {};
-        let bestSignal = strategySignals[0]!;
+        let bestSignal: StrategySignal | null = null;
         let bestScore = 0;
 
-        for (const sig of strategySignals) {
-          const weight = weights[sig.strategy] || 0.25;
-          const score = sig.strength * weight;
+        for (const evaluated of evaluatedSignals) {
+          if (!evaluated.allowed) continue;
+          const sig = evaluated.signal;
+          const weight = getRegimeAdjustedWeight(
+            weights[sig.strategy] || 0.25,
+            sig.strategy,
+            marketRegime,
+          );
+          const score = sig.strength * weight * (0.5 + (evaluated.mlProbability ?? 0.5) * 0.5);
           if (sig.direction !== "neutral" && score > bestScore) {
             bestScore = score;
             bestSignal = sig;
@@ -1131,6 +1551,7 @@ export async function startTradingEngine() {
         // Execute if strong enough (with throttle — ~40% chance to prevent overtrading)
         if (
           openBotCount < MAX_OPEN_TRADES &&
+          bestSignal &&
           bestSignal.strength > TRADE_MIN_SIGNAL_STRENGTH &&
           bestSignal.direction !== "neutral"
         ) {
@@ -1164,6 +1585,94 @@ export function getMarketData(): { stocks: PriceData[]; crypto: PriceData[] } {
     stocks: WATCHLIST_STOCKS.map(s => cachedStockData[s]).filter(Boolean),
     crypto: CRYPTO_SYMBOLS.map(s => cachedCryptoData[s]).filter(Boolean),
   };
+}
+
+export function getSymbolMarketRegime(symbol: string): MarketRegimeSnapshot | null {
+  const cached = cachedMarketRegimes[symbol];
+  if (cached) return cached;
+
+  const bars = historicalRegimeBars[symbol];
+  if (!bars || bars.length === 0) return null;
+
+  const computed = classifyMarketRegime(symbol, bars, new Date().toISOString());
+  cachedMarketRegimes[symbol] = computed;
+  return computed;
+}
+
+export function getPrimaryMarketRegime(): MarketRegimeSnapshot | null {
+  return (
+    getSymbolMarketRegime("SPY") ??
+    getSymbolMarketRegime(WATCHLIST_STOCKS[0] ?? "") ??
+    null
+  );
+}
+
+export function getHistoricalPriceSeries(symbol: string): number[] {
+  return historicalBars[symbol] ? [...historicalBars[symbol]!] : [];
+}
+
+export function getDynamicExitSnapshot(symbol: string): DynamicExitThresholds | null {
+  const priceData = getSymbolPrice(symbol);
+  if (!priceData) return null;
+  return deriveDynamicExitThresholds({
+    price: priceData.price,
+    atr: priceData.atr,
+    baseStopLossPct: STOP_LOSS_PCT,
+    baseTakeProfitPct: TAKE_PROFIT_PCT,
+    atrStopMultiplier: TRADE_ATR_STOP_MULTIPLIER,
+    rewardRiskRatio: TRADE_TAKE_PROFIT_RR,
+  });
+}
+
+export function getWatchlistConfig() {
+  return {
+    stocks: [...WATCHLIST_STOCKS],
+    crypto: [...CRYPTO_SYMBOLS],
+    optionsEnabled: OPTIONS_TRADING_ENABLED,
+    preferListedOptions: PREFER_LISTED_OPTIONS,
+    maxOptionContracts: MAX_OPTION_CONTRACTS,
+    symbolSource:
+      process.env.TRADE_WATCHLIST?.trim() || process.env.WATCHLIST_STOCKS?.trim()
+        ? "environment"
+        : "defaults",
+    cryptoSource:
+      process.env.TRADE_CRYPTO_SYMBOLS?.trim() ||
+      process.env.WATCHLIST_CRYPTO?.trim() ||
+      process.env.CRYPTO_SYMBOLS?.trim()
+        ? "environment"
+        : "defaults",
+  };
+}
+
+function currentExposurePositions(openTrades: Trade[]): Array<{ symbol: string; marketValue: number }> {
+  const exposures = new Map<string, { symbol: string; marketValue: number }>();
+
+  for (const pos of cachedAlpacaPositions) {
+    const marketValue = Math.abs(parseFloat(pos.market_value));
+    if (!Number.isFinite(marketValue) || marketValue <= 0) continue;
+    exposures.set(normalizeBrokerSymbol(pos.symbol), {
+      symbol: pos.symbol,
+      marketValue,
+    });
+  }
+
+  for (const trade of openTrades) {
+    const key = normalizeBrokerSymbol(trade.symbol);
+    if (exposures.has(key)) continue;
+    const priceData = getSymbolPrice(trade.symbol);
+    if (!priceData) continue;
+    const marketValue =
+      trade.type === "option"
+        ? Math.abs(trade.quantity * priceData.price * OPTION_MULTIPLIER)
+        : Math.abs(trade.quantity * priceData.price);
+    if (!Number.isFinite(marketValue) || marketValue <= 0) continue;
+    exposures.set(key, {
+      symbol: trade.symbol,
+      marketValue,
+    });
+  }
+
+  return Array.from(exposures.values());
 }
 
 export function getSymbolPrice(symbol: string): PriceData | null {

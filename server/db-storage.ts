@@ -10,6 +10,8 @@ import {
   portfolio,
   equityCurve,
   alpacaCredentials,
+  newsSentiment,
+  externalApiKeys,
 } from "@shared/schema";
 import type {
   Trade,
@@ -21,6 +23,9 @@ import type {
   Portfolio,
   InsertPortfolio,
   AlpacaCredentialsRow,
+  NewsSentiment,
+  InsertNewsSentiment,
+  ExternalApiKeysRow,
 } from "@shared/schema";
 import type { IStorage } from "./storage-types";
 import { torontoDateKeyFromIso } from "@shared/toronto-time";
@@ -325,5 +330,95 @@ export class DbStorage implements IStorage {
   async clearAlpacaCredentials(): Promise<void> {
     await this.init();
     this.db.delete(alpacaCredentials).where(eq(alpacaCredentials.id, 1)).run();
+  }
+
+  // ============================================================
+  // NEWS SENTIMENT METHODS
+  // ============================================================
+
+  async getLatestSentiment(symbol: string): Promise<NewsSentiment | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(newsSentiment)
+      .where(eq(newsSentiment.symbol, symbol))
+      .orderBy(desc(newsSentiment.timestamp))
+      .limit(1)
+      .get();
+  }
+
+  async saveSentiment(sentiment: InsertNewsSentiment): Promise<NewsSentiment> {
+    await this.init();
+    return this.db
+      .insert(newsSentiment)
+      .values({
+        symbol: sentiment.symbol,
+        score: sentiment.score,
+        confidence: sentiment.confidence,
+        articleCount: sentiment.articleCount,
+        timestamp: sentiment.timestamp,
+      })
+      .returning()
+      .get();
+  }
+
+  async getSentimentHistory(
+    symbol: string,
+    limit: number = 100
+  ): Promise<NewsSentiment[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(newsSentiment)
+      .where(eq(newsSentiment.symbol, symbol))
+      .orderBy(desc(newsSentiment.timestamp))
+      .limit(limit)
+      .all();
+  }
+
+  // ============================================================
+  // EXTERNAL API KEYS METHODS
+  // ============================================================
+
+  async getExternalApiKeys(): Promise<ExternalApiKeysRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(externalApiKeys)
+      .where(eq(externalApiKeys.id, 1))
+      .get();
+  }
+
+  async saveExternalApiKeys(keys: {
+    finnhubApiKey?: string;
+  }): Promise<void> {
+    await this.init();
+    const now = new Date().toISOString();
+    const existing = await this.getExternalApiKeys();
+
+    if (existing) {
+      this.db
+        .update(externalApiKeys)
+        .set({
+          finnhubApiKey: keys.finnhubApiKey ?? existing.finnhubApiKey,
+          updatedAt: now,
+        })
+        .where(eq(externalApiKeys.id, 1))
+        .run();
+    } else {
+      this.db
+        .insert(externalApiKeys)
+        .values({
+          id: 1,
+          finnhubApiKey: keys.finnhubApiKey ?? null,
+          updatedAt: now,
+        })
+        .run();
+    }
+  }
+
+  async clearExternalApiKeys(): Promise<void> {
+    await this.init();
+    this.db.delete(externalApiKeys).where(eq(externalApiKeys.id, 1)).run();
   }
 }

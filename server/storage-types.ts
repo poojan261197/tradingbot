@@ -8,6 +8,9 @@ import type {
   Portfolio,
   InsertPortfolio,
   AlpacaCredentialsRow,
+  NewsSentiment,
+  InsertNewsSentiment,
+  ExternalApiKeysRow,
 } from "@shared/schema";
 
 export interface IStorage {
@@ -36,4 +39,14 @@ export interface IStorage {
   getAlpacaCredentials(): Promise<AlpacaCredentialsRow | undefined>;
   saveAlpacaCredentials(creds: { apiKeyId: string; apiSecretKey: string }): Promise<void>;
   clearAlpacaCredentials(): Promise<void>;
+
+  // News sentiment methods
+  getLatestSentiment(symbol: string): Promise<NewsSentiment | undefined>;
+  saveSentiment(sentiment: InsertNewsSentiment): Promise<NewsSentiment>;
+  getSentimentHistory(symbol: string, limit?: number): Promise<NewsSentiment[]>;
+
+  // External API keys (Finnhub, etc.)
+  getExternalApiKeys(): Promise<ExternalApiKeysRow | undefined>;
+  saveExternalApiKeys(keys: { finnhubApiKey?: string }): Promise<void>;
+  clearExternalApiKeys(): Promise<void>;
 }

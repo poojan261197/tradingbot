@@ -78,3 +78,32 @@ export type Portfolio = typeof portfolio.$inferSelect;
 export type InsertPortfolio = z.infer<typeof insertPortfolioSchema>;
 
 export type AlpacaCredentialsRow = typeof alpacaCredentials.$inferSelect;
+
+// ============================================================
+// NEWS SENTIMENT - Real-time sentiment data from Finnhub
+// ============================================================
+
+export const newsSentiment = sqliteTable("news_sentiment", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  symbol: text("symbol").notNull(),
+  score: real("score").notNull(),
+  confidence: real("confidence").notNull(),
+  articleCount: integer("article_count").notNull().default(0),
+  timestamp: text("timestamp").notNull(),
+});
+
+export const insertNewsSentimentSchema = createInsertSchema(newsSentiment).omit({ id: true });
+export type NewsSentiment = typeof newsSentiment.$inferSelect;
+export type InsertNewsSentiment = z.infer<typeof insertNewsSentimentSchema>;
+
+// ============================================================
+// EXTERNAL API KEYS - Store keys in DB (like Alpaca credentials)
+// ============================================================
+
+export const externalApiKeys = sqliteTable("external_api_keys", {
+  id: integer("id").primaryKey(),
+  finnhubApiKey: text("finnhub_api_key"),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export type ExternalApiKeysRow = typeof externalApiKeys.$inferSelect;

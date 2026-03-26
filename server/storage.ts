@@ -9,6 +9,9 @@ import type {
   Portfolio,
   InsertPortfolio,
   AlpacaCredentialsRow,
+  NewsSentiment,
+  InsertNewsSentiment,
+  ExternalApiKeysRow,
 } from "@shared/schema";
 import type { IStorage } from "./storage-types";
 import { DbStorage } from "./db-storage";
@@ -166,6 +169,57 @@ export class MemStorage implements IStorage {
 
   async clearAlpacaCredentials(): Promise<void> {
     this.alpacaCreds = undefined;
+  }
+
+  // ============================================================
+  // NEWS SENTIMENT METHODS (in-memory stub)
+  // ============================================================
+  private sentimentCache = new Map<string, NewsSentiment>();
+
+  async getLatestSentiment(symbol: string): Promise<NewsSentiment | undefined> {
+    return this.sentimentCache.get(symbol);
+  }
+
+  async saveSentiment(sentiment: InsertNewsSentiment): Promise<NewsSentiment> {
+    const id = this.sentimentCache.size + 1;
+    const result: NewsSentiment = {
+      ...sentiment,
+      id,
+      articleCount: sentiment.articleCount ?? 0,
+    };
+    this.sentimentCache.set(sentiment.symbol, result);
+    return result;
+  }
+
+  async getSentimentHistory(
+    _symbol: string,
+    _limit?: number
+  ): Promise<NewsSentiment[]> {
+    return Array.from(this.sentimentCache.values()).sort(
+      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+    );
+  }
+
+  // ============================================================
+  // EXTERNAL API KEYS (in-memory stub)
+  // ============================================================
+  private externalKeys: ExternalApiKeysRow | undefined;
+
+  async getExternalApiKeys(): Promise<ExternalApiKeysRow | undefined> {
+    return this.externalKeys;
+  }
+
+  async saveExternalApiKeys(keys: { finnhubApiKey?: string }): Promise<void> {
+    const now = new Date().toISOString();
+    this.externalKeys = {
+      id: 1,
+      finnhubApiKey: keys.finnhubApiKey ?? this.externalKeys?.finnhubApiKey ?? null,
+      updatedAt: now,
+    };
+  }
+
+  async clearExternalApiKeys(): Promise<void> {
+    this.externalKeys = undefined;
   }
 }
 

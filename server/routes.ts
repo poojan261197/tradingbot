@@ -8,9 +8,20 @@ import { attachChartWebSocket } from "./chart-ws";
 import {
   startTradingEngine, stopTradingEngine, getMarketData, getSymbolPrice,
   getAlpacaPositions, getAlpacaAccount, getAlpacaClock, syncAlpacaState,
-  restartAlpacaMarketDataStreams,
+  restartAlpacaMarketDataStreams, getPrimaryMarketRegime,
+  getDynamicExitSnapshot, getHistoricalPriceSeries, getWatchlistConfig, getSymbolMarketRegime,
 } from "./trading-engine";
+import { buildFeatureVector } from "./ml/feature-engineering";
+import { predictSignalProbability } from "./ml/predictor";
+import {
+  computeKellySizing,
+  resolveSectorForSymbol,
+  summarizePortfolioCorrelation,
+  summarizeSectorExposure,
+} from "./risk/portfolio-risk";
 import * as alpaca from "./alpaca-client";
+import { getBatchSentiment, isSentimentAligned, type SentimentResult } from "./sentiment/sentiment-scorer";
+import { isNewsApiConfigured, getNewsApiKeyHint } from "./sentiment/news-aggregator";
 
 const alpacaCredsBodySchema = z.object({
   apiKeyId: z.string().trim().min(8, "API key ID is too short"),
@@ -128,6 +139,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const alpacaPositions = getAlpacaPositions();
     const alpacaAccount = getAlpacaAccount();
     const clock = getAlpacaClock();
+    const marketRegime = getPrimaryMarketRegime();
+    const watchlistConfig = getWatchlistConfig();
 
     const openBotBySymbol = new Map(
       botOpenTrades.map((t) => [t.symbol, t] as const),
@@ -138,9 +151,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const positions = alpacaPositions.map((pos) => {
       const bot = openBotBySymbol.get(pos.symbol);
       const isBotLeg = bot != null;
+      const dynamicExit = getDynamicExitSnapshot(pos.symbol);
+      const sector = resolveSectorForSymbol(pos.symbol);
       return {
         id: isBotLeg ? bot.id : 0,
         symbol: pos.symbol,
+        sector,
         side: pos.side,
         type: pos.asset_class === "us_option" ? "option" : pos.asset_class === "crypto" ? "crypto" : "stock",
         strategy: isBotLeg ? bot.strategy : "existing",
@@ -154,6 +170,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         signal: isBotLeg ? bot.signal : "Opened outside this bot (Alpaca position)",
         marketValue: parseFloat(pos.market_value),
         costBasis: parseFloat(pos.cost_basis),
+        dynamicStopLossPct: dynamicExit?.stopLossPct ?? null,
+        dynamicTakeProfitPct: dynamicExit?.takeProfitPct ?? null,
+        atrPct: dynamicExit?.atrPct ?? null,
       };
     });
 
@@ -165,9 +184,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const unrealizedPnl = trade.side === "buy"
         ? (priceData.price - trade.entryPrice) * trade.quantity
         : (trade.entryPrice - priceData.price) * trade.quantity;
+      const dynamicExit = getDynamicExitSnapshot(trade.symbol);
+      const sector = resolveSectorForSymbol(trade.symbol);
       positions.push({
         id: trade.id,
         symbol: trade.symbol,
+        sector,
         side: trade.side,
         type: trade.type,
         strategy: trade.strategy,
@@ -183,6 +205,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         signal: trade.signal,
         marketValue: trade.quantity * priceData.price,
         costBasis: trade.quantity * trade.entryPrice,
+        dynamicStopLossPct: dynamicExit?.stopLossPct ?? null,
+        dynamicTakeProfitPct: dynamicExit?.takeProfitPct ?? null,
+        atrPct: dynamicExit?.atrPct ?? null,
       });
     }
 
@@ -199,6 +224,80 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       tradingBlocked: alpacaAccount.trading_blocked,
     } : null;
 
+    const portfolioValue = accountData?.portfolioValue ?? portfolio.totalValue;
+    const grossExposure = positions.reduce((sum, pos) => sum + Math.abs(pos.marketValue), 0);
+    const largestPositionValue = positions.reduce(
+      (max, pos) => Math.max(max, Math.abs(pos.marketValue)),
+      0,
+    );
+    const botRiskSymbols = botOpenTrades
+      .map((trade) => trade.symbol)
+      .filter((symbol) => getHistoricalPriceSeries(symbol).length >= 21);
+    const correlationSnapshot = summarizePortfolioCorrelation({
+      symbols: botRiskSymbols,
+      priceHistory: Object.fromEntries(
+        botRiskSymbols.map((symbol) => [symbol, getHistoricalPriceSeries(symbol)]),
+      ),
+      lookback: 20,
+      highCorrelationThreshold: 0.6,
+    });
+    const sectorExposure = summarizeSectorExposure({
+      positions: positions.map((pos) => ({
+        symbol: pos.symbol,
+        marketValue: pos.marketValue,
+      })),
+      portfolioValue,
+    });
+    const kellySnapshot = computeKellySizing({
+      winRate: agentReward?.winRate ?? 0,
+      totalTrades: agentReward?.totalTrades ?? 0,
+      rewardRiskRatio: Number(process.env.TRADE_TAKE_PROFIT_RR ?? "2") || 2,
+      kellyFraction: Number(process.env.KELLY_FRACTION ?? "0.3") || 0.3,
+      baseMaxPositionPct: Number(process.env.TRADE_MAX_POSITION_FRACTION ?? "0.05") || 0.05,
+    });
+    const avgDynamicStopLossPct =
+      positions.length > 0
+        ? positions.reduce((sum, pos) => sum + (pos.dynamicStopLossPct ?? 0), 0) / positions.length
+        : 0;
+    const avgDynamicTakeProfitPct =
+      positions.length > 0
+        ? positions.reduce((sum, pos) => sum + (pos.dynamicTakeProfitPct ?? 0), 0) / positions.length
+        : 0;
+    const estimatedPortfolioRiskPct =
+      portfolioValue > 0
+        ? positions.reduce((sum, pos) => {
+            const stopPct = pos.dynamicStopLossPct ?? 0;
+            return sum + Math.abs(pos.costBasis) * stopPct;
+          }, 0) / portfolioValue
+        : 0;
+    const enrichedSignals = signals.map((signal) => {
+      const priceData = getSymbolPrice(signal.symbol);
+      const symbolRegime = getSymbolMarketRegime(signal.symbol);
+      if (!priceData) {
+        return {
+          ...signal,
+          mlConfidence: null,
+          mlDecision: "unknown" as const,
+        };
+      }
+      const mlFeatures = buildFeatureVector({
+        signal: {
+          symbol: signal.symbol,
+          strategy: signal.strategy,
+          direction: signal.direction as "bullish" | "bearish" | "neutral",
+          strength: signal.strength,
+        },
+        price: priceData,
+        marketRegime: symbolRegime,
+      });
+      const prediction = predictSignalProbability(mlFeatures);
+      return {
+        ...signal,
+        mlConfidence: prediction.probability,
+        mlDecision: prediction.decision,
+      };
+    });
+
     res.json({
       resolvedCalendarDay: calendarDay,
       portfolio: {
@@ -212,9 +311,29 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       accountData,
       agentReward,
       positions,
-      signals,
+      riskSummary: {
+        openPositionCount: positions.length,
+        grossExposure,
+        grossExposurePct: portfolioValue > 0 ? grossExposure / portfolioValue : 0,
+        largestPositionValue,
+        largestPositionPct: portfolioValue > 0 ? largestPositionValue / portfolioValue : 0,
+        estimatedPortfolioRiskPct,
+        avgDynamicStopLossPct,
+        avgDynamicTakeProfitPct,
+        maxPairCorrelation: correlationSnapshot.maxCorrelation,
+        averagePairCorrelation: correlationSnapshot.averageCorrelation,
+        highCorrelationPairs: correlationSnapshot.highCorrelationPairs,
+        sectorExposure: sectorExposure.slice(0, 5),
+        topSector: sectorExposure[0] ?? null,
+        kellyMultiplier: kellySnapshot.multiplier,
+        kellyRecommendedMaxPositionPct: kellySnapshot.recommendedMaxPositionPct,
+        kellyEnoughHistory: kellySnapshot.enoughHistory,
+      },
+      signals: enrichedSignals,
       equityCurve: equityCurve.slice(-100),
       marketData,
+      marketRegime,
+      watchlistConfig,
       isMarketOpen: clock?.is_open ?? false,
       nextOpen: clock?.next_open ?? null,
       nextClose: clock?.next_close ?? null,
@@ -304,5 +423,108 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.post("/api/engine/stop", async (_req, res) => {
     stopTradingEngine();
     res.json({ status: "stopped" });
+  });
+
+  // ============================================================
+  // SENTIMENT API ENDPOINTS
+  // ============================================================
+
+  // Get sentiment API configuration status
+  app.get("/api/sentiment/config", async (_req, res) => {
+    res.json({
+      configured: isNewsApiConfigured(),
+      keyHint: getNewsApiKeyHint(),
+    });
+  });
+
+  // Get batch sentiment for watchlist symbols
+  app.get("/api/sentiment", async (_req, res) => {
+    if (!isNewsApiConfigured()) {
+      return res.status(503).json({
+        error: "Finnhub API not configured",
+        message: "Set FINNHUB_API_KEY in environment or .env file",
+      });
+    }
+
+    try {
+      // Import watchlist from trading-engine
+      const { WATCHLIST_STOCKS } = await import("./trading-engine");
+      const sentiments = await getBatchSentiment(WATCHLIST_STOCKS);
+      res.json(sentiments);
+    } catch (err) {
+      console.error("[sentiment] Failed to fetch batch sentiment:", err);
+      res.status(500).json({ error: "Failed to fetch sentiment data" });
+    }
+  });
+
+  // Get sentiment for specific symbol
+  app.get("/api/sentiment/:symbol", async (req, res) => {
+    if (!isNewsApiConfigured()) {
+      return res.status(503).json({
+        error: "Finnhub API not configured",
+        message: "Set FINNHUB_API_KEY in environment or .env file",
+      });
+    }
+
+    try {
+      const { symbol } = req.params;
+      const sentiment = await getBatchSentiment([symbol]);
+      res.json(sentiment[symbol] || null);
+    } catch (err) {
+      console.error("[sentiment] Failed to fetch sentiment:", err);
+      res.status(500).json({ error: "Failed to fetch sentiment data" });
+    }
+  });
+
+  // Check if sentiment aligns with trade direction
+  const sentimentCheckSchema = z.object({
+    symbol: z.string(),
+    direction: z.enum(["bullish", "bearish"]),
+  });
+
+  app.post("/api/sentiment/check", async (req, res) => {
+    if (!isNewsApiConfigured()) {
+      return res.json({
+        aligned: true,
+        reason: "Sentiment API not configured - allowing trade",
+        sentiment: { score: 0, confidence: 0 },
+      });
+    }
+
+    const parsed = sentimentCheckSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const { symbol, direction } = parsed.data;
+      const sentiments = await getBatchSentiment([symbol]);
+      const sentiment = sentiments[symbol];
+
+      if (!sentiment || sentiment.confidence < 0.3) {
+        return res.json({
+          aligned: true,
+          reason: "Low sentiment confidence - allowing trade",
+          sentiment,
+        });
+      }
+
+      const tradeSide = direction === "bullish" ? "buy" : "sell";
+      const aligned = isSentimentAligned(sentiment.score, tradeSide, 0.3);
+
+      res.json({
+        aligned,
+        reason: aligned
+          ? `Sentiment (${sentiment.score.toFixed(2)}) supports ${direction} trade`
+          : `Sentiment (${sentiment.score.toFixed(2)}) conflicts with ${direction} trade`,
+        sentiment,
+      });
+    } catch (err) {
+      console.error("[sentiment] Check failed:", err);
+      res.status(500).json({ error: "Failed to check sentiment" });
+    }
   });
 }

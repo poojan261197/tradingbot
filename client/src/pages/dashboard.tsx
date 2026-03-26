@@ -58,6 +58,7 @@ interface DashboardData {
   positions: Array<{
     id: number;
     symbol: string;
+    sector: string;
     side: string;
     type: string;
     strategy: string;
@@ -71,7 +72,39 @@ interface DashboardData {
     signal: string;
     marketValue: number;
     costBasis: number;
+    dynamicStopLossPct: number | null;
+    dynamicTakeProfitPct: number | null;
+    atrPct: number | null;
   }>;
+  riskSummary: {
+    openPositionCount: number;
+    grossExposure: number;
+    grossExposurePct: number;
+    largestPositionValue: number;
+    largestPositionPct: number;
+    estimatedPortfolioRiskPct: number;
+    avgDynamicStopLossPct: number;
+    avgDynamicTakeProfitPct: number;
+    maxPairCorrelation: number;
+    averagePairCorrelation: number;
+    highCorrelationPairs: Array<{
+      pair: string;
+      correlation: number;
+    }>;
+    sectorExposure: Array<{
+      sector: string;
+      marketValue: number;
+      weight: number;
+    }>;
+    topSector: {
+      sector: string;
+      marketValue: number;
+      weight: number;
+    } | null;
+    kellyMultiplier: number;
+    kellyRecommendedMaxPositionPct: number;
+    kellyEnoughHistory: boolean;
+  };
   signals: Array<{
     id: number;
     symbol: string;
@@ -80,6 +113,8 @@ interface DashboardData {
     strength: number;
     reason: string;
     timestamp: string;
+    mlConfidence: number | null;
+    mlDecision: "allow" | "block" | "unknown";
   }>;
   equityCurve: Array<{ timestamp: string; value: number }>;
   marketData: {
@@ -102,6 +137,27 @@ interface DashboardData {
       volume: number;
       rsi: number;
     }>;
+  };
+  marketRegime: {
+    symbol: string;
+    regime: "trending" | "ranging" | "uncertain";
+    volatility: "high" | "normal" | "low";
+    trend: "bullish" | "bearish" | "sideways";
+    adx: number;
+    atrPercent: number;
+    confidence: number;
+    positionSizeMultiplier: number;
+    summary: string;
+    updatedAt: string;
+  } | null;
+  watchlistConfig: {
+    stocks: string[];
+    crypto: string[];
+    optionsEnabled: boolean;
+    preferListedOptions: boolean;
+    maxOptionContracts: number;
+    symbolSource: "environment" | "defaults";
+    cryptoSource: "environment" | "defaults";
   };
   isMarketOpen: boolean;
   nextOpen: string | null;
@@ -151,6 +207,10 @@ function formatPct(value: number): string {
   return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
 }
 
+function formatRatioPct(value: number): string {
+  return `${(value * 100).toFixed(2)}%`;
+}
+
 function formatTime(ts: string): string {
   if (!ts) return "—";
   return formatTorontoTime(ts, { seconds: true });
@@ -176,6 +236,39 @@ const STRATEGY_LABELS: Record<string, string> = {
   options: "Options",
   existing: "Not from bot",
 };
+
+const SECTOR_BADGE_STYLES: Record<string, string> = {
+  Technology: "border-blue-500/30 bg-blue-500/10 text-blue-500",
+  Communication: "border-cyan-500/30 bg-cyan-500/10 text-cyan-500",
+  Consumer: "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500",
+  "Index ETF": "border-violet-500/30 bg-violet-500/10 text-violet-500",
+  Crypto: "border-orange-500/30 bg-orange-500/10 text-orange-500",
+  Other: "border-slate-500/30 bg-slate-500/10 text-slate-500",
+};
+
+function formatRegimeLabel(
+  regime: NonNullable<DashboardData["marketRegime"]>,
+): string {
+  if (regime.regime === "trending") {
+    return `${regime.trend === "sideways" ? "Trend" : regime.trend} trend`;
+  }
+  return regime.regime;
+}
+
+function getRegimeBadgeClass(
+  regime: NonNullable<DashboardData["marketRegime"]> | null,
+): string {
+  if (!regime) return "border-border/50 text-muted-foreground";
+  if (regime.regime === "trending") {
+    return regime.trend === "bearish"
+      ? "border-red-500/30 bg-red-500/10 text-red-500"
+      : "border-green-500/30 bg-green-500/10 text-green-500";
+  }
+  if (regime.regime === "ranging") {
+    return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  }
+  return "border-slate-500/30 bg-slate-500/10 text-slate-500";
+}
 
 function KpiCard({ title, value, subtitle, icon: Icon, trend }: {
   title: string;
@@ -294,7 +387,20 @@ export default function Dashboard() {
     );
   }
 
-  const { portfolio, accountData, agentReward, positions, signals, equityCurve, marketData, isMarketOpen, nextOpen } = data;
+  const {
+    portfolio,
+    accountData,
+    agentReward,
+    positions,
+    riskSummary,
+    signals,
+    equityCurve,
+    marketData,
+    marketRegime,
+    watchlistConfig,
+    isMarketOpen,
+    nextOpen,
+  } = data;
   const strategyWeights = agentReward ? JSON.parse(agentReward.strategyWeights) : {};
 
   const equityData = equityCurve.map((point) => ({
@@ -363,7 +469,7 @@ export default function Dashboard() {
 
       <main className="max-w-[1600px] mx-auto p-4 space-y-4">
         {/* KPI Row */}
-        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3" data-testid="kpi-row">
+        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3" data-testid="kpi-row">
           <KpiCard
             title="Portfolio"
             value={formatCompact(portfolio.totalValue)}
@@ -408,6 +514,35 @@ export default function Dashboard() {
             icon={Brain}
             trend={agentReward && agentReward.totalReward >= 0 ? "up" : "down"}
           />
+          <Card className="border-border/50" data-testid="kpi-market-regime">
+            <CardContent className="p-4">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">
+                  Market Regime
+                </span>
+                <div className="p-1.5 rounded-md bg-muted/50">
+                  <AlertTriangle className="h-3.5 w-3.5 text-muted-foreground" />
+                </div>
+              </div>
+              {marketRegime ? (
+                <>
+                  <Badge variant="outline" className={`text-[10px] ${getRegimeBadgeClass(marketRegime)}`}>
+                    {formatRegimeLabel(marketRegime)}
+                  </Badge>
+                  <p className="text-[10px] text-muted-foreground mt-2">
+                    {marketRegime.symbol} · ADX {marketRegime.adx.toFixed(1)} · Size {Math.round(marketRegime.positionSizeMultiplier * 100)}%
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="text-lg font-semibold tabular-nums">Waiting...</div>
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    Regime model warming up
+                  </p>
+                </>
+              )}
+            </CardContent>
+          </Card>
         </div>
 
         {/* Charts Row */}
@@ -515,6 +650,74 @@ export default function Dashboard() {
 
           {/* Stock Positions */}
           <TabsContent value="positions" className="mt-3">
+            <div className="space-y-4">
+            <div className="grid grid-cols-2 xl:grid-cols-7 gap-3">
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Gross Exposure</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">{formatCurrency(riskSummary.grossExposure)}</p>
+                  <p className="text-[10px] text-muted-foreground mt-1">{formatRatioPct(riskSummary.grossExposurePct)} of portfolio</p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Largest Position</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">{formatCurrency(riskSummary.largestPositionValue)}</p>
+                  <p className="text-[10px] text-muted-foreground mt-1">{formatRatioPct(riskSummary.largestPositionPct)} concentration</p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Portfolio Risk</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">{formatRatioPct(riskSummary.estimatedPortfolioRiskPct)}</p>
+                  <p className="text-[10px] text-muted-foreground mt-1">Est. loss to dynamic stops</p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Avg Exit Bands</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">
+                    {formatRatioPct(riskSummary.avgDynamicStopLossPct)} / {formatRatioPct(riskSummary.avgDynamicTakeProfitPct)}
+                  </p>
+                  <p className="text-[10px] text-muted-foreground mt-1">Stop / target</p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Correlation</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">{riskSummary.maxPairCorrelation.toFixed(2)}</p>
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    {riskSummary.highCorrelationPairs.length > 0
+                      ? riskSummary.highCorrelationPairs.map((pair) => `${pair.pair} ${pair.correlation.toFixed(2)}`).join(" · ")
+                      : "No elevated pairs"}
+                  </p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Top Sector</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">
+                    {riskSummary.topSector ? riskSummary.topSector.sector : "—"}
+                  </p>
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    {riskSummary.topSector
+                      ? `${formatRatioPct(riskSummary.topSector.weight)} · ${formatCurrency(riskSummary.topSector.marketValue)}`
+                      : "No sector exposure"}
+                  </p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Kelly Size</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">{riskSummary.kellyMultiplier.toFixed(2)}x</p>
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    {riskSummary.kellyEnoughHistory
+                      ? `${formatRatioPct(riskSummary.kellyRecommendedMaxPositionPct)} max position`
+                      : "Waiting for more trade history"}
+                  </p>
+                </CardContent>
+              </Card>
+            </div>
             <Card className="border-border/50">
               <CardHeader className="py-3 px-4">
                 <CardTitle className="text-sm font-medium">All Alpaca Positions</CardTitle>
@@ -537,6 +740,7 @@ export default function Dashboard() {
                           <th className="text-right p-3 text-muted-foreground font-medium">Entry</th>
                           <th className="text-right p-3 text-muted-foreground font-medium">Current</th>
                           <th className="text-right p-3 text-muted-foreground font-medium">Mkt Value</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Risk Bands</th>
                           <th className="text-right p-3 text-muted-foreground font-medium">P&L</th>
                           <th className="text-right p-3 text-muted-foreground font-medium">P&L %</th>
                         </tr>
@@ -544,7 +748,19 @@ export default function Dashboard() {
                       <tbody>
                         {positions.map((pos, i) => (
                           <tr key={`${pos.symbol}-${i}`} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
-                            <td className="p-3 font-medium">{pos.symbol.length > 12 ? pos.symbol.slice(0, 6) + "..." + pos.symbol.slice(-6) : pos.symbol}</td>
+                            <td className="p-3">
+                              <div className="flex items-center gap-2">
+                                <span className="font-medium">
+                                  {pos.symbol.length > 12 ? pos.symbol.slice(0, 6) + "..." + pos.symbol.slice(-6) : pos.symbol}
+                                </span>
+                                <Badge
+                                  variant="outline"
+                                  className={`text-[10px] ${SECTOR_BADGE_STYLES[pos.sector] || SECTOR_BADGE_STYLES.Other}`}
+                                >
+                                  {pos.sector}
+                                </Badge>
+                              </div>
+                            </td>
                             <td className="p-3">
                               <Badge variant="outline" className={`text-[10px] ${pos.side === "long" || pos.side === "buy" ? "text-green-500 border-green-500/30" : "text-red-500 border-red-500/30"}`}>
                                 {pos.side.toUpperCase()}
@@ -559,6 +775,11 @@ export default function Dashboard() {
                             <td className="p-3 text-right tabular-nums">{formatCurrency(pos.entryPrice)}</td>
                             <td className="p-3 text-right tabular-nums">{formatCurrency(pos.currentPrice)}</td>
                             <td className="p-3 text-right tabular-nums">{formatCurrency(pos.marketValue)}</td>
+                            <td className="p-3 text-right tabular-nums text-muted-foreground">
+                              {pos.dynamicStopLossPct != null && pos.dynamicTakeProfitPct != null
+                                ? `${formatRatioPct(pos.dynamicStopLossPct)} / ${formatRatioPct(pos.dynamicTakeProfitPct)}`
+                                : "—"}
+                            </td>
                             <td className={`p-3 text-right tabular-nums font-medium ${pos.unrealizedPnl >= 0 ? "text-profit" : "text-loss"}`}>
                               {formatCurrency(pos.unrealizedPnl)}
                             </td>
@@ -570,7 +791,7 @@ export default function Dashboard() {
                       </tbody>
                       <tfoot>
                         <tr className="border-t border-border/50 bg-muted/10">
-                          <td colSpan={6} className="p-3 font-medium text-muted-foreground">Total</td>
+                          <td colSpan={7} className="p-3 font-medium text-muted-foreground">Total</td>
                           <td className="p-3 text-right tabular-nums font-medium">{formatCurrency(positions.reduce((s, p) => s + p.marketValue, 0))}</td>
                           <td className={`p-3 text-right tabular-nums font-semibold ${totalUnrealizedPnl >= 0 ? "text-profit" : "text-loss"}`}>
                             {formatCurrency(totalUnrealizedPnl)}
@@ -583,6 +804,7 @@ export default function Dashboard() {
                 )}
               </CardContent>
             </Card>
+            </div>
           </TabsContent>
 
           {/* Options Tab */}
@@ -614,7 +836,17 @@ export default function Dashboard() {
                       <tbody>
                         {optionPositions.map((pos, i) => (
                           <tr key={`${pos.symbol}-${i}`} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
-                            <td className="p-3 font-medium font-mono text-[11px]">{pos.symbol}</td>
+                            <td className="p-3">
+                              <div className="flex items-center gap-2">
+                                <span className="font-medium font-mono text-[11px]">{pos.symbol}</span>
+                                <Badge
+                                  variant="outline"
+                                  className={`text-[10px] ${SECTOR_BADGE_STYLES[pos.sector] || SECTOR_BADGE_STYLES.Other}`}
+                                >
+                                  {pos.sector}
+                                </Badge>
+                              </div>
+                            </td>
                             <td className="p-3">
                               <Badge variant="outline" className="text-[10px] text-green-500 border-green-500/30">
                                 {pos.side.toUpperCase()}
@@ -729,6 +961,61 @@ export default function Dashboard() {
 
           {/* Market Data */}
           <TabsContent value="market" className="mt-3">
+            <div className="space-y-4">
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <CardTitle className="text-sm font-medium">Active Universe</CardTitle>
+                </CardHeader>
+                <CardContent className="p-4 pt-0 space-y-4">
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
+                    <div className="space-y-2">
+                      <p className="text-muted-foreground">
+                        Stocks ({watchlistConfig.stocks.length}) · {watchlistConfig.symbolSource}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {watchlistConfig.stocks.map((symbol) => (
+                          <Badge key={symbol} variant="secondary" className="text-[10px]">
+                            {symbol}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      <p className="text-muted-foreground">
+                        Crypto ({watchlistConfig.crypto.length}) · {watchlistConfig.cryptoSource}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {watchlistConfig.crypto.map((symbol) => (
+                          <Badge key={symbol} variant="secondary" className="text-[10px]">
+                            {symbol}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      <p className="text-muted-foreground">Options routing</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Badge
+                          variant="outline"
+                          className={`text-[10px] ${watchlistConfig.optionsEnabled ? "border-green-500/30 text-green-500" : "border-border/50 text-muted-foreground"}`}
+                        >
+                          {watchlistConfig.optionsEnabled ? "Enabled" : "Disabled"}
+                        </Badge>
+                        <Badge
+                          variant="outline"
+                          className={`text-[10px] ${watchlistConfig.preferListedOptions ? "border-blue-500/30 text-blue-500" : "border-border/50 text-muted-foreground"}`}
+                        >
+                          {watchlistConfig.preferListedOptions ? "Prefer listed options" : "Strategy-only options"}
+                        </Badge>
+                        <Badge variant="secondary" className="text-[10px]">
+                          Max contracts: {watchlistConfig.maxOptionContracts}
+                        </Badge>
+                      </div>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <Card className="border-border/50">
                 <CardHeader className="py-3 px-4">
@@ -802,6 +1089,7 @@ export default function Dashboard() {
                 </CardContent>
               </Card>
             </div>
+            </div>
           </TabsContent>
 
           {/* Signals */}
@@ -832,6 +1120,7 @@ export default function Dashboard() {
                           <th className="text-left p-3 text-muted-foreground font-medium">Strategy</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Direction</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Strength</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">ML</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Reason</th>
                         </tr>
                       </thead>
@@ -859,7 +1148,30 @@ export default function Dashboard() {
                                 <span className="tabular-nums text-muted-foreground">{(sig.strength * 100).toFixed(0)}%</span>
                               </div>
                             </td>
-                            <td className="p-3 text-muted-foreground max-w-[300px] truncate">{sig.reason}</td>
+                            <td className="p-3">
+                              {sig.mlConfidence == null ? (
+                                <span className="text-muted-foreground">—</span>
+                              ) : (
+                                <Badge
+                                  variant="outline"
+                                  className={`text-[10px] ${
+                                    sig.mlDecision === "allow"
+                                      ? "border-green-500/30 text-green-500"
+                                      : sig.mlDecision === "block"
+                                        ? "border-red-500/30 text-red-500"
+                                        : "border-border/50 text-muted-foreground"
+                                  }`}
+                                >
+                                  {(sig.mlConfidence * 100).toFixed(0)}%
+                                </Badge>
+                              )}
+                            </td>
+                            <td
+                              className="p-3 text-muted-foreground max-w-[420px] truncate"
+                              title={sig.reason}
+                            >
+                              {sig.reason}
+                            </td>
                           </tr>
                         ))}
                       </tbody>
