@@ -7,6 +7,7 @@ import { refreshAlpacaCredentials } from "./alpaca-client";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
 import { createServer } from "http";
+import { startTradingEngine } from "./trading-engine";
 
 const app = express();
 const httpServer = createServer(app);
@@ -103,7 +104,21 @@ app.use((req, res, next) => {
   const host =
     process.env.HOST ??
     (process.platform === "win32" ? "127.0.0.1" : "0.0.0.0");
-  httpServer.listen(port, host, () => {
+  httpServer.once("error", (error: NodeJS.ErrnoException) => {
+    if (error.code === "EADDRINUSE") {
+      console.error(`Port ${host}:${port} is already in use. Stop the other dev server before starting a new one.`);
+      process.exit(1);
+      return;
+    }
+    console.error("HTTP server failed to start:", error);
+    process.exit(1);
+  });
+  httpServer.listen(port, host, async () => {
     log(`serving on http://${host}:${port}`);
+    try {
+      await startTradingEngine();
+    } catch (error) {
+      console.error("Trading engine failed to start after HTTP listen:", error);
+    }
   });
 })();

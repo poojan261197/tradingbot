@@ -10,6 +10,14 @@ import {
   portfolio,
   equityCurve,
   alpacaCredentials,
+  newsSentiment,
+  externalApiKeys,
+  mlModels,
+  shadowEvaluations,
+  mlRuntimeConfig,
+  circuitBreakerState,
+  deferredLiquidations,
+  weightRecommendationLog,
 } from "@shared/schema";
 import type {
   Trade,
@@ -21,6 +29,20 @@ import type {
   Portfolio,
   InsertPortfolio,
   AlpacaCredentialsRow,
+  NewsSentiment,
+  InsertNewsSentiment,
+  ExternalApiKeysRow,
+  MlModelRow,
+  InsertMlModel,
+  ShadowEvaluationRow,
+  InsertShadowEvaluation,
+  MlRuntimeConfigRow,
+  InsertMlRuntimeConfig,
+  CircuitBreakerStateRow,
+  InsertCircuitBreakerState,
+  DeferredLiquidationRow,
+  WeightRecommendationLogRow,
+  InsertWeightRecommendationLog,
 } from "@shared/schema";
 import type { IStorage } from "./storage-types";
 import { torontoDateKeyFromIso } from "@shared/toronto-time";
@@ -149,6 +171,12 @@ export class DbStorage implements IStorage {
         status: t.status ?? "open",
         signal: t.signal,
         confidence: t.confidence,
+        mlProbability: t.mlProbability ?? null,
+        mlConfidence: t.mlConfidence ?? null,
+        mlDecision: t.mlDecision ?? null,
+        mlThreshold: t.mlThreshold ?? null,
+        mlModel: t.mlModel ?? null,
+        mlFeaturesJson: t.mlFeaturesJson ?? null,
         timestamp: t.timestamp,
         closedAt: t.closedAt ?? null,
       })
@@ -247,7 +275,15 @@ export class DbStorage implements IStorage {
         strategy: s.strategy,
         direction: s.direction,
         strength: s.strength,
+        rawDirection: s.rawDirection ?? null,
+        rawStrength: s.rawStrength ?? null,
+        status: s.status ?? "candidate",
         reason: s.reason,
+        mlProbability: s.mlProbability ?? null,
+        mlConfidence: s.mlConfidence ?? null,
+        mlDecision: s.mlDecision ?? null,
+        mlThreshold: s.mlThreshold ?? null,
+        mlModel: s.mlModel ?? null,
         timestamp: s.timestamp,
       })
       .returning()
@@ -325,5 +361,413 @@ export class DbStorage implements IStorage {
   async clearAlpacaCredentials(): Promise<void> {
     await this.init();
     this.db.delete(alpacaCredentials).where(eq(alpacaCredentials.id, 1)).run();
+  }
+
+  // ============================================================
+  // NEWS SENTIMENT METHODS
+  // ============================================================
+
+  async getLatestSentiment(symbol: string): Promise<NewsSentiment | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(newsSentiment)
+      .where(eq(newsSentiment.symbol, symbol))
+      .orderBy(desc(newsSentiment.timestamp))
+      .limit(1)
+      .get();
+  }
+
+  async saveSentiment(sentiment: InsertNewsSentiment): Promise<NewsSentiment> {
+    await this.init();
+    return this.db
+      .insert(newsSentiment)
+      .values({
+        symbol: sentiment.symbol,
+        score: sentiment.score,
+        confidence: sentiment.confidence,
+        articleCount: sentiment.articleCount,
+        timestamp: sentiment.timestamp,
+      })
+      .returning()
+      .get();
+  }
+
+  async getSentimentHistory(
+    symbol: string,
+    limit: number = 100
+  ): Promise<NewsSentiment[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(newsSentiment)
+      .where(eq(newsSentiment.symbol, symbol))
+      .orderBy(desc(newsSentiment.timestamp))
+      .limit(limit)
+      .all();
+  }
+
+  // ============================================================
+  // EXTERNAL API KEYS METHODS
+  // ============================================================
+
+  async getExternalApiKeys(): Promise<ExternalApiKeysRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(externalApiKeys)
+      .where(eq(externalApiKeys.id, 1))
+      .get();
+  }
+
+  async saveExternalApiKeys(keys: {
+    finnhubApiKey?: string;
+  }): Promise<void> {
+    await this.init();
+    const now = new Date().toISOString();
+    const existing = await this.getExternalApiKeys();
+
+    if (existing) {
+      this.db
+        .update(externalApiKeys)
+        .set({
+          finnhubApiKey: keys.finnhubApiKey ?? existing.finnhubApiKey,
+          updatedAt: now,
+        })
+        .where(eq(externalApiKeys.id, 1))
+        .run();
+    } else {
+      this.db
+        .insert(externalApiKeys)
+        .values({
+          id: 1,
+          finnhubApiKey: keys.finnhubApiKey ?? null,
+          updatedAt: now,
+        })
+        .run();
+    }
+
+    const mlRuntimeRows = this.db.select().from(mlRuntimeConfig).where(eq(mlRuntimeConfig.id, 1)).all();
+    if (mlRuntimeRows.length === 0) {
+      this.db.insert(mlRuntimeConfig).values({
+        id: 1,
+        liveModel: "heuristic-v1",
+        shadowModel: "logistic-v1",
+        shadowModeEnabled: 1,
+        promotedAt: null,
+        updatedAt: now,
+      }).run();
+    }
+  }
+
+  async clearExternalApiKeys(): Promise<void> {
+    await this.init();
+    this.db.delete(externalApiKeys).where(eq(externalApiKeys.id, 1)).run();
+  }
+
+  async getLatestMlModel(): Promise<MlModelRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(mlModels)
+      .orderBy(desc(mlModels.trainedAt), desc(mlModels.id))
+      .limit(1)
+      .get();
+  }
+
+  async saveMlModel(model: InsertMlModel): Promise<MlModelRow> {
+    await this.init();
+    return this.db
+      .insert(mlModels)
+      .values({
+        version: model.version,
+        modelType: model.modelType,
+        featureNamesJson: model.featureNamesJson,
+        droppedFeatureNamesJson: model.droppedFeatureNamesJson,
+        coefficientsJson: model.coefficientsJson,
+        intercept: model.intercept,
+        normalizationJson: model.normalizationJson,
+        trainSampleCount: model.trainSampleCount,
+        holdoutSampleCount: model.holdoutSampleCount,
+        trainAuc: model.trainAuc ?? null,
+        holdoutAuc: model.holdoutAuc ?? null,
+        trainBrier: model.trainBrier ?? null,
+        holdoutBrier: model.holdoutBrier ?? null,
+        metadataJson: model.metadataJson ?? null,
+        reportJson: model.reportJson ?? null,
+        trainedAt: model.trainedAt,
+      })
+      .returning()
+      .get();
+  }
+
+  async getRecentShadowEvaluations(limit = 250): Promise<ShadowEvaluationRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(shadowEvaluations)
+      .orderBy(desc(shadowEvaluations.entryTime), desc(shadowEvaluations.id))
+      .limit(limit)
+      .all();
+  }
+
+  async createShadowEvaluation(evaluation: InsertShadowEvaluation): Promise<ShadowEvaluationRow> {
+    await this.init();
+    return this.db
+      .insert(shadowEvaluations)
+      .values({
+        tradeId: evaluation.tradeId ?? null,
+        symbol: evaluation.symbol,
+        strategy: evaluation.strategy,
+        direction: evaluation.direction,
+        strength: evaluation.strength,
+        liveModel: evaluation.liveModel,
+        liveProbability: evaluation.liveProbability,
+        liveDecision: evaluation.liveDecision,
+        heuristicProbability: evaluation.heuristicProbability,
+        heuristicDecision: evaluation.heuristicDecision,
+        logisticProbability: evaluation.logisticProbability ?? null,
+        logisticDecision: evaluation.logisticDecision ?? null,
+        agreedOnDecision: evaluation.agreedOnDecision ?? 0,
+        outcome: evaluation.outcome ?? null,
+        pnl: evaluation.pnl ?? null,
+        entryTime: evaluation.entryTime,
+        resolvedAt: evaluation.resolvedAt ?? null,
+      })
+      .returning()
+      .get();
+  }
+
+  async updateShadowEvaluation(
+    id: number,
+    updates: Partial<ShadowEvaluationRow>,
+  ): Promise<ShadowEvaluationRow | undefined> {
+    await this.init();
+    const existing = this.db
+      .select()
+      .from(shadowEvaluations)
+      .where(eq(shadowEvaluations.id, id))
+      .limit(1)
+      .get();
+    if (!existing) return undefined;
+    const merged = { ...existing, ...updates };
+    const { id: _rowId, ...data } = merged;
+    return this.db
+      .update(shadowEvaluations)
+      .set(data)
+      .where(eq(shadowEvaluations.id, id))
+      .returning()
+      .get();
+  }
+
+  async resolveShadowEvaluationsForTrade(
+    tradeId: number,
+    resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
+  ): Promise<void> {
+    await this.init();
+    this.db
+      .update(shadowEvaluations)
+      .set({
+        outcome: resolution.outcome,
+        pnl: resolution.pnl,
+        resolvedAt: resolution.resolvedAt,
+      })
+      .where(eq(shadowEvaluations.tradeId, tradeId))
+      .run();
+  }
+
+  async getMlRuntimeConfig(): Promise<MlRuntimeConfigRow> {
+    await this.init();
+    const row = this.db
+      .select()
+      .from(mlRuntimeConfig)
+      .where(eq(mlRuntimeConfig.id, 1))
+      .limit(1)
+      .get();
+    if (row) return row;
+    const now = new Date().toISOString();
+    return this.db
+      .insert(mlRuntimeConfig)
+      .values({
+        id: 1,
+        liveModel: "heuristic-v1",
+        shadowModel: "logistic-v1",
+        shadowModeEnabled: 1,
+        promotedAt: null,
+        updatedAt: now,
+      })
+      .returning()
+      .get();
+  }
+
+  async saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>): Promise<MlRuntimeConfigRow> {
+    await this.init();
+    const current = await this.getMlRuntimeConfig();
+    const merged = {
+      ...current,
+      ...config,
+      id: 1,
+      updatedAt: config.updatedAt ?? new Date().toISOString(),
+    };
+    return this.db
+      .insert(mlRuntimeConfig)
+      .values(merged)
+      .onConflictDoUpdate({
+        target: mlRuntimeConfig.id,
+        set: {
+          liveModel: merged.liveModel,
+          shadowModel: merged.shadowModel,
+          shadowModeEnabled: merged.shadowModeEnabled,
+          promotedAt: merged.promotedAt,
+          updatedAt: merged.updatedAt,
+        },
+      })
+      .returning()
+      .get();
+  }
+
+  async getCircuitBreakerState(date: string): Promise<CircuitBreakerStateRow | null> {
+    await this.init();
+    return (
+      this.db
+        .select()
+        .from(circuitBreakerState)
+        .where(eq(circuitBreakerState.date, date))
+        .orderBy(desc(circuitBreakerState.updatedAt), desc(circuitBreakerState.id))
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
+  async upsertCircuitBreakerState(
+    state: Partial<InsertCircuitBreakerState> & { date: string },
+  ): Promise<CircuitBreakerStateRow> {
+    await this.init();
+    const existing = await this.getCircuitBreakerState(state.date);
+    if (existing) {
+      const merged = {
+        ...existing,
+        ...state,
+        updatedAt: state.updatedAt ?? new Date().toISOString(),
+      };
+      const { id, ...data } = merged;
+      return this.db
+        .update(circuitBreakerState)
+        .set(data)
+        .where(eq(circuitBreakerState.id, id))
+        .returning()
+        .get();
+    }
+
+    return this.db
+      .insert(circuitBreakerState)
+      .values({
+        date: state.date,
+        status: state.status ?? "active",
+        tripReason: state.tripReason ?? null,
+        tripTime: state.tripTime ?? null,
+        resumeTime: state.resumeTime ?? null,
+        dailyStartEquity: state.dailyStartEquity ?? null,
+        currentEquity: state.currentEquity ?? null,
+        dailyLossPct: state.dailyLossPct ?? null,
+        consecutiveLosses: state.consecutiveLosses ?? 0,
+        tradesBlockedToday: state.tradesBlockedToday ?? 0,
+        updatedAt: state.updatedAt ?? new Date().toISOString(),
+      })
+      .returning()
+      .get();
+  }
+
+  async incrementCircuitBreakerBlockedTrades(date: string): Promise<CircuitBreakerStateRow> {
+    await this.init();
+    const existing = await this.getCircuitBreakerState(date);
+    return this.upsertCircuitBreakerState({
+      date,
+      status: existing?.status ?? "active",
+      tradesBlockedToday: (existing?.tradesBlockedToday ?? 0) + 1,
+    });
+  }
+
+  async markDeferredLiquidation(symbol: string, reason: string): Promise<DeferredLiquidationRow> {
+    await this.init();
+    const now = new Date().toISOString();
+    const existing = this.db
+      .select()
+      .from(deferredLiquidations)
+      .where(eq(deferredLiquidations.symbol, symbol))
+      .limit(1)
+      .get();
+    if (existing) {
+      return this.db
+        .update(deferredLiquidations)
+        .set({
+          reason,
+          updatedAt: now,
+        })
+        .where(eq(deferredLiquidations.id, existing.id))
+        .returning()
+        .get();
+    }
+
+    return this.db
+      .insert(deferredLiquidations)
+      .values({
+        symbol,
+        reason,
+        requestedAt: now,
+        updatedAt: now,
+      })
+      .returning()
+      .get();
+  }
+
+  async getDeferredLiquidations(): Promise<DeferredLiquidationRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(deferredLiquidations)
+      .orderBy(asc(deferredLiquidations.requestedAt), asc(deferredLiquidations.id))
+      .all();
+  }
+
+  async clearDeferredLiquidation(symbol: string): Promise<void> {
+    await this.init();
+    this.db.delete(deferredLiquidations).where(eq(deferredLiquidations.symbol, symbol)).run();
+  }
+
+  async logWeightRecommendationAction(
+    entry: InsertWeightRecommendationLog,
+  ): Promise<WeightRecommendationLogRow> {
+    await this.init();
+    return this.db
+      .insert(weightRecommendationLog)
+      .values({
+        generatedAt: entry.generatedAt,
+        strategy: entry.strategy,
+        regime: entry.regime,
+        previousWeight: entry.previousWeight,
+        recommendedWeight: entry.recommendedWeight,
+        action: entry.action,
+        actionAt: entry.actionAt ?? null,
+        confidence: entry.confidence,
+        sampleSize: entry.sampleSize,
+        winRateInRegime: entry.winRateInRegime,
+      })
+      .returning()
+      .get();
+  }
+
+  async getWeightRecommendationLogSince(sinceIso: string): Promise<WeightRecommendationLogRow[]> {
+    await this.init();
+    const rows = this.db
+      .select()
+      .from(weightRecommendationLog)
+      .orderBy(desc(weightRecommendationLog.actionAt), desc(weightRecommendationLog.generatedAt), desc(weightRecommendationLog.id))
+      .all();
+    const sinceMs = new Date(sinceIso).getTime();
+    return rows.filter((row) => {
+      const rowMs = new Date(row.actionAt ?? row.generatedAt).getTime();
+      return Number.isFinite(rowMs) && rowMs >= sinceMs;
+    });
   }
 }

@@ -58,6 +58,7 @@ interface DashboardData {
   positions: Array<{
     id: number;
     symbol: string;
+    sector: string;
     side: string;
     type: string;
     strategy: string;
@@ -71,15 +72,215 @@ interface DashboardData {
     signal: string;
     marketValue: number;
     costBasis: number;
+    dynamicStopLossPct: number | null;
+    dynamicTakeProfitPct: number | null;
+    atrPct: number | null;
   }>;
+  riskSummary: {
+    openPositionCount: number;
+    grossExposure: number;
+    grossExposurePct: number;
+    largestPositionValue: number;
+    largestPositionPct: number;
+    estimatedPortfolioRiskPct: number;
+    avgDynamicStopLossPct: number;
+    avgDynamicTakeProfitPct: number;
+    maxPairCorrelation: number;
+    averagePairCorrelation: number;
+    highCorrelationPairs: Array<{
+      pair: string;
+      correlation: number;
+    }>;
+    sectorExposure: Array<{
+      sector: string;
+      marketValue: number;
+      weight: number;
+    }>;
+    topSector: {
+      sector: string;
+      marketValue: number;
+      weight: number;
+    } | null;
+    kellyMultiplier: number;
+    kellyRecommendedMaxPositionPct: number;
+    kellyEnoughHistory: boolean;
+  };
+  circuitBreaker: {
+    id: number;
+    date: string;
+    status: "active" | "tripped" | "cooldown";
+    tripReason: "daily_loss" | "consecutive_losses" | "manual" | null;
+    tripTime: string | null;
+    resumeTime: string | null;
+    dailyStartEquity: number | null;
+    currentEquity: number | null;
+    dailyLossPct: number | null;
+    consecutiveLosses: number;
+    tradesBlockedToday: number;
+    updatedAt: string;
+    displayReason: string;
+    config: {
+      dailyLossPct: number;
+      consecutiveLosses: number;
+      cooldownMinutes: number;
+      enabled: boolean;
+    };
+  };
+  mlSummary: {
+    model: string;
+    generatedAt: string;
+    sampleSize: number;
+    tradesWithMl: number;
+    tradesWithFeatures: number;
+    enoughData: boolean;
+    averageProbability: number | null;
+    averageConfidence: number | null;
+    averageThreshold: number | null;
+    realizedWinRate: number | null;
+    brierScore: number | null;
+    calibration: Array<{
+      label: string;
+      minProbability: number;
+      maxProbability: number;
+      tradeCount: number;
+      winRate: number | null;
+      avgPnl: number | null;
+      avgProbability: number | null;
+    }>;
+    strategyBreakdown: Array<{
+      strategy: string;
+      tradeCount: number;
+      winRate: number | null;
+      avgPnl: number | null;
+      avgProbability: number | null;
+    }>;
+    featureInsights: Array<{
+      feature: string;
+      label: string;
+      winnerAverage: number | null;
+      loserAverage: number | null;
+      delta: number | null;
+    }>;
+    readiness: {
+      targetTrades: number;
+      collectedTrades: number;
+      remainingTrades: number;
+      progressRatio: number;
+      status: "not_ready" | "ready_to_train";
+      featureTradeWinRate: number | null;
+      recentTradeRatePerDay: number | null;
+      estimatedDaysToTarget: number | null;
+    };
+    featureQuality: {
+      completeFeatureTrades: number;
+      missingFeatureTrades: number;
+      nullFeatureCounts: Array<{
+        feature: string;
+        label: string;
+        count: number;
+      }>;
+      lowVarianceFeatures: Array<{
+        feature: string;
+        label: string;
+        stdDev: number;
+      }>;
+      highCorrelationPairs: Array<{
+        pair: string;
+        correlation: number;
+      }>;
+    };
+  };
+  mlTrainingReport: {
+    status: "not_ready" | "trained";
+    baselineModel: string;
+    candidateModel: string | null;
+    sampleSize: number;
+    trainSampleCount: number;
+    holdoutSampleCount: number;
+    heuristic: {
+      model: string;
+      auc: number | null;
+      brier: number | null;
+      buckets: Array<{
+        label: string;
+        minProbability: number;
+        maxProbability: number;
+        tradeCount: number;
+        winRate: number | null;
+        predictedRate: number | null;
+        avgPnl: number | null;
+      }>;
+    };
+    candidate: {
+      model: string;
+      auc: number | null;
+      brier: number | null;
+      buckets: Array<{
+        label: string;
+        minProbability: number;
+        maxProbability: number;
+        tradeCount: number;
+        winRate: number | null;
+        predictedRate: number | null;
+        avgPnl: number | null;
+      }>;
+    } | null;
+    featureCoefficients: Array<{
+      feature: string;
+      label: string;
+      coefficient: number | null;
+      status: "used" | "dropped";
+      note?: string;
+    }>;
+    droppedFeatures: string[];
+    deploymentReady: boolean;
+    trainedAt: string | null;
+    note?: string;
+  };
+  shadowSummary: {
+    liveModel: string;
+    shadowModel: string | null;
+    shadowModeEnabled: boolean;
+    promotedAt: string | null;
+    totalEvaluations: number;
+    resolvedEvaluations: number;
+    agreementRate: number | null;
+    agreementTradeCount: number;
+    agreementResolvedCount: number;
+    agreementWinRate: number | null;
+    disagreementCount: number;
+    disagreementResolvedCount: number;
+    disagreementWinRate: number | null;
+    heuristicTradeCount: number;
+    logisticTradeCount: number;
+    heuristicRealizedWinRate: number | null;
+    logisticRealizedWinRate: number | null;
+    heuristicOnlyWins: number;
+    logisticOnlyWins: number;
+    unresolvedLogisticOnlyCalls: number;
+    promotionGate: {
+      minimumEvaluationsMet: boolean;
+      disagreementEdgeMet: boolean;
+      realizedWinRateMet: boolean;
+      canPromote: boolean;
+    };
+  };
   signals: Array<{
     id: number;
     symbol: string;
     strategy: string;
     direction: string;
     strength: number;
+    rawDirection: string;
+    rawStrength: number;
+    status: "candidate" | "filtered" | "executed";
     reason: string;
     timestamp: string;
+    mlProbability: number | null;
+    mlConfidence: number | null;
+    mlDecision: "allow" | "block" | "unknown";
+    mlThreshold: number | null;
+    mlModel: string | null;
   }>;
   equityCurve: Array<{ timestamp: string; value: number }>;
   marketData: {
@@ -103,6 +304,27 @@ interface DashboardData {
       rsi: number;
     }>;
   };
+  marketRegime: {
+    symbol: string;
+    regime: "trending" | "ranging" | "uncertain";
+    volatility: "high" | "normal" | "low";
+    trend: "bullish" | "bearish" | "sideways";
+    adx: number;
+    atrPercent: number;
+    confidence: number;
+    positionSizeMultiplier: number;
+    summary: string;
+    updatedAt: string;
+  } | null;
+  watchlistConfig: {
+    stocks: string[];
+    crypto: string[];
+    optionsEnabled: boolean;
+    preferListedOptions: boolean;
+    maxOptionContracts: number;
+    symbolSource: "environment" | "defaults";
+    cryptoSource: "environment" | "defaults";
+  };
   isMarketOpen: boolean;
   nextOpen: string | null;
   nextClose: string | null;
@@ -113,6 +335,31 @@ interface AlpacaAdminStatus {
   source: "database" | "environment" | "none";
   keyIdPreview: string | null;
   updatedAt: string | null;
+}
+
+interface MlBackfillReport {
+  totalEligible: number;
+  results: Array<{
+    tradeId: number;
+    symbol: string;
+    assetType: "stock" | "crypto" | "option";
+    strategy: string;
+    entryTime: string;
+    reconstructable: boolean;
+    failureReason?: string;
+    expectedQuality?: "high" | "medium" | "low";
+    featurePreview?: Record<string, number>;
+  }>;
+  summary: {
+    reconstructable: number;
+    notReconstructable: number;
+    qualityBreakdown: {
+      high: number;
+      medium: number;
+      low: number;
+    };
+    failureReasons: Record<string, number>;
+  };
 }
 
 interface BotTradeRecord {
@@ -130,6 +377,59 @@ interface BotTradeRecord {
   confidence: number;
   timestamp: string;
   closedAt: string | null;
+}
+
+interface AttributionBucket {
+  strategy: string;
+  regime: "trending" | "ranging" | "volatile" | "unknown";
+  tradeCount: number;
+  winRate: number;
+  avgProfitLoss: number;
+  avgHoldMinutes: number;
+  totalProfitLoss: number;
+  expectancy: number;
+}
+
+interface AttributionInsight {
+  type: "strong_edge" | "weak_edge" | "regime_mismatch" | "insufficient_data";
+  strategy: string;
+  regime: string;
+  message: string;
+}
+
+interface AttributionReport {
+  generatedAt: string;
+  totalTrades: number;
+  buckets: AttributionBucket[];
+  insights: AttributionInsight[];
+  filters: {
+    days: number | null;
+    strategy: string | null;
+    minTrades: number;
+  };
+}
+
+interface WeightRecommendation {
+  strategy: string;
+  currentWeight: number;
+  recommendedWeight: number;
+  delta: number;
+  reason: string;
+  winRateInRegime: number;
+  sampleSize: number;
+  confidence: "high" | "medium" | "low";
+  regime: string;
+  autoApplyEligible: boolean;
+  recommendationId: string;
+}
+
+interface RecommendationSet {
+  generatedAt: string;
+  currentRegime: string;
+  recommendations: WeightRecommendation[];
+  hasAutoApplyEligible: boolean;
+  projectedWeights: Record<string, number>;
+  sourceDays: number;
 }
 
 function formatCurrency(value: number): string {
@@ -151,6 +451,57 @@ function formatPct(value: number): string {
   return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
 }
 
+function formatRatioPct(value: number): string {
+  return `${(value * 100).toFixed(2)}%`;
+}
+
+function formatRatioPctCompact(value: number | null): string {
+  return value == null ? "—" : `${(value * 100).toFixed(1)}%`;
+}
+
+function formatSignedNumber(value: number | null, digits = 2): string {
+  if (value == null) return "—";
+  return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}`;
+}
+
+function formatDaysEstimate(value: number | null): string {
+  if (value == null) return "—";
+  if (value === 0) return "Ready now";
+  if (value < 1) return "<1 day";
+  return `${value.toFixed(1)} days`;
+}
+
+function formatHoldMinutes(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "—";
+  if (value >= 60) {
+    return `${(value / 60).toFixed(1)}h`;
+  }
+  return `${value.toFixed(0)}m`;
+}
+
+function formatMinutesUntil(ts: string | null): string {
+  if (!ts) return "—";
+  const diffMs = new Date(ts).getTime() - Date.now();
+  if (!Number.isFinite(diffMs)) return "—";
+  if (diffMs <= 0) return "Ready now";
+  return `${Math.ceil(diffMs / 60000)} min`;
+}
+
+function getCircuitBreakerTone(circuitBreaker: DashboardData["circuitBreaker"]): string {
+  if (circuitBreaker.status !== "active") return "border-red-500/40 bg-red-500/10";
+  const dailyRatio =
+    circuitBreaker.config.dailyLossPct > 0
+      ? Math.abs(circuitBreaker.dailyLossPct ?? 0) / circuitBreaker.config.dailyLossPct
+      : 0;
+  const lossRatio =
+    circuitBreaker.config.consecutiveLosses > 0
+      ? circuitBreaker.consecutiveLosses / circuitBreaker.config.consecutiveLosses
+      : 0;
+  return Math.max(dailyRatio, lossRatio) >= 0.66
+    ? "border-amber-500/40 bg-amber-500/10"
+    : "border-green-500/40 bg-green-500/10";
+}
+
 function formatTime(ts: string): string {
   if (!ts) return "—";
   return formatTorontoTime(ts, { seconds: true });
@@ -159,6 +510,17 @@ function formatTime(ts: string): string {
 function formatShortTime(ts: string): string {
   if (!ts) return "";
   return formatTorontoTime(ts);
+}
+
+function formatShortDate(ts: string): string {
+  if (!ts) return "";
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Toronto",
+    month: "short",
+    day: "numeric",
+  }).format(date);
 }
 
 const STRATEGY_COLORS: Record<string, string> = {
@@ -176,6 +538,84 @@ const STRATEGY_LABELS: Record<string, string> = {
   options: "Options",
   existing: "Not from bot",
 };
+
+const SECTOR_BADGE_STYLES: Record<string, string> = {
+  Technology: "border-blue-500/30 bg-blue-500/10 text-blue-500",
+  Communication: "border-cyan-500/30 bg-cyan-500/10 text-cyan-500",
+  Consumer: "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500",
+  "Index ETF": "border-violet-500/30 bg-violet-500/10 text-violet-500",
+  Crypto: "border-orange-500/30 bg-orange-500/10 text-orange-500",
+  Other: "border-slate-500/30 bg-slate-500/10 text-slate-500",
+};
+
+function formatRegimeLabel(
+  regime: NonNullable<DashboardData["marketRegime"]>,
+): string {
+  if (regime.regime === "trending") {
+    return `${regime.trend === "sideways" ? "Trend" : regime.trend} trend`;
+  }
+  return regime.regime;
+}
+
+function getRegimeBadgeClass(
+  regime: NonNullable<DashboardData["marketRegime"]> | null,
+): string {
+  if (!regime) return "border-border/50 text-muted-foreground";
+  if (regime.regime === "trending") {
+    return regime.trend === "bearish"
+      ? "border-red-500/30 bg-red-500/10 text-red-500"
+      : "border-green-500/30 bg-green-500/10 text-green-500";
+  }
+  if (regime.regime === "ranging") {
+    return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  }
+  return "border-slate-500/30 bg-slate-500/10 text-slate-500";
+}
+
+function getSignalStatusBadgeClass(status: DashboardData["signals"][number]["status"]): string {
+  if (status === "executed") return "border-green-500/30 bg-green-500/10 text-green-500";
+  if (status === "filtered") return "border-red-500/30 bg-red-500/10 text-red-500";
+  return "border-blue-500/30 bg-blue-500/10 text-blue-500";
+}
+
+function getSignalStatusLabel(status: DashboardData["signals"][number]["status"]): string {
+  if (status === "executed") return "Executed";
+  if (status === "filtered") return "Filtered";
+  return "Candidate";
+}
+
+function getAttributionCellClass(winRate: number | null, tradeCount: number): string {
+  if (tradeCount < 5 || winRate == null) {
+    return "border-border/50 bg-muted/20 text-muted-foreground";
+  }
+  if (winRate > 0.6) {
+    return "border-green-500/30 bg-green-500/10 text-green-500";
+  }
+  if (winRate < 0.45) {
+    return "border-red-500/30 bg-red-500/10 text-red-500";
+  }
+  return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+}
+
+function formatAttributionRegime(regime: AttributionBucket["regime"]): string {
+  if (regime === "volatile") return "Volatile";
+  if (regime === "ranging") return "Ranging";
+  if (regime === "trending") return "Trending";
+  return "Unknown";
+}
+
+function getInsightBadgeClass(type: AttributionInsight["type"]): string {
+  if (type === "strong_edge") return "border-green-500/30 bg-green-500/10 text-green-500";
+  if (type === "weak_edge") return "border-red-500/30 bg-red-500/10 text-red-500";
+  if (type === "regime_mismatch") return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  return "border-border/50 bg-muted/20 text-muted-foreground";
+}
+
+function getRecommendationConfidenceClass(confidence: WeightRecommendation["confidence"]): string {
+  if (confidence === "high") return "border-green-500/30 bg-green-500/10 text-green-500";
+  if (confidence === "medium") return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  return "border-border/50 bg-muted/20 text-muted-foreground";
+}
 
 function KpiCard({ title, value, subtitle, icon: Icon, trend }: {
   title: string;
@@ -210,7 +650,10 @@ export default function Dashboard() {
   const queryClient = useQueryClient();
   const [apiKeyId, setApiKeyId] = useState("");
   const [apiSecretKey, setApiSecretKey] = useState("");
+  const [activeTab, setActiveTab] = useState("positions");
   const [signalsTradesDay, setSignalsTradesDay] = useState(() => torontoTodayYmd());
+  const [attributionDays, setAttributionDays] = useState<30 | 90 | 0>(30);
+  const [mlBackfillReport, setMlBackfillReport] = useState<MlBackfillReport | null>(null);
 
   const { data, isLoading } = useQuery<DashboardData>({
     queryKey: ["/api/dashboard", signalsTradesDay],
@@ -239,6 +682,35 @@ export default function Dashboard() {
       const res = await apiRequest("GET", "/api/admin/alpaca-credentials");
       return res.json();
     },
+  });
+
+  const { data: attributionReport, isFetching: attributionLoading } = useQuery<AttributionReport>({
+    queryKey: ["/api/analytics/attribution", attributionDays],
+    queryFn: async () => {
+      const params = new URLSearchParams({
+        minTrades: "1",
+      });
+      if (attributionDays > 0) {
+        params.set("days", String(attributionDays));
+      }
+      const res = await apiRequest("GET", `/api/analytics/attribution?${params.toString()}`);
+      return res.json();
+    },
+    enabled: activeTab === "agent",
+    refetchInterval: activeTab === "agent" ? 60_000 : false,
+  });
+
+  const { data: recommendationSet, isFetching: recommendationLoading } = useQuery<RecommendationSet>({
+    queryKey: ["/api/analytics/recommendations", attributionDays],
+    queryFn: async () => {
+      const params = new URLSearchParams({
+        days: String(attributionDays === 0 ? 90 : attributionDays),
+      });
+      const res = await apiRequest("GET", `/api/analytics/recommendations?${params.toString()}`);
+      return res.json();
+    },
+    enabled: activeTab === "agent",
+    refetchInterval: activeTab === "agent" ? 60_000 : false,
   });
 
   const saveAlpacaCreds = useMutation({
@@ -283,6 +755,181 @@ export default function Dashboard() {
     },
   });
 
+  const runMlBackfillDryRun = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/ml/backfill", {
+        dryRun: true,
+      });
+      return res.json() as Promise<MlBackfillReport>;
+    },
+    onSuccess: (report) => {
+      setMlBackfillReport(report);
+      toast({
+        title: "Dry run complete",
+        description: `${report.summary.reconstructable} of ${report.totalEligible} trades look reconstructable.`,
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Dry run failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const trainMlModel = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/ml/train", {
+        persist: true,
+      });
+      return res.json() as Promise<DashboardData["mlTrainingReport"]>;
+    },
+    onSuccess: async (report) => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      toast({
+        title: "Training complete",
+        description: report.deploymentReady
+          ? "Logistic candidate beat the heuristic on the holdout gate."
+          : "Logistic candidate trained. Review holdout metrics before deploying.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Training failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const promoteMlModel = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/ml/promote", {});
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      toast({
+        title: "Model promoted",
+        description: "The logistic model is now the live filter and the heuristic stays in shadow mode.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Promotion blocked",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const tripCircuitBreaker = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/circuit-breaker/trip", {
+        reason: "Manual trip from dashboard",
+      });
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      toast({ title: "Circuit breaker tripped", description: "Trading has been paused and positions are flattening." });
+    },
+    onError: (e: Error) => {
+      toast({ title: "Trip failed", description: e.message, variant: "destructive" });
+    },
+  });
+
+  const resetCircuitBreaker = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/circuit-breaker/reset", {});
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      toast({ title: "Circuit breaker reset", description: "Trading is active again." });
+    },
+    onError: (e: Error) => {
+      toast({ title: "Reset failed", description: e.message, variant: "destructive" });
+    },
+  });
+
+  const applyWeightRecommendation = useMutation({
+    mutationFn: async (recommendation: WeightRecommendation) => {
+      const res = await apiRequest("POST", "/api/admin/weights/apply", {
+        strategy: recommendation.strategy,
+        recommendedWeight: recommendation.recommendedWeight,
+        recommendationId: recommendation.recommendationId,
+        days: attributionDays === 0 ? 90 : attributionDays,
+      });
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/analytics/recommendations"] });
+      toast({
+        title: "Weight applied",
+        description: "Strategy weights were updated and normalized.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Apply failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const dismissWeightRecommendation = useMutation({
+    mutationFn: async (recommendation: WeightRecommendation) => {
+      const res = await apiRequest("POST", "/api/admin/weights/dismiss", {
+        strategy: recommendation.strategy,
+        recommendationId: recommendation.recommendationId,
+        days: attributionDays === 0 ? 90 : attributionDays,
+      });
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/analytics/recommendations"] });
+      toast({
+        title: "Recommendation dismissed",
+        description: "It will stay suppressed for the next 24 hours.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Dismiss failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const applyAllEligibleRecommendations = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/weights/apply-all-eligible", {
+        days: attributionDays === 0 ? 90 : attributionDays,
+      });
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/analytics/recommendations"] });
+      toast({
+        title: "Eligible weights applied",
+        description: "High-confidence recommendations were applied together.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Apply all failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
   if (isLoading || !data) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
@@ -294,7 +941,24 @@ export default function Dashboard() {
     );
   }
 
-  const { portfolio, accountData, agentReward, positions, signals, equityCurve, marketData, isMarketOpen, nextOpen } = data;
+  const {
+    portfolio,
+    accountData,
+    agentReward,
+    positions,
+    riskSummary,
+    circuitBreaker,
+    mlSummary,
+    mlTrainingReport,
+    shadowSummary,
+    signals,
+    equityCurve,
+    marketData,
+    marketRegime,
+    watchlistConfig,
+    isMarketOpen,
+    nextOpen,
+  } = data;
   const strategyWeights = agentReward ? JSON.parse(agentReward.strategyWeights) : {};
 
   const equityData = equityCurve.map((point) => ({
@@ -315,6 +979,36 @@ export default function Dashboard() {
   }));
 
   const recentSignals = signals.slice(0, 200);
+  const attributionStrategies = Array.from(
+    new Set((attributionReport?.buckets ?? []).map((bucket) => bucket.strategy)),
+  ).sort((a, b) => {
+    const aLabel = STRATEGY_LABELS[a] ?? a;
+    const bLabel = STRATEGY_LABELS[b] ?? b;
+    return aLabel.localeCompare(bLabel);
+  });
+  const attributionRegimes: AttributionBucket["regime"][] = ["trending", "ranging", "volatile"];
+  const attributionBucketMap = new Map(
+    (attributionReport?.buckets ?? []).map((bucket) => [`${bucket.strategy}:${bucket.regime}`, bucket] as const),
+  );
+  const attributionOverallByStrategy = new Map(
+    attributionStrategies.map((strategy) => {
+      const strategyBuckets = (attributionReport?.buckets ?? []).filter((bucket) => bucket.strategy === strategy);
+      const tradeCount = strategyBuckets.reduce((sum, bucket) => sum + bucket.tradeCount, 0);
+      const totalProfitLoss = strategyBuckets.reduce((sum, bucket) => sum + bucket.totalProfitLoss, 0);
+      const weightedHold = strategyBuckets.reduce((sum, bucket) => sum + bucket.avgHoldMinutes * bucket.tradeCount, 0);
+      const winsEstimate = strategyBuckets.reduce((sum, bucket) => sum + bucket.winRate * bucket.tradeCount, 0);
+      const winRate = tradeCount > 0 ? winsEstimate / tradeCount : null;
+      return [strategy, {
+        tradeCount,
+        winRate,
+        totalProfitLoss,
+        avgHoldMinutes: tradeCount > 0 ? weightedHold / tradeCount : 0,
+      }] as const;
+    }),
+  );
+  const attributionUnknownTrades = (attributionReport?.buckets ?? [])
+    .filter((bucket) => bucket.regime === "unknown")
+    .reduce((sum, bucket) => sum + bucket.tradeCount, 0);
   const dailyPnl = portfolio.dailyPnl;
   const dailyPnlPct = accountData && accountData.lastEquity > 0
     ? (dailyPnl / accountData.lastEquity) * 100
@@ -363,7 +1057,7 @@ export default function Dashboard() {
 
       <main className="max-w-[1600px] mx-auto p-4 space-y-4">
         {/* KPI Row */}
-        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3" data-testid="kpi-row">
+        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3" data-testid="kpi-row">
           <KpiCard
             title="Portfolio"
             value={formatCompact(portfolio.totalValue)}
@@ -408,6 +1102,35 @@ export default function Dashboard() {
             icon={Brain}
             trend={agentReward && agentReward.totalReward >= 0 ? "up" : "down"}
           />
+          <Card className="border-border/50" data-testid="kpi-market-regime">
+            <CardContent className="p-4">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">
+                  Market Regime
+                </span>
+                <div className="p-1.5 rounded-md bg-muted/50">
+                  <AlertTriangle className="h-3.5 w-3.5 text-muted-foreground" />
+                </div>
+              </div>
+              {marketRegime ? (
+                <>
+                  <Badge variant="outline" className={`text-[10px] ${getRegimeBadgeClass(marketRegime)}`}>
+                    {formatRegimeLabel(marketRegime)}
+                  </Badge>
+                  <p className="text-[10px] text-muted-foreground mt-2">
+                    {marketRegime.symbol} · ADX {marketRegime.adx.toFixed(1)} · Size {Math.round(marketRegime.positionSizeMultiplier * 100)}%
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="text-lg font-semibold tabular-nums">Waiting...</div>
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    Regime model warming up
+                  </p>
+                </>
+              )}
+            </CardContent>
+          </Card>
         </div>
 
         {/* Charts Row */}
@@ -472,8 +1195,82 @@ export default function Dashboard() {
           </Card>
         </div>
 
+        <Card className={`border-border/50 ${getCircuitBreakerTone(circuitBreaker)}`} data-testid="circuit-breaker-card">
+          <CardHeader className="py-3 px-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <CardTitle className="text-sm font-medium">Circuit Breaker</CardTitle>
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  {circuitBreaker.status === "active" ? "Trading allowed" : circuitBreaker.displayReason}
+                </p>
+              </div>
+              <Badge
+                variant="outline"
+                className={
+                  circuitBreaker.status === "active"
+                    ? "border-green-500/30 text-green-500"
+                    : "border-red-500/30 text-red-500"
+                }
+              >
+                {circuitBreaker.status.toUpperCase()}
+              </Badge>
+            </div>
+          </CardHeader>
+          <CardContent className="px-4 pb-4 pt-0">
+            <div className="grid gap-3 md:grid-cols-3">
+              <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                <p className="text-foreground">
+                  Daily P&amp;L: {formatRatioPctCompact(circuitBreaker.dailyLossPct)}
+                  {" / "}
+                  -{(circuitBreaker.config.dailyLossPct * 100).toFixed(1)}% limit
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  Start equity {circuitBreaker.dailyStartEquity == null ? "—" : formatCurrency(circuitBreaker.dailyStartEquity)}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                <p className="text-foreground">
+                  Consecutive losses: {circuitBreaker.consecutiveLosses} / {circuitBreaker.config.consecutiveLosses}
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  Trades blocked today: {circuitBreaker.tradesBlockedToday}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                <p className="text-foreground">
+                  Resume: {circuitBreaker.resumeTime ? formatTime(circuitBreaker.resumeTime) : "Active now"}
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  {circuitBreaker.resumeTime ? `In ${formatMinutesUntil(circuitBreaker.resumeTime)}` : "No cooldown pending"}
+                </p>
+              </div>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={tripCircuitBreaker.isPending || circuitBreaker.status !== "active"}
+                onClick={() => tripCircuitBreaker.mutate()}
+              >
+                {tripCircuitBreaker.isPending ? "Tripping…" : "Trip Manually"}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={resetCircuitBreaker.isPending}
+                onClick={() => resetCircuitBreaker.mutate()}
+              >
+                {resetCircuitBreaker.isPending ? "Resetting…" : "Reset"}
+              </Button>
+              <span className="text-[10px] text-muted-foreground">
+                Auto-resume after {circuitBreaker.config.cooldownMinutes} minutes unless reset manually.
+              </span>
+            </div>
+          </CardContent>
+        </Card>
+
         {/* Tabs */}
-        <Tabs defaultValue="positions" className="w-full">
+        <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
           <div className="flex flex-wrap items-center gap-3 mb-3 px-1">
             <Label htmlFor="signals-trades-day" className="text-xs text-muted-foreground whitespace-nowrap shrink-0">
               Signals &amp; trades day
@@ -515,6 +1312,74 @@ export default function Dashboard() {
 
           {/* Stock Positions */}
           <TabsContent value="positions" className="mt-3">
+            <div className="space-y-4">
+            <div className="grid grid-cols-2 xl:grid-cols-7 gap-3">
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Gross Exposure</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">{formatCurrency(riskSummary.grossExposure)}</p>
+                  <p className="text-[10px] text-muted-foreground mt-1">{formatRatioPct(riskSummary.grossExposurePct)} of portfolio</p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Largest Position</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">{formatCurrency(riskSummary.largestPositionValue)}</p>
+                  <p className="text-[10px] text-muted-foreground mt-1">{formatRatioPct(riskSummary.largestPositionPct)} concentration</p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Portfolio Risk</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">{formatRatioPct(riskSummary.estimatedPortfolioRiskPct)}</p>
+                  <p className="text-[10px] text-muted-foreground mt-1">Est. loss to dynamic stops</p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Avg Exit Bands</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">
+                    {formatRatioPct(riskSummary.avgDynamicStopLossPct)} / {formatRatioPct(riskSummary.avgDynamicTakeProfitPct)}
+                  </p>
+                  <p className="text-[10px] text-muted-foreground mt-1">Stop / target</p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Correlation</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">{riskSummary.maxPairCorrelation.toFixed(2)}</p>
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    {riskSummary.highCorrelationPairs.length > 0
+                      ? riskSummary.highCorrelationPairs.map((pair) => `${pair.pair} ${pair.correlation.toFixed(2)}`).join(" · ")
+                      : "No elevated pairs"}
+                  </p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Top Sector</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">
+                    {riskSummary.topSector ? riskSummary.topSector.sector : "—"}
+                  </p>
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    {riskSummary.topSector
+                      ? `${formatRatioPct(riskSummary.topSector.weight)} · ${formatCurrency(riskSummary.topSector.marketValue)}`
+                      : "No sector exposure"}
+                  </p>
+                </CardContent>
+              </Card>
+              <Card className="border-border/50">
+                <CardContent className="p-4">
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Kelly Size</p>
+                  <p className="text-lg font-semibold tabular-nums mt-1">{riskSummary.kellyMultiplier.toFixed(2)}x</p>
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    {riskSummary.kellyEnoughHistory
+                      ? `${formatRatioPct(riskSummary.kellyRecommendedMaxPositionPct)} max position`
+                      : "Waiting for more trade history"}
+                  </p>
+                </CardContent>
+              </Card>
+            </div>
             <Card className="border-border/50">
               <CardHeader className="py-3 px-4">
                 <CardTitle className="text-sm font-medium">All Alpaca Positions</CardTitle>
@@ -537,6 +1402,7 @@ export default function Dashboard() {
                           <th className="text-right p-3 text-muted-foreground font-medium">Entry</th>
                           <th className="text-right p-3 text-muted-foreground font-medium">Current</th>
                           <th className="text-right p-3 text-muted-foreground font-medium">Mkt Value</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Risk Bands</th>
                           <th className="text-right p-3 text-muted-foreground font-medium">P&L</th>
                           <th className="text-right p-3 text-muted-foreground font-medium">P&L %</th>
                         </tr>
@@ -544,7 +1410,19 @@ export default function Dashboard() {
                       <tbody>
                         {positions.map((pos, i) => (
                           <tr key={`${pos.symbol}-${i}`} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
-                            <td className="p-3 font-medium">{pos.symbol.length > 12 ? pos.symbol.slice(0, 6) + "..." + pos.symbol.slice(-6) : pos.symbol}</td>
+                            <td className="p-3">
+                              <div className="flex items-center gap-2">
+                                <span className="font-medium">
+                                  {pos.symbol.length > 12 ? pos.symbol.slice(0, 6) + "..." + pos.symbol.slice(-6) : pos.symbol}
+                                </span>
+                                <Badge
+                                  variant="outline"
+                                  className={`text-[10px] ${SECTOR_BADGE_STYLES[pos.sector] || SECTOR_BADGE_STYLES.Other}`}
+                                >
+                                  {pos.sector}
+                                </Badge>
+                              </div>
+                            </td>
                             <td className="p-3">
                               <Badge variant="outline" className={`text-[10px] ${pos.side === "long" || pos.side === "buy" ? "text-green-500 border-green-500/30" : "text-red-500 border-red-500/30"}`}>
                                 {pos.side.toUpperCase()}
@@ -559,6 +1437,11 @@ export default function Dashboard() {
                             <td className="p-3 text-right tabular-nums">{formatCurrency(pos.entryPrice)}</td>
                             <td className="p-3 text-right tabular-nums">{formatCurrency(pos.currentPrice)}</td>
                             <td className="p-3 text-right tabular-nums">{formatCurrency(pos.marketValue)}</td>
+                            <td className="p-3 text-right tabular-nums text-muted-foreground">
+                              {pos.dynamicStopLossPct != null && pos.dynamicTakeProfitPct != null
+                                ? `${formatRatioPct(pos.dynamicStopLossPct)} / ${formatRatioPct(pos.dynamicTakeProfitPct)}`
+                                : "—"}
+                            </td>
                             <td className={`p-3 text-right tabular-nums font-medium ${pos.unrealizedPnl >= 0 ? "text-profit" : "text-loss"}`}>
                               {formatCurrency(pos.unrealizedPnl)}
                             </td>
@@ -570,7 +1453,7 @@ export default function Dashboard() {
                       </tbody>
                       <tfoot>
                         <tr className="border-t border-border/50 bg-muted/10">
-                          <td colSpan={6} className="p-3 font-medium text-muted-foreground">Total</td>
+                          <td colSpan={7} className="p-3 font-medium text-muted-foreground">Total</td>
                           <td className="p-3 text-right tabular-nums font-medium">{formatCurrency(positions.reduce((s, p) => s + p.marketValue, 0))}</td>
                           <td className={`p-3 text-right tabular-nums font-semibold ${totalUnrealizedPnl >= 0 ? "text-profit" : "text-loss"}`}>
                             {formatCurrency(totalUnrealizedPnl)}
@@ -583,6 +1466,7 @@ export default function Dashboard() {
                 )}
               </CardContent>
             </Card>
+            </div>
           </TabsContent>
 
           {/* Options Tab */}
@@ -614,7 +1498,17 @@ export default function Dashboard() {
                       <tbody>
                         {optionPositions.map((pos, i) => (
                           <tr key={`${pos.symbol}-${i}`} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
-                            <td className="p-3 font-medium font-mono text-[11px]">{pos.symbol}</td>
+                            <td className="p-3">
+                              <div className="flex items-center gap-2">
+                                <span className="font-medium font-mono text-[11px]">{pos.symbol}</span>
+                                <Badge
+                                  variant="outline"
+                                  className={`text-[10px] ${SECTOR_BADGE_STYLES[pos.sector] || SECTOR_BADGE_STYLES.Other}`}
+                                >
+                                  {pos.sector}
+                                </Badge>
+                              </div>
+                            </td>
                             <td className="p-3">
                               <Badge variant="outline" className="text-[10px] text-green-500 border-green-500/30">
                                 {pos.side.toUpperCase()}
@@ -729,6 +1623,61 @@ export default function Dashboard() {
 
           {/* Market Data */}
           <TabsContent value="market" className="mt-3">
+            <div className="space-y-4">
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <CardTitle className="text-sm font-medium">Active Universe</CardTitle>
+                </CardHeader>
+                <CardContent className="p-4 pt-0 space-y-4">
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
+                    <div className="space-y-2">
+                      <p className="text-muted-foreground">
+                        Stocks ({watchlistConfig.stocks.length}) · {watchlistConfig.symbolSource}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {watchlistConfig.stocks.map((symbol) => (
+                          <Badge key={symbol} variant="secondary" className="text-[10px]">
+                            {symbol}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      <p className="text-muted-foreground">
+                        Crypto ({watchlistConfig.crypto.length}) · {watchlistConfig.cryptoSource}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {watchlistConfig.crypto.map((symbol) => (
+                          <Badge key={symbol} variant="secondary" className="text-[10px]">
+                            {symbol}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      <p className="text-muted-foreground">Options routing</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Badge
+                          variant="outline"
+                          className={`text-[10px] ${watchlistConfig.optionsEnabled ? "border-green-500/30 text-green-500" : "border-border/50 text-muted-foreground"}`}
+                        >
+                          {watchlistConfig.optionsEnabled ? "Enabled" : "Disabled"}
+                        </Badge>
+                        <Badge
+                          variant="outline"
+                          className={`text-[10px] ${watchlistConfig.preferListedOptions ? "border-blue-500/30 text-blue-500" : "border-border/50 text-muted-foreground"}`}
+                        >
+                          {watchlistConfig.preferListedOptions ? "Prefer listed options" : "Strategy-only options"}
+                        </Badge>
+                        <Badge variant="secondary" className="text-[10px]">
+                          Max contracts: {watchlistConfig.maxOptionContracts}
+                        </Badge>
+                      </div>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <Card className="border-border/50">
                 <CardHeader className="py-3 px-4">
@@ -802,6 +1751,7 @@ export default function Dashboard() {
                 </CardContent>
               </Card>
             </div>
+            </div>
           </TabsContent>
 
           {/* Signals */}
@@ -814,6 +1764,488 @@ export default function Dashboard() {
                 </p>
               </CardHeader>
               <CardContent className="p-0 pt-2">
+                <div className="px-4 pb-4">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          ML Readiness
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlSummary.readiness.collectedTrades}/{mlSummary.readiness.targetTrades} feature-rich trades
+                        </p>
+                      </div>
+                      <span
+                        className={`text-[10px] font-medium ${
+                          mlSummary.readiness.status === "ready_to_train"
+                            ? "text-green-500"
+                            : "text-amber-600 dark:text-amber-500"
+                        }`}
+                      >
+                        {mlSummary.readiness.status === "ready_to_train"
+                          ? "READY TO TRAIN"
+                          : "NOT READY"}
+                      </span>
+                    </div>
+                    <div className="mt-3 grid gap-3 md:grid-cols-4">
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Progress
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {formatRatioPctCompact(mlSummary.readiness.progressRatio)}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {mlSummary.readiness.remainingTrades} trades remaining
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Feature Win Rate
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {formatRatioPctCompact(mlSummary.readiness.featureTradeWinRate)}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Based on saved feature snapshots
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Trade Rate
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlSummary.readiness.recentTradeRatePerDay == null
+                            ? "—"
+                            : `${mlSummary.readiness.recentTradeRatePerDay.toFixed(2)}/day`}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Recent closed-trade pace
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          ETA To Target
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {formatDaysEstimate(mlSummary.readiness.estimatedDaysToTarget)}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          At the current collection pace
+                        </p>
+                      </div>
+                    </div>
+                    <div className="mt-3 h-2 overflow-hidden rounded-full bg-muted">
+                      <div
+                        className={`h-full rounded-full ${
+                          mlSummary.readiness.status === "ready_to_train" ? "bg-green-500" : "bg-amber-500"
+                        }`}
+                        style={{ width: `${Math.min(100, mlSummary.readiness.progressRatio * 100)}%` }}
+                      />
+                    </div>
+                    <div className="mt-3 flex items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={runMlBackfillDryRun.isPending}
+                        onClick={() => runMlBackfillDryRun.mutate()}
+                      >
+                        {runMlBackfillDryRun.isPending ? "Running…" : "Run Dry Run"}
+                      </Button>
+                      <span className="text-[10px] text-muted-foreground">
+                        Reconstruct older closed trades without writing to the database.
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                {mlBackfillReport && (
+                  <div className="px-4 pb-4">
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                      <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                        Backfill Dry Run
+                      </p>
+                      <div className="mt-2 grid gap-3 md:grid-cols-4">
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            Eligible
+                          </p>
+                          <p className="mt-1 text-sm font-medium">{mlBackfillReport.totalEligible}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            Reconstructable
+                          </p>
+                          <p className="mt-1 text-sm font-medium">{mlBackfillReport.summary.reconstructable}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            High Quality
+                          </p>
+                          <p className="mt-1 text-sm font-medium">{mlBackfillReport.summary.qualityBreakdown.high}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            Low Quality
+                          </p>
+                          <p className="mt-1 text-sm font-medium">{mlBackfillReport.summary.qualityBreakdown.low}</p>
+                        </div>
+                      </div>
+                      <div className="mt-3 grid gap-3 md:grid-cols-2">
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                          <p className="text-foreground">Quality breakdown</p>
+                          <p className="mt-1 text-muted-foreground">high: {mlBackfillReport.summary.qualityBreakdown.high}</p>
+                          <p className="text-muted-foreground">medium: {mlBackfillReport.summary.qualityBreakdown.medium}</p>
+                          <p className="text-muted-foreground">low: {mlBackfillReport.summary.qualityBreakdown.low}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                          <p className="text-foreground">Failure reasons</p>
+                          {Object.keys(mlBackfillReport.summary.failureReasons).length === 0 ? (
+                            <p className="mt-1 text-muted-foreground">No failures in this dry run.</p>
+                          ) : (
+                            Object.entries(mlBackfillReport.summary.failureReasons).map(([reason, count]) => (
+                              <p key={reason} className="mt-1 text-muted-foreground">
+                                {reason}: {count}
+                              </p>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <div className="px-4 pb-4">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Feature Quality Monitor
+                    </p>
+                    <div className="mt-2 grid gap-3 md:grid-cols-3">
+                      <div className="space-y-1.5 text-[11px]">
+                        <p className="text-foreground">
+                          Complete snapshots: {mlSummary.featureQuality.completeFeatureTrades}
+                        </p>
+                        <p className="text-muted-foreground">
+                          Missing fields: {mlSummary.featureQuality.missingFeatureTrades}
+                        </p>
+                        {mlSummary.featureQuality.nullFeatureCounts.length === 0 ? (
+                          <p className="text-muted-foreground">No null-heavy features flagged yet.</p>
+                        ) : (
+                          mlSummary.featureQuality.nullFeatureCounts.map((item) => (
+                            <p key={item.feature} className="text-muted-foreground">
+                              {item.label}: {item.count} missing
+                            </p>
+                          ))
+                        )}
+                      </div>
+                      <div className="space-y-1.5 text-[11px]">
+                        <p className="text-foreground">Low-variance features</p>
+                        {mlSummary.featureQuality.lowVarianceFeatures.length === 0 ? (
+                          <p className="text-muted-foreground">No low-variance features flagged yet.</p>
+                        ) : (
+                          mlSummary.featureQuality.lowVarianceFeatures.map((item) => (
+                            <p key={item.feature} className="text-muted-foreground">
+                              {item.label}: stdev {item.stdDev.toFixed(3)}
+                            </p>
+                          ))
+                        )}
+                      </div>
+                      <div className="space-y-1.5 text-[11px]">
+                        <p className="text-foreground">Highly correlated pairs</p>
+                        {mlSummary.featureQuality.highCorrelationPairs.length === 0 ? (
+                          <p className="text-muted-foreground">No redundant feature pairs flagged yet.</p>
+                        ) : (
+                          mlSummary.featureQuality.highCorrelationPairs.map((item) => (
+                            <p key={item.pair} className="text-muted-foreground">
+                              {item.pair}: {item.correlation.toFixed(2)}
+                            </p>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div className="px-4 pb-4">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Calibration Report
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlTrainingReport.baselineModel}
+                          {mlTrainingReport.candidateModel ? ` → ${mlTrainingReport.candidateModel}` : " → candidate pending"}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {mlTrainingReport.sampleSize} samples · {mlTrainingReport.trainSampleCount} train / {mlTrainingReport.holdoutSampleCount} holdout
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`text-[10px] font-medium ${
+                            mlTrainingReport.deploymentReady
+                              ? "text-green-500"
+                              : mlTrainingReport.status === "trained"
+                                ? "text-amber-600 dark:text-amber-500"
+                                : "text-muted-foreground"
+                          }`}
+                        >
+                          {mlTrainingReport.deploymentReady
+                            ? "DEPLOYMENT GATE PASSED"
+                            : mlTrainingReport.status === "trained"
+                              ? "REVIEW HOLDOUT"
+                              : "NOT TRAINED"}
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={trainMlModel.isPending || mlSummary.readiness.status !== "ready_to_train"}
+                          onClick={() => trainMlModel.mutate()}
+                        >
+                          {trainMlModel.isPending ? "Training…" : "Train Logistic Model"}
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="mt-3 grid gap-3 md:grid-cols-4">
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Heuristic AUC</p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlTrainingReport.heuristic.auc == null ? "—" : mlTrainingReport.heuristic.auc.toFixed(3)}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Brier {mlTrainingReport.heuristic.brier == null ? "—" : mlTrainingReport.heuristic.brier.toFixed(3)}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Candidate AUC</p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlTrainingReport.candidate?.auc == null ? "—" : mlTrainingReport.candidate.auc.toFixed(3)}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Brier {mlTrainingReport.candidate?.brier == null ? "—" : mlTrainingReport.candidate.brier.toFixed(3)}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Dropped Features</p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlTrainingReport.droppedFeatures.length}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {mlTrainingReport.droppedFeatures.length === 0
+                            ? "Training used all persisted features"
+                            : mlTrainingReport.droppedFeatures.join(", ")}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Last Training</p>
+                        <p className="mt-1 text-sm font-medium">
+                          {mlTrainingReport.trainedAt ? formatTime(mlTrainingReport.trainedAt) : "—"}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {mlTrainingReport.trainedAt ? formatShortDate(mlTrainingReport.trainedAt) : "No saved model yet"}
+                        </p>
+                      </div>
+                    </div>
+                    <p className="mt-3 text-[10px] text-muted-foreground">
+                      {mlTrainingReport.note}
+                    </p>
+                    <div className="mt-3 grid gap-3 lg:grid-cols-2">
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Holdout Buckets
+                        </p>
+                        <div className="mt-2 space-y-1.5 text-[11px]">
+                          {mlTrainingReport.heuristic.buckets.map((bucket, index) => {
+                            const candidateBucket = mlTrainingReport.candidate?.buckets[index];
+                            return (
+                              <div key={bucket.label} className="flex items-start justify-between gap-4">
+                                <span className="text-foreground">{bucket.label}</span>
+                                <span className="text-right text-muted-foreground">
+                                  H {bucket.tradeCount} · {formatRatioPctCompact(bucket.winRate)} vs {formatRatioPctCompact(bucket.predictedRate)}
+                                  {candidateBucket
+                                    ? ` | C ${candidateBucket.tradeCount} · ${formatRatioPctCompact(candidateBucket.winRate)} vs ${formatRatioPctCompact(candidateBucket.predictedRate)}`
+                                    : ""}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Feature Coefficients
+                        </p>
+                        <div className="mt-2 space-y-1.5 text-[11px]">
+                          {mlTrainingReport.featureCoefficients.length === 0 ? (
+                            <p className="text-muted-foreground">Train the candidate model to inspect coefficients.</p>
+                          ) : (
+                            mlTrainingReport.featureCoefficients.slice(0, 8).map((item) => (
+                              <div key={item.feature} className="flex items-start justify-between gap-4">
+                                <span className="text-foreground">{item.label}</span>
+                                <span className="text-right text-muted-foreground">
+                                  {item.status === "dropped"
+                                    ? "dropped"
+                                    : formatSignedNumber(item.coefficient)}
+                                </span>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div className="px-4 pb-4">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Shadow Mode
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          Live {shadowSummary.liveModel}
+                          {shadowSummary.shadowModel ? ` · Shadow ${shadowSummary.shadowModel}` : ""}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Logs both models on every signal while only the live model controls execution.
+                        </p>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={
+                          promoteMlModel.isPending ||
+                          !shadowSummary.promotionGate.canPromote ||
+                          shadowSummary.liveModel === "logistic-v1"
+                        }
+                        onClick={() => promoteMlModel.mutate()}
+                      >
+                        {promoteMlModel.isPending
+                          ? "Promoting…"
+                          : shadowSummary.liveModel === "logistic-v1"
+                            ? "Logistic Live"
+                            : "Promote To Live"}
+                      </Button>
+                    </div>
+                    <div className="mt-3 grid gap-3 md:grid-cols-4">
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Agreement Rate</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.agreementRate)}</p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {shadowSummary.totalEvaluations} shadow evaluations
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Disagreement Edge</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.disagreementWinRate)}</p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Logistic right on disagreements
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Heuristic Win Rate</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.heuristicRealizedWinRate)}</p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {shadowSummary.heuristicTradeCount} resolved live-model trades
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Logistic Win Rate</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.logisticRealizedWinRate)}</p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {shadowSummary.logisticTradeCount} resolved shadow-trade votes
+                        </p>
+                      </div>
+                    </div>
+                    <div className="mt-3 grid gap-3 lg:grid-cols-2">
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                        <p className="text-foreground">Decision stats</p>
+                        <p className="mt-1 text-muted-foreground">Resolved evaluations: {shadowSummary.resolvedEvaluations}</p>
+                        <p className="text-muted-foreground">Agreements with outcomes: {shadowSummary.agreementResolvedCount}</p>
+                        <p className="text-muted-foreground">Agreement win rate: {formatRatioPctCompact(shadowSummary.agreementWinRate)}</p>
+                        <p className="text-muted-foreground">Resolved disagreements: {shadowSummary.disagreementResolvedCount}</p>
+                        <p className="text-muted-foreground">Unresolved logistic-only calls: {shadowSummary.unresolvedLogisticOnlyCalls}</p>
+                      </div>
+                      <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                        <p className="text-foreground">Promotion gate</p>
+                        <p className={shadowSummary.promotionGate.minimumEvaluationsMet ? "mt-1 text-green-500" : "mt-1 text-muted-foreground"}>
+                          {shadowSummary.promotionGate.minimumEvaluationsMet ? "Passed" : "Waiting"}: 20+ evaluations
+                        </p>
+                        <p className={shadowSummary.promotionGate.disagreementEdgeMet ? "text-green-500" : "text-muted-foreground"}>
+                          {shadowSummary.promotionGate.disagreementEdgeMet ? "Passed" : "Waiting"}: disagreement win rate &gt; 55%
+                        </p>
+                        <p className={shadowSummary.promotionGate.realizedWinRateMet ? "text-green-500" : "text-muted-foreground"}>
+                          {shadowSummary.promotionGate.realizedWinRateMet ? "Passed" : "Waiting"}: logistic realized win rate &ge; heuristic
+                        </p>
+                        <p className="mt-1 text-muted-foreground">
+                          Heuristic-only wins: {shadowSummary.heuristicOnlyWins} · Logistic-only wins: {shadowSummary.logisticOnlyWins}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3 px-4 pb-4 md:grid-cols-4">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      ML Model
+                    </p>
+                    <p className="mt-1 text-sm font-medium">{mlSummary.model}</p>
+                    <p className="text-[10px] text-muted-foreground">
+                      Coverage {mlSummary.tradesWithFeatures}/{mlSummary.tradesWithMl} feature-rich trades
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Avg Probability
+                    </p>
+                    <p className="mt-1 text-sm font-medium">
+                      {formatRatioPctCompact(mlSummary.averageProbability)}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      Threshold {formatRatioPctCompact(mlSummary.averageThreshold)}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Realized Win Rate
+                    </p>
+                    <p className="mt-1 text-sm font-medium">
+                      {formatRatioPctCompact(mlSummary.realizedWinRate)}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      {mlSummary.enoughData ? "Enough data for calibration" : "Still warming up"}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                      Brier Score
+                    </p>
+                    <p className="mt-1 text-sm font-medium">
+                      {mlSummary.brierScore == null ? "—" : mlSummary.brierScore.toFixed(3)}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">Lower is better</p>
+                  </div>
+                </div>
+                {mlSummary.featureInsights.length > 0 && (
+                  <div className="px-4 pb-4">
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                      <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                        Feature Readiness
+                      </p>
+                      <div className="mt-2 space-y-1.5">
+                        {mlSummary.featureInsights.map((insight) => (
+                          <div
+                            key={insight.feature}
+                            className="flex items-center justify-between gap-4 text-[11px]"
+                          >
+                            <span className="text-foreground">{insight.label}</span>
+                            <span className="text-muted-foreground">
+                              winners {formatSignedNumber(insight.winnerAverage)} · losers {formatSignedNumber(insight.loserAverage)} · delta {formatSignedNumber(insight.delta)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
                 {recentSignals.length === 0 ? (
                   <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                     <Zap className="h-8 w-8 mb-2 opacity-50" />
@@ -830,8 +2262,10 @@ export default function Dashboard() {
                           <th className="text-left p-3 text-muted-foreground font-medium">Time</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Strategy</th>
-                          <th className="text-left p-3 text-muted-foreground font-medium">Direction</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Signal</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Strength</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Status</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">ML</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Reason</th>
                         </tr>
                       </thead>
@@ -846,20 +2280,56 @@ export default function Dashboard() {
                               </Badge>
                             </td>
                             <td className="p-3">
-                              <span className={`flex items-center gap-1 ${sig.direction === "bullish" ? "text-profit" : sig.direction === "bearish" ? "text-loss" : "text-muted-foreground"}`}>
-                                {sig.direction === "bullish" ? <TrendingUp className="h-3 w-3" /> : sig.direction === "bearish" ? <TrendingDown className="h-3 w-3" /> : <Minus className="h-3 w-3" />}
-                                {sig.direction}
+                              <span className={`flex items-center gap-1 ${sig.rawDirection === "bullish" ? "text-profit" : sig.rawDirection === "bearish" ? "text-loss" : "text-muted-foreground"}`}>
+                                {sig.rawDirection === "bullish" ? <TrendingUp className="h-3 w-3" /> : sig.rawDirection === "bearish" ? <TrendingDown className="h-3 w-3" /> : <Minus className="h-3 w-3" />}
+                                {sig.rawDirection}
                               </span>
                             </td>
                             <td className="p-3">
                               <div className="flex items-center gap-1.5">
                                 <div className="w-10 h-1.5 bg-muted rounded-full overflow-hidden">
-                                  <div className={`h-full rounded-full ${sig.direction === "bullish" ? "bg-green-500" : sig.direction === "bearish" ? "bg-red-500" : "bg-yellow-500"}`} style={{ width: `${sig.strength * 100}%` }} />
+                                  <div className={`h-full rounded-full ${sig.rawDirection === "bullish" ? "bg-green-500" : sig.rawDirection === "bearish" ? "bg-red-500" : "bg-yellow-500"}`} style={{ width: `${sig.rawStrength * 100}%` }} />
                                 </div>
-                                <span className="tabular-nums text-muted-foreground">{(sig.strength * 100).toFixed(0)}%</span>
+                                <span className="tabular-nums text-muted-foreground">{(sig.rawStrength * 100).toFixed(0)}%</span>
                               </div>
                             </td>
-                            <td className="p-3 text-muted-foreground max-w-[300px] truncate">{sig.reason}</td>
+                            <td className="p-3">
+                              <Badge
+                                variant="outline"
+                                className={`text-[10px] ${getSignalStatusBadgeClass(sig.status)}`}
+                              >
+                                {getSignalStatusLabel(sig.status)}
+                              </Badge>
+                            </td>
+                            <td className="p-3">
+                              {sig.mlProbability == null ? (
+                                <span className="text-muted-foreground">—</span>
+                              ) : (
+                                <Badge
+                                  variant="outline"
+                                  title={
+                                    sig.mlModel
+                                      ? `${sig.mlModel} · probability ${(sig.mlProbability * 100).toFixed(0)}% · confidence ${sig.mlConfidence == null ? "—" : `${(sig.mlConfidence * 100).toFixed(0)}%`}`
+                                      : undefined
+                                  }
+                                  className={`text-[10px] ${
+                                    sig.mlDecision === "allow"
+                                      ? "border-green-500/30 text-green-500"
+                                      : sig.mlDecision === "block"
+                                        ? "border-red-500/30 text-red-500"
+                                        : "border-border/50 text-muted-foreground"
+                                  }`}
+                                >
+                                  {(sig.mlProbability * 100).toFixed(0)}%
+                                </Badge>
+                              )}
+                            </td>
+                            <td
+                              className="p-3 text-muted-foreground max-w-[420px] truncate"
+                              title={sig.reason}
+                            >
+                              {sig.reason}
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -935,6 +2405,281 @@ export default function Dashboard() {
                     <div className="flex items-center gap-1.5"><div className="w-2 h-2 rounded-full bg-blue-500" /><span className="text-[11px] text-muted-foreground">Weight</span></div>
                     <div className="flex items-center gap-1.5"><div className="w-2 h-2 rounded-full bg-green-500" /><span className="text-[11px] text-muted-foreground">Performance</span></div>
                   </div>
+                </CardContent>
+              </Card>
+            </div>
+
+            <div className="mt-4 space-y-4">
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                    <div>
+                      <CardTitle className="text-sm font-medium">Strategy × Regime Attribution</CardTitle>
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        Closed-trade performance by strategy and entry regime.
+                        {attributionReport?.filters.days
+                          ? ` Last ${attributionReport.filters.days} days.`
+                          : " All available closed trades."}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {[30, 90, 0].map((days) => (
+                        <Button
+                          key={days}
+                          size="sm"
+                          variant={attributionDays === days ? "default" : "outline"}
+                          className="h-7 text-[11px]"
+                          onClick={() => setAttributionDays(days as 30 | 90 | 0)}
+                        >
+                          {days === 0 ? "All" : `${days}d`}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent className="p-4 pt-0">
+                  {attributionLoading && !attributionReport ? (
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-6 text-sm text-muted-foreground">
+                      Building attribution report…
+                    </div>
+                  ) : !attributionReport || attributionStrategies.length === 0 ? (
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-6 text-sm text-muted-foreground">
+                      No closed trades match the current attribution filter yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs">
+                          <thead>
+                            <tr className="border-b border-border/50">
+                              <th className="p-3 text-left font-medium text-muted-foreground">Strategy</th>
+                              {attributionRegimes.map((regime) => (
+                                <th key={regime} className="p-3 text-left font-medium text-muted-foreground">
+                                  {formatAttributionRegime(regime)}
+                                </th>
+                              ))}
+                              <th className="p-3 text-left font-medium text-muted-foreground">All</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {attributionStrategies.map((strategy) => {
+                              const overall = attributionOverallByStrategy.get(strategy);
+                              return (
+                                <tr key={strategy} className="border-b border-border/30">
+                                  <td className="p-3">
+                                    <div className="flex items-center gap-2">
+                                      <div
+                                        className="h-2.5 w-2.5 rounded-full"
+                                        style={{ backgroundColor: STRATEGY_COLORS[strategy] || "#6b7280" }}
+                                      />
+                                      <span className="font-medium">{STRATEGY_LABELS[strategy] ?? strategy}</span>
+                                    </div>
+                                  </td>
+                                  {attributionRegimes.map((regime) => {
+                                    const bucket = attributionBucketMap.get(`${strategy}:${regime}`);
+                                    const tradeCount = bucket?.tradeCount ?? 0;
+                                    const winRate = bucket?.winRate ?? null;
+                                    return (
+                                      <td key={`${strategy}-${regime}`} className="p-3">
+                                        <div className={`rounded-lg border px-3 py-2 ${getAttributionCellClass(winRate, tradeCount)}`}>
+                                          <div className="text-sm font-semibold tabular-nums">
+                                            {tradeCount === 0 || winRate == null ? "—" : formatRatioPctCompact(winRate)}
+                                          </div>
+                                          <div className="mt-1 text-[10px] opacity-80">
+                                            n={tradeCount}
+                                            {bucket && bucket.tradeCount > 0 ? ` · ${formatCurrency(bucket.avgProfitLoss)}` : ""}
+                                          </div>
+                                        </div>
+                                      </td>
+                                    );
+                                  })}
+                                  <td className="p-3">
+                                    <div className={`rounded-lg border px-3 py-2 ${getAttributionCellClass(overall?.winRate ?? null, overall?.tradeCount ?? 0)}`}>
+                                      <div className="text-sm font-semibold tabular-nums">
+                                        {overall?.tradeCount ? formatRatioPctCompact(overall.winRate) : "—"}
+                                      </div>
+                                      <div className="mt-1 text-[10px] opacity-80">
+                                        n={overall?.tradeCount ?? 0}
+                                        {overall?.tradeCount ? ` · ${formatCurrency(overall.totalProfitLoss)}` : ""}
+                                      </div>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      <div className="grid gap-3 lg:grid-cols-3">
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3 text-[11px]">
+                          <p className="text-muted-foreground">Trades analyzed</p>
+                          <p className="mt-1 text-lg font-semibold tabular-nums">{attributionReport.totalTrades}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3 text-[11px]">
+                          <p className="text-muted-foreground">Unknown regime trades</p>
+                          <p className="mt-1 text-lg font-semibold tabular-nums">{attributionUnknownTrades}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3 text-[11px]">
+                          <p className="text-muted-foreground">Generated</p>
+                          <p className="mt-1 text-sm font-medium">{formatTorontoDateTime(attributionReport.generatedAt)}</p>
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-border/50 bg-muted/10 p-4">
+                        <div className="flex items-center justify-between gap-3">
+                          <h4 className="text-xs font-medium text-muted-foreground">Insights</h4>
+                          <span className="text-[10px] text-muted-foreground">
+                            Cells with fewer than 5 trades are muted.
+                          </span>
+                        </div>
+                        {attributionReport.insights.length === 0 ? (
+                          <p className="mt-3 text-[11px] text-muted-foreground">
+                            No strong attribution signals yet. More closed trades will sharpen these comparisons.
+                          </p>
+                        ) : (
+                          <div className="mt-3 space-y-2">
+                            {attributionReport.insights.map((insight, index) => (
+                              <div
+                                key={`${insight.type}-${insight.strategy}-${insight.regime}-${index}`}
+                                className="flex items-start gap-2 rounded-lg border border-border/40 bg-background/50 px-3 py-2"
+                              >
+                                <Badge variant="outline" className={`mt-0.5 text-[10px] ${getInsightBadgeClass(insight.type)}`}>
+                                  {insight.type.replace("_", " ")}
+                                </Badge>
+                                <span className="text-[11px] text-foreground">{insight.message}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs">
+                          <thead>
+                            <tr className="border-b border-border/50">
+                              <th className="p-3 text-left font-medium text-muted-foreground">Bucket</th>
+                              <th className="p-3 text-right font-medium text-muted-foreground">Trades</th>
+                              <th className="p-3 text-right font-medium text-muted-foreground">Avg P&amp;L</th>
+                              <th className="p-3 text-right font-medium text-muted-foreground">Expectancy</th>
+                              <th className="p-3 text-right font-medium text-muted-foreground">Avg Hold</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {attributionReport.buckets.map((bucket) => (
+                              <tr key={`${bucket.strategy}-${bucket.regime}`} className="border-b border-border/30">
+                                <td className="p-3">
+                                  <span className="font-medium">{STRATEGY_LABELS[bucket.strategy] ?? bucket.strategy}</span>
+                                  <span className="text-muted-foreground"> · {formatAttributionRegime(bucket.regime)}</span>
+                                </td>
+                                <td className="p-3 text-right tabular-nums">{bucket.tradeCount}</td>
+                                <td className={`p-3 text-right tabular-nums ${bucket.avgProfitLoss >= 0 ? "text-profit" : "text-loss"}`}>
+                                  {formatCurrency(bucket.avgProfitLoss)}
+                                </td>
+                                <td className={`p-3 text-right tabular-nums ${bucket.expectancy >= 0 ? "text-profit" : "text-loss"}`}>
+                                  {formatCurrency(bucket.expectancy)}
+                                </td>
+                                <td className="p-3 text-right tabular-nums text-muted-foreground">
+                                  {formatHoldMinutes(bucket.avgHoldMinutes)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+                    <div>
+                      <CardTitle className="text-sm font-medium">Weight Recommendations</CardTitle>
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        Based on {recommendationSet?.currentRegime ?? "current"} regime · {recommendationSet?.sourceDays ?? (attributionDays === 0 ? 90 : attributionDays)}d attribution window
+                      </p>
+                    </div>
+                    {recommendationSet?.hasAutoApplyEligible && (
+                      <Button
+                        size="sm"
+                        disabled={applyAllEligibleRecommendations.isPending}
+                        onClick={() => applyAllEligibleRecommendations.mutate()}
+                      >
+                        {applyAllEligibleRecommendations.isPending ? "Applying…" : "Apply All Eligible"}
+                      </Button>
+                    )}
+                  </div>
+                </CardHeader>
+                <CardContent className="p-4 pt-0">
+                  {recommendationLoading && !recommendationSet ? (
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-6 text-sm text-muted-foreground">
+                      Scanning for current-regime weight recommendations…
+                    </div>
+                  ) : !recommendationSet || recommendationSet.recommendations.length === 0 ? (
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-6 text-sm text-muted-foreground">
+                      No actionable recommendations for the current regime yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="space-y-3">
+                        {recommendationSet.recommendations.map((recommendation) => (
+                          <div
+                            key={recommendation.recommendationId}
+                            className="rounded-lg border border-border/50 bg-background/40 p-3"
+                          >
+                            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-medium">{STRATEGY_LABELS[recommendation.strategy] ?? recommendation.strategy}</span>
+                                  <span className="text-muted-foreground tabular-nums">
+                                    {recommendation.currentWeight.toFixed(2)} → {recommendation.recommendedWeight.toFixed(2)}
+                                  </span>
+                                  <span className={`tabular-nums text-[11px] font-medium ${recommendation.delta >= 0 ? "text-profit" : "text-loss"}`}>
+                                    {recommendation.delta >= 0 ? "+" : ""}{recommendation.delta.toFixed(2)}
+                                  </span>
+                                  <Badge variant="outline" className={`text-[10px] ${getRecommendationConfidenceClass(recommendation.confidence)}`}>
+                                    {recommendation.confidence}
+                                  </Badge>
+                                </div>
+                                <p className="text-[11px] text-muted-foreground">{recommendation.reason}</p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={applyWeightRecommendation.isPending}
+                                  onClick={() => applyWeightRecommendation.mutate(recommendation)}
+                                >
+                                  {applyWeightRecommendation.isPending ? "Applying…" : "Apply"}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={dismissWeightRecommendation.isPending}
+                                  onClick={() => dismissWeightRecommendation.mutate(recommendation)}
+                                >
+                                  {dismissWeightRecommendation.isPending ? "Dismissing…" : "Dismiss"}
+                                </Button>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="rounded-lg border border-border/50 bg-muted/10 p-4">
+                        <h4 className="text-xs font-medium text-muted-foreground">Projected weights if all shown recommendations are applied</h4>
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {Object.entries(recommendationSet.projectedWeights).map(([strategy, weight]) => (
+                            <Badge key={strategy} variant="outline" className="text-[10px]">
+                              {STRATEGY_LABELS[strategy] ?? strategy} {weight.toFixed(2)}
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </CardContent>
               </Card>
             </div>

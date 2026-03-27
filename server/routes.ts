@@ -8,13 +8,69 @@ import { attachChartWebSocket } from "./chart-ws";
 import {
   startTradingEngine, stopTradingEngine, getMarketData, getSymbolPrice,
   getAlpacaPositions, getAlpacaAccount, getAlpacaClock, syncAlpacaState,
-  restartAlpacaMarketDataStreams,
+  restartAlpacaMarketDataStreams, getPrimaryMarketRegime,
+  getDynamicExitSnapshot, getHistoricalPriceSeries, getWatchlistConfig, getSymbolMarketRegime,
+  getCircuitBreakerStatus, resetCircuitBreakerManually, tripCircuitBreakerManually,
 } from "./trading-engine";
+import {
+  backfillTradeFeatures,
+  buildCalibrationReport,
+  summarizeHistoricalMlPerformance,
+  trainLogisticModel,
+} from "./ml/model-training";
+import { summarizeShadowEvaluations } from "./ml/shadow-evaluation";
+import { buildAttributionReport } from "./analytics/strategy-attribution";
+import {
+  generateWeightRecommendations,
+  normalizeCurrentRegime,
+  normalizeWeights,
+  sumWeights,
+} from "./analytics/weight-recommender";
+import { describeTripReason, getCircuitBreakerConfig } from "./risk/circuit-breaker";
+import {
+  computeKellySizing,
+  resolveSectorForSymbol,
+  summarizePortfolioCorrelation,
+  summarizeSectorExposure,
+} from "./risk/portfolio-risk";
 import * as alpaca from "./alpaca-client";
+import { getBatchSentiment, isSentimentAligned, type SentimentResult } from "./sentiment/sentiment-scorer";
+import { isNewsApiConfigured, getNewsApiKeyHint } from "./sentiment/news-aggregator";
 
 const alpacaCredsBodySchema = z.object({
   apiKeyId: z.string().trim().min(8, "API key ID is too short"),
   apiSecretKey: z.string().trim().min(8, "API secret is too short"),
+});
+
+const mlBackfillBodySchema = z.object({
+  dryRun: z.boolean(),
+  limit: z.number().int().positive().max(1000).optional(),
+  strategyFilter: z.string().trim().optional(),
+});
+
+const mlTrainBodySchema = z.object({
+  persist: z.boolean().optional(),
+});
+
+const mlPromoteBodySchema = z.object({
+  modelVersion: z.string().trim().optional(),
+});
+
+const circuitBreakerManualBodySchema = z.object({
+  reason: z.string().trim().optional(),
+});
+
+const weightApplyBodySchema = z.object({
+  strategy: z.string().trim().min(1),
+  recommendedWeight: z.number().min(0.01).max(1),
+  recommendationId: z.string().trim().min(1),
+  days: z.number().int().positive().max(365).optional(),
+});
+
+const weightDismissBodySchema = z.object({
+  strategy: z.string().trim().min(1),
+  recommendationId: z.string().trim().min(1),
+  days: z.number().int().positive().max(365).optional(),
 });
 
 function resolveQueryCalendarDay(queryDay: unknown): string {
@@ -28,6 +84,48 @@ function maskKeyIdPreview(keyId: string): string {
   const k = keyId.trim();
   if (k.length <= 4) return "****";
   return `…${k.slice(-4)}`;
+}
+
+function normalizeMlDecision(value: string | null | undefined): "allow" | "block" | "unknown" {
+  return value === "allow" || value === "block" ? value : "unknown";
+}
+
+function normalizeSignalStatus(
+  value: string | null | undefined,
+  reason?: string | null,
+): "candidate" | "filtered" | "executed" {
+  if (value === "filtered" || value === "executed") return value;
+  if (reason?.startsWith("EXECUTED:")) return "executed";
+  if (reason?.startsWith("FILTERED:")) return "filtered";
+  return "candidate";
+}
+
+function parsePositiveIntQuery(value: unknown, fallback?: number): number | undefined {
+  if (value == null || value === "") return fallback;
+  const parsed = parseInt(String(value), 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return parsed;
+}
+
+function parseStrategyWeights(raw: string | null | undefined): Record<string, number> {
+  const fallback = {
+    momentum: 0.25,
+    sentiment: 0.25,
+    mean_reversion: 0.25,
+    options: 0.25,
+  };
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      momentum: Number(parsed.momentum ?? fallback.momentum),
+      sentiment: Number(parsed.sentiment ?? fallback.sentiment),
+      mean_reversion: Number(parsed.mean_reversion ?? fallback.mean_reversion),
+      options: Number(parsed.options ?? fallback.options),
+    };
+  } catch {
+    return fallback;
+  }
 }
 
 export async function registerRoutes(httpServer: Server, app: Express): Promise<void> {
@@ -110,24 +208,472 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.json({ ok: true });
   });
 
-  // Start the trading engine
-  startTradingEngine();
+  app.post("/api/admin/ml/backfill", async (req, res) => {
+    const parsed = mlBackfillBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const report = await backfillTradeFeatures(parsed.data);
+      res.json(report);
+    } catch (err) {
+      console.error("[admin/ml/backfill]", err);
+      res.status(500).json({
+        error: "Backfill failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/ml/train", async (req, res) => {
+    const parsed = mlTrainBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const report = await trainLogisticModel({ persist: parsed.data.persist !== false });
+      res.json(report);
+    } catch (err) {
+      console.error("[admin/ml/train]", err);
+      res.status(500).json({
+        error: "Training failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/ml/promote", async (req, res) => {
+    const parsed = mlPromoteBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const [shadowRows, runtimeConfig, latestModel] = await Promise.all([
+        storage.getRecentShadowEvaluations(500),
+        storage.getMlRuntimeConfig(),
+        storage.getLatestMlModel(),
+      ]);
+      const shadowSummary = summarizeShadowEvaluations(shadowRows, runtimeConfig);
+      const targetModel = parsed.data.modelVersion || latestModel?.version || "logistic-v1";
+      if (!latestModel || latestModel.version !== targetModel) {
+        return res.status(400).json({
+          error: "Promotion failed",
+          message: `No trained ${targetModel} model is available to promote.`,
+        });
+      }
+      if (!shadowSummary.promotionGate.canPromote) {
+        return res.status(400).json({
+          error: "Promotion gate not met",
+          shadowSummary,
+        });
+      }
+
+      const updated = await storage.saveMlRuntimeConfig({
+        liveModel: targetModel,
+        shadowModel: runtimeConfig.liveModel,
+        shadowModeEnabled: 1,
+        promotedAt: new Date().toISOString(),
+      });
+      res.json({ ok: true, runtimeConfig: updated, shadowSummary });
+    } catch (err) {
+      console.error("[admin/ml/promote]", err);
+      res.status(500).json({
+        error: "Promotion failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/circuit-breaker", async (_req, res) => {
+    try {
+      const status = await getCircuitBreakerStatus();
+      const config = getCircuitBreakerConfig();
+      res.json({
+        ...status,
+        displayReason: describeTripReason(status.tripReason, config),
+        config,
+      });
+    } catch (err) {
+      console.error("[circuit-breaker]", err);
+      res.status(500).json({
+        error: "Failed to fetch circuit breaker status",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/circuit-breaker/trip", async (req, res) => {
+    const parsed = circuitBreakerManualBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      await tripCircuitBreakerManually(parsed.data.reason ?? "Manual trip");
+      const status = await getCircuitBreakerStatus();
+      res.json(status);
+    } catch (err) {
+      console.error("[admin/circuit-breaker/trip]", err);
+      res.status(500).json({
+        error: "Manual trip failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/circuit-breaker/reset", async (_req, res) => {
+    try {
+      await resetCircuitBreakerManually();
+      const status = await getCircuitBreakerStatus();
+      res.json(status);
+    } catch (err) {
+      console.error("[admin/circuit-breaker/reset]", err);
+      res.status(500).json({
+        error: "Circuit breaker reset failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/attribution", async (req, res) => {
+    try {
+      const days = parsePositiveIntQuery(req.query.days);
+      const strategyFilter =
+        typeof req.query.strategy === "string" && req.query.strategy.trim().length > 0
+          ? req.query.strategy.trim()
+          : null;
+      const minTrades = parsePositiveIntQuery(req.query.minTrades, 1) ?? 1;
+      const allClosedTrades = await storage.getClosedTrades();
+      const nowMs = Date.now();
+      const filteredTrades = allClosedTrades.filter((trade) => {
+        if (strategyFilter && trade.strategy !== strategyFilter) return false;
+        if (!days) return true;
+        const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
+        if (!Number.isFinite(closedTime)) return false;
+        return closedTime >= nowMs - days * 24 * 60 * 60 * 1000;
+      });
+
+      const report = await buildAttributionReport(filteredTrades);
+      res.json({
+        ...report,
+        buckets: report.buckets.filter((bucket) => bucket.tradeCount >= minTrades),
+        filters: {
+          days: days ?? null,
+          strategy: strategyFilter,
+          minTrades,
+        },
+      });
+    } catch (err) {
+      console.error("[analytics/attribution]", err);
+      res.status(500).json({
+        error: "Failed to build attribution report",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/recommendations", async (req, res) => {
+    try {
+      const days = parsePositiveIntQuery(req.query.days, 90) ?? 90;
+      const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
+        storage.getClosedTrades(),
+        storage.getAgentReward(),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+      ]);
+      const filteredTrades = closedTrades.filter((trade) => {
+        const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
+        return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
+      });
+      const report = await buildAttributionReport(filteredTrades);
+      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
+      const suppressed = dismissedLogs
+        .filter((row) => row.action === "dismissed")
+        .map((row) => ({ strategy: row.strategy, regime: row.regime }));
+      const recommendationSet = generateWeightRecommendations({
+        report,
+        currentWeights,
+        currentRegime,
+        suppressed,
+      });
+
+      res.json({
+        ...recommendationSet,
+        sourceDays: days,
+      });
+    } catch (err) {
+      console.error("[analytics/recommendations]", err);
+      res.status(500).json({
+        error: "Failed to build recommendations",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/weights/apply", async (req, res) => {
+    const parsed = weightApplyBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const days = parsed.data.days ?? 90;
+      const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
+        storage.getClosedTrades(),
+        storage.getAgentReward(),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+      ]);
+      const filteredTrades = closedTrades.filter((trade) => {
+        const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
+        return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
+      });
+      const report = await buildAttributionReport(filteredTrades);
+      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
+      const suppressed = dismissedLogs
+        .filter((row) => row.action === "dismissed")
+        .map((row) => ({ strategy: row.strategy, regime: row.regime }));
+      const recommendationSet = generateWeightRecommendations({
+        report,
+        currentWeights,
+        currentRegime,
+        suppressed,
+      });
+      const recommendation = recommendationSet.recommendations.find(
+        (item) =>
+          item.strategy === parsed.data.strategy &&
+          item.recommendationId === parsed.data.recommendationId,
+      );
+      if (!recommendation) {
+        return res.status(400).json({
+          error: "Recommendation not found",
+        });
+      }
+
+      const nextWeights = normalizeWeights(currentWeights, recommendation.strategy, parsed.data.recommendedWeight);
+      const totalWeight = sumWeights(nextWeights);
+      if (totalWeight < 0.99 || totalWeight > 1.01) {
+        return res.status(400).json({
+          error: "Weight normalization drifted out of tolerance",
+          totalWeight,
+        });
+      }
+
+      await storage.updateAgentReward({
+        strategyWeights: JSON.stringify(nextWeights),
+      });
+      await storage.logWeightRecommendationAction({
+        generatedAt: recommendationSet.generatedAt,
+        strategy: recommendation.strategy,
+        regime: recommendation.regime,
+        previousWeight: recommendation.currentWeight,
+        recommendedWeight: recommendation.recommendedWeight,
+        action: "applied",
+        actionAt: new Date().toISOString(),
+        confidence: recommendation.confidence,
+        sampleSize: recommendation.sampleSize,
+        winRateInRegime: recommendation.winRateInRegime,
+      });
+
+      res.json({
+        ok: true,
+        weights: nextWeights,
+        recommendation,
+      });
+    } catch (err) {
+      console.error("[admin/weights/apply]", err);
+      res.status(500).json({
+        error: "Failed to apply recommendation",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/weights/dismiss", async (req, res) => {
+    const parsed = weightDismissBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const days = parsed.data.days ?? 90;
+      const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
+        storage.getClosedTrades(),
+        storage.getAgentReward(),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+      ]);
+      const filteredTrades = closedTrades.filter((trade) => {
+        const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
+        return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
+      });
+      const report = await buildAttributionReport(filteredTrades);
+      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
+      const suppressed = dismissedLogs
+        .filter((row) => row.action === "dismissed")
+        .map((row) => ({ strategy: row.strategy, regime: row.regime }));
+      const recommendationSet = generateWeightRecommendations({
+        report,
+        currentWeights,
+        currentRegime,
+        suppressed,
+      });
+      const recommendation = recommendationSet.recommendations.find(
+        (item) =>
+          item.strategy === parsed.data.strategy &&
+          item.recommendationId === parsed.data.recommendationId,
+      );
+      if (!recommendation) {
+        return res.status(400).json({
+          error: "Recommendation not found",
+        });
+      }
+
+      await storage.logWeightRecommendationAction({
+        generatedAt: recommendationSet.generatedAt,
+        strategy: recommendation.strategy,
+        regime: recommendation.regime,
+        previousWeight: recommendation.currentWeight,
+        recommendedWeight: recommendation.recommendedWeight,
+        action: "dismissed",
+        actionAt: new Date().toISOString(),
+        confidence: recommendation.confidence,
+        sampleSize: recommendation.sampleSize,
+        winRateInRegime: recommendation.winRateInRegime,
+      });
+
+      res.json({ ok: true, recommendation });
+    } catch (err) {
+      console.error("[admin/weights/dismiss]", err);
+      res.status(500).json({
+        error: "Failed to dismiss recommendation",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/weights/apply-all-eligible", async (req, res) => {
+    try {
+      const days = parsePositiveIntQuery(req.body?.days, 90) ?? 90;
+      const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
+        storage.getClosedTrades(),
+        storage.getAgentReward(),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+      ]);
+      const filteredTrades = closedTrades.filter((trade) => {
+        const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
+        return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
+      });
+      const report = await buildAttributionReport(filteredTrades);
+      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
+      const suppressed = dismissedLogs
+        .filter((row) => row.action === "dismissed")
+        .map((row) => ({ strategy: row.strategy, regime: row.regime }));
+      const recommendationSet = generateWeightRecommendations({
+        report,
+        currentWeights,
+        currentRegime,
+        suppressed,
+      });
+      const eligible = recommendationSet.recommendations.filter((item) => item.autoApplyEligible);
+      if (eligible.length === 0) {
+        return res.status(400).json({
+          error: "No auto-apply eligible recommendations",
+        });
+      }
+
+      let nextWeights = { ...currentWeights };
+      for (const recommendation of eligible) {
+        nextWeights = normalizeWeights(nextWeights, recommendation.strategy, recommendation.recommendedWeight);
+      }
+      const totalWeight = sumWeights(nextWeights);
+      if (totalWeight < 0.99 || totalWeight > 1.01) {
+        return res.status(400).json({
+          error: "Weight normalization drifted out of tolerance",
+          totalWeight,
+        });
+      }
+
+      await storage.updateAgentReward({
+        strategyWeights: JSON.stringify(nextWeights),
+      });
+      const actionAt = new Date().toISOString();
+      for (const recommendation of eligible) {
+        await storage.logWeightRecommendationAction({
+          generatedAt: recommendationSet.generatedAt,
+          strategy: recommendation.strategy,
+          regime: recommendation.regime,
+          previousWeight: recommendation.currentWeight,
+          recommendedWeight: recommendation.recommendedWeight,
+          action: "auto_applied",
+          actionAt,
+          confidence: recommendation.confidence,
+          sampleSize: recommendation.sampleSize,
+          winRateInRegime: recommendation.winRateInRegime,
+        });
+      }
+
+      res.json({
+        ok: true,
+        applied: eligible,
+        weights: nextWeights,
+      });
+    } catch (err) {
+      console.error("[admin/weights/apply-all-eligible]", err);
+      res.status(500).json({
+        error: "Failed to auto-apply recommendations",
+        message: (err as Error).message,
+      });
+    }
+  });
 
   // Dashboard summary — merges real Alpaca data + bot signals
   app.get("/api/dashboard", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
-    const [portfolio, agentReward, botOpenTrades, signals, equityCurve] = await Promise.all([
+    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowRows, runtimeConfig, circuitBreakerStatus] = await Promise.all([
       storage.getPortfolio(),
       storage.getAgentReward(),
       storage.getOpenTrades(),
       storage.getSignalsForTorontoDay(calendarDay, 500),
       storage.getEquityCurve(),
+      storage.getClosedTrades(),
+      storage.getLatestMlModel(),
+      storage.getRecentShadowEvaluations(500),
+      storage.getMlRuntimeConfig(),
+      getCircuitBreakerStatus(),
     ]);
 
     const marketData = getMarketData();
     const alpacaPositions = getAlpacaPositions();
     const alpacaAccount = getAlpacaAccount();
     const clock = getAlpacaClock();
+    const marketRegime = getPrimaryMarketRegime();
+    const watchlistConfig = getWatchlistConfig();
+    const mlSummary = summarizeHistoricalMlPerformance(closedTrades.slice(0, 500));
+    const mlTrainingReport = buildCalibrationReport(closedTrades.slice(0, 500), latestMlModel);
+    const shadowSummary = summarizeShadowEvaluations(shadowRows, runtimeConfig);
+    const circuitConfig = getCircuitBreakerConfig();
 
     const openBotBySymbol = new Map(
       botOpenTrades.map((t) => [t.symbol, t] as const),
@@ -138,9 +684,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const positions = alpacaPositions.map((pos) => {
       const bot = openBotBySymbol.get(pos.symbol);
       const isBotLeg = bot != null;
+      const dynamicExit = getDynamicExitSnapshot(pos.symbol);
+      const sector = resolveSectorForSymbol(pos.symbol);
       return {
         id: isBotLeg ? bot.id : 0,
         symbol: pos.symbol,
+        sector,
         side: pos.side,
         type: pos.asset_class === "us_option" ? "option" : pos.asset_class === "crypto" ? "crypto" : "stock",
         strategy: isBotLeg ? bot.strategy : "existing",
@@ -150,10 +699,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         unrealizedPnl: parseFloat(pos.unrealized_pl),
         unrealizedPnlPct: parseFloat(pos.unrealized_plpc) * 100,
         confidence: isBotLeg ? bot.confidence : 0,
+        mlProbability: isBotLeg ? bot.mlProbability : null,
+        mlConfidence: isBotLeg ? bot.mlConfidence : null,
+        mlDecision: isBotLeg ? normalizeMlDecision(bot.mlDecision) : "unknown",
+        mlModel: isBotLeg ? bot.mlModel : null,
         timestamp: isBotLeg ? bot.timestamp : "",
         signal: isBotLeg ? bot.signal : "Opened outside this bot (Alpaca position)",
         marketValue: parseFloat(pos.market_value),
         costBasis: parseFloat(pos.cost_basis),
+        dynamicStopLossPct: dynamicExit?.stopLossPct ?? null,
+        dynamicTakeProfitPct: dynamicExit?.takeProfitPct ?? null,
+        atrPct: dynamicExit?.atrPct ?? null,
       };
     });
 
@@ -165,9 +721,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const unrealizedPnl = trade.side === "buy"
         ? (priceData.price - trade.entryPrice) * trade.quantity
         : (trade.entryPrice - priceData.price) * trade.quantity;
+      const dynamicExit = getDynamicExitSnapshot(trade.symbol);
+      const sector = resolveSectorForSymbol(trade.symbol);
       positions.push({
         id: trade.id,
         symbol: trade.symbol,
+        sector,
         side: trade.side,
         type: trade.type,
         strategy: trade.strategy,
@@ -179,10 +738,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           ? Math.round((unrealizedPnl / (trade.entryPrice * trade.quantity)) * 10000) / 100
           : 0,
         confidence: trade.confidence,
+        mlProbability: trade.mlProbability,
+        mlConfidence: trade.mlConfidence,
+        mlDecision: normalizeMlDecision(trade.mlDecision),
+        mlModel: trade.mlModel,
         timestamp: trade.timestamp,
         signal: trade.signal,
         marketValue: trade.quantity * priceData.price,
         costBasis: trade.quantity * trade.entryPrice,
+        dynamicStopLossPct: dynamicExit?.stopLossPct ?? null,
+        dynamicTakeProfitPct: dynamicExit?.takeProfitPct ?? null,
+        atrPct: dynamicExit?.atrPct ?? null,
       });
     }
 
@@ -199,6 +765,64 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       tradingBlocked: alpacaAccount.trading_blocked,
     } : null;
 
+    const portfolioValue = accountData?.portfolioValue ?? portfolio.totalValue;
+    const grossExposure = positions.reduce((sum, pos) => sum + Math.abs(pos.marketValue), 0);
+    const largestPositionValue = positions.reduce(
+      (max, pos) => Math.max(max, Math.abs(pos.marketValue)),
+      0,
+    );
+    const botRiskSymbols = botOpenTrades
+      .map((trade) => trade.symbol)
+      .filter((symbol) => getHistoricalPriceSeries(symbol).length >= 21);
+    const correlationSnapshot = summarizePortfolioCorrelation({
+      symbols: botRiskSymbols,
+      priceHistory: Object.fromEntries(
+        botRiskSymbols.map((symbol) => [symbol, getHistoricalPriceSeries(symbol)]),
+      ),
+      lookback: 20,
+      highCorrelationThreshold: 0.6,
+    });
+    const sectorExposure = summarizeSectorExposure({
+      positions: positions.map((pos) => ({
+        symbol: pos.symbol,
+        marketValue: pos.marketValue,
+      })),
+      portfolioValue,
+    });
+    const kellySnapshot = computeKellySizing({
+      winRate: agentReward?.winRate ?? 0,
+      totalTrades: agentReward?.totalTrades ?? 0,
+      rewardRiskRatio: Number(process.env.TRADE_TAKE_PROFIT_RR ?? "2") || 2,
+      kellyFraction: Number(process.env.KELLY_FRACTION ?? "0.3") || 0.3,
+      baseMaxPositionPct: Number(process.env.TRADE_MAX_POSITION_FRACTION ?? "0.05") || 0.05,
+    });
+    const avgDynamicStopLossPct =
+      positions.length > 0
+        ? positions.reduce((sum, pos) => sum + (pos.dynamicStopLossPct ?? 0), 0) / positions.length
+        : 0;
+    const avgDynamicTakeProfitPct =
+      positions.length > 0
+        ? positions.reduce((sum, pos) => sum + (pos.dynamicTakeProfitPct ?? 0), 0) / positions.length
+        : 0;
+    const estimatedPortfolioRiskPct =
+      portfolioValue > 0
+        ? positions.reduce((sum, pos) => {
+            const stopPct = pos.dynamicStopLossPct ?? 0;
+            return sum + Math.abs(pos.costBasis) * stopPct;
+          }, 0) / portfolioValue
+        : 0;
+    const enrichedSignals = signals.map((signal) => ({
+      ...signal,
+      rawDirection: signal.rawDirection ?? signal.direction,
+      rawStrength: signal.rawStrength ?? signal.strength,
+      status: normalizeSignalStatus(signal.status, signal.reason),
+      mlProbability: signal.mlProbability ?? null,
+      mlConfidence: signal.mlConfidence ?? null,
+      mlDecision: normalizeMlDecision(signal.mlDecision),
+      mlThreshold: signal.mlThreshold ?? null,
+      mlModel: signal.mlModel ?? null,
+    }));
+
     res.json({
       resolvedCalendarDay: calendarDay,
       portfolio: {
@@ -212,9 +836,37 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       accountData,
       agentReward,
       positions,
-      signals,
+      riskSummary: {
+        openPositionCount: positions.length,
+        grossExposure,
+        grossExposurePct: portfolioValue > 0 ? grossExposure / portfolioValue : 0,
+        largestPositionValue,
+        largestPositionPct: portfolioValue > 0 ? largestPositionValue / portfolioValue : 0,
+        estimatedPortfolioRiskPct,
+        avgDynamicStopLossPct,
+        avgDynamicTakeProfitPct,
+        maxPairCorrelation: correlationSnapshot.maxCorrelation,
+        averagePairCorrelation: correlationSnapshot.averageCorrelation,
+        highCorrelationPairs: correlationSnapshot.highCorrelationPairs,
+        sectorExposure: sectorExposure.slice(0, 5),
+        topSector: sectorExposure[0] ?? null,
+        kellyMultiplier: kellySnapshot.multiplier,
+        kellyRecommendedMaxPositionPct: kellySnapshot.recommendedMaxPositionPct,
+        kellyEnoughHistory: kellySnapshot.enoughHistory,
+      },
+      mlSummary,
+      mlTrainingReport,
+      shadowSummary,
+      circuitBreaker: {
+        ...circuitBreakerStatus,
+        displayReason: describeTripReason(circuitBreakerStatus.tripReason, circuitConfig),
+        config: circuitConfig,
+      },
+      signals: enrichedSignals,
       equityCurve: equityCurve.slice(-100),
       marketData,
+      marketRegime,
+      watchlistConfig,
       isMarketOpen: clock?.is_open ?? false,
       nextOpen: clock?.next_open ?? null,
       nextClose: clock?.next_close ?? null,
@@ -304,5 +956,108 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.post("/api/engine/stop", async (_req, res) => {
     stopTradingEngine();
     res.json({ status: "stopped" });
+  });
+
+  // ============================================================
+  // SENTIMENT API ENDPOINTS
+  // ============================================================
+
+  // Get sentiment API configuration status
+  app.get("/api/sentiment/config", async (_req, res) => {
+    res.json({
+      configured: isNewsApiConfigured(),
+      keyHint: getNewsApiKeyHint(),
+    });
+  });
+
+  // Get batch sentiment for watchlist symbols
+  app.get("/api/sentiment", async (_req, res) => {
+    if (!isNewsApiConfigured()) {
+      return res.status(503).json({
+        error: "Finnhub API not configured",
+        message: "Set FINNHUB_API_KEY in environment or .env file",
+      });
+    }
+
+    try {
+      // Import watchlist from trading-engine
+      const { WATCHLIST_STOCKS } = await import("./trading-engine");
+      const sentiments = await getBatchSentiment(WATCHLIST_STOCKS);
+      res.json(sentiments);
+    } catch (err) {
+      console.error("[sentiment] Failed to fetch batch sentiment:", err);
+      res.status(500).json({ error: "Failed to fetch sentiment data" });
+    }
+  });
+
+  // Get sentiment for specific symbol
+  app.get("/api/sentiment/:symbol", async (req, res) => {
+    if (!isNewsApiConfigured()) {
+      return res.status(503).json({
+        error: "Finnhub API not configured",
+        message: "Set FINNHUB_API_KEY in environment or .env file",
+      });
+    }
+
+    try {
+      const { symbol } = req.params;
+      const sentiment = await getBatchSentiment([symbol]);
+      res.json(sentiment[symbol] || null);
+    } catch (err) {
+      console.error("[sentiment] Failed to fetch sentiment:", err);
+      res.status(500).json({ error: "Failed to fetch sentiment data" });
+    }
+  });
+
+  // Check if sentiment aligns with trade direction
+  const sentimentCheckSchema = z.object({
+    symbol: z.string(),
+    direction: z.enum(["bullish", "bearish"]),
+  });
+
+  app.post("/api/sentiment/check", async (req, res) => {
+    if (!isNewsApiConfigured()) {
+      return res.json({
+        aligned: true,
+        reason: "Sentiment API not configured - allowing trade",
+        sentiment: { score: 0, confidence: 0 },
+      });
+    }
+
+    const parsed = sentimentCheckSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const { symbol, direction } = parsed.data;
+      const sentiments = await getBatchSentiment([symbol]);
+      const sentiment = sentiments[symbol];
+
+      if (!sentiment || sentiment.confidence < 0.3) {
+        return res.json({
+          aligned: true,
+          reason: "Low sentiment confidence - allowing trade",
+          sentiment,
+        });
+      }
+
+      const tradeSide = direction === "bullish" ? "buy" : "sell";
+      const aligned = isSentimentAligned(sentiment.score, tradeSide, 0.3);
+
+      res.json({
+        aligned,
+        reason: aligned
+          ? `Sentiment (${sentiment.score.toFixed(2)}) supports ${direction} trade`
+          : `Sentiment (${sentiment.score.toFixed(2)}) conflicts with ${direction} trade`,
+        sentiment,
+      });
+    } catch (err) {
+      console.error("[sentiment] Check failed:", err);
+      res.status(500).json({ error: "Failed to check sentiment" });
+    }
   });
 }

@@ -8,6 +8,20 @@ import type {
   Portfolio,
   InsertPortfolio,
   AlpacaCredentialsRow,
+  NewsSentiment,
+  InsertNewsSentiment,
+  ExternalApiKeysRow,
+  MlModelRow,
+  InsertMlModel,
+  ShadowEvaluationRow,
+  InsertShadowEvaluation,
+  MlRuntimeConfigRow,
+  InsertMlRuntimeConfig,
+  CircuitBreakerStateRow,
+  InsertCircuitBreakerState,
+  DeferredLiquidationRow,
+  WeightRecommendationLogRow,
+  InsertWeightRecommendationLog,
 } from "@shared/schema";
 
 export interface IStorage {
@@ -36,4 +50,41 @@ export interface IStorage {
   getAlpacaCredentials(): Promise<AlpacaCredentialsRow | undefined>;
   saveAlpacaCredentials(creds: { apiKeyId: string; apiSecretKey: string }): Promise<void>;
   clearAlpacaCredentials(): Promise<void>;
+
+  // News sentiment methods
+  getLatestSentiment(symbol: string): Promise<NewsSentiment | undefined>;
+  saveSentiment(sentiment: InsertNewsSentiment): Promise<NewsSentiment>;
+  getSentimentHistory(symbol: string, limit?: number): Promise<NewsSentiment[]>;
+
+  // External API keys (Finnhub, etc.)
+  getExternalApiKeys(): Promise<ExternalApiKeysRow | undefined>;
+  saveExternalApiKeys(keys: { finnhubApiKey?: string }): Promise<void>;
+  clearExternalApiKeys(): Promise<void>;
+
+  getLatestMlModel(): Promise<MlModelRow | undefined>;
+  saveMlModel(model: InsertMlModel): Promise<MlModelRow>;
+
+  getRecentShadowEvaluations(limit?: number): Promise<ShadowEvaluationRow[]>;
+  createShadowEvaluation(evaluation: InsertShadowEvaluation): Promise<ShadowEvaluationRow>;
+  updateShadowEvaluation(id: number, updates: Partial<ShadowEvaluationRow>): Promise<ShadowEvaluationRow | undefined>;
+  resolveShadowEvaluationsForTrade(
+    tradeId: number,
+    resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
+  ): Promise<void>;
+
+  getMlRuntimeConfig(): Promise<MlRuntimeConfigRow>;
+  saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>): Promise<MlRuntimeConfigRow>;
+
+  getCircuitBreakerState(date: string): Promise<CircuitBreakerStateRow | null>;
+  upsertCircuitBreakerState(
+    state: Partial<InsertCircuitBreakerState> & { date: string },
+  ): Promise<CircuitBreakerStateRow>;
+  incrementCircuitBreakerBlockedTrades(date: string): Promise<CircuitBreakerStateRow>;
+
+  markDeferredLiquidation(symbol: string, reason: string): Promise<DeferredLiquidationRow>;
+  getDeferredLiquidations(): Promise<DeferredLiquidationRow[]>;
+  clearDeferredLiquidation(symbol: string): Promise<void>;
+
+  logWeightRecommendationAction(entry: InsertWeightRecommendationLog): Promise<WeightRecommendationLogRow>;
+  getWeightRecommendationLogSince(sinceIso: string): Promise<WeightRecommendationLogRow[]>;
 }

@@ -15,6 +15,12 @@ export const trades = sqliteTable("trades", {
   status: text("status").notNull().default("open"),
   signal: text("signal").notNull(),
   confidence: real("confidence").notNull(),
+  mlProbability: real("ml_probability"),
+  mlConfidence: real("ml_confidence"),
+  mlDecision: text("ml_decision"),
+  mlThreshold: real("ml_threshold"),
+  mlModel: text("ml_model"),
+  mlFeaturesJson: text("ml_features_json"),
   timestamp: text("timestamp").notNull(),
   closedAt: text("closed_at"),
 });
@@ -36,7 +42,15 @@ export const signals = sqliteTable("signals", {
   strategy: text("strategy").notNull(),
   direction: text("direction").notNull(),
   strength: real("strength").notNull(),
+  rawDirection: text("raw_direction"),
+  rawStrength: real("raw_strength"),
+  status: text("status").notNull().default("candidate"),
   reason: text("reason").notNull(),
+  mlProbability: real("ml_probability"),
+  mlConfidence: real("ml_confidence"),
+  mlDecision: text("ml_decision"),
+  mlThreshold: real("ml_threshold"),
+  mlModel: text("ml_model"),
   timestamp: text("timestamp").notNull(),
 });
 
@@ -78,3 +92,137 @@ export type Portfolio = typeof portfolio.$inferSelect;
 export type InsertPortfolio = z.infer<typeof insertPortfolioSchema>;
 
 export type AlpacaCredentialsRow = typeof alpacaCredentials.$inferSelect;
+
+// ============================================================
+// NEWS SENTIMENT - Real-time sentiment data from Finnhub
+// ============================================================
+
+export const newsSentiment = sqliteTable("news_sentiment", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  symbol: text("symbol").notNull(),
+  score: real("score").notNull(),
+  confidence: real("confidence").notNull(),
+  articleCount: integer("article_count").notNull().default(0),
+  timestamp: text("timestamp").notNull(),
+});
+
+export const insertNewsSentimentSchema = createInsertSchema(newsSentiment).omit({ id: true });
+export type NewsSentiment = typeof newsSentiment.$inferSelect;
+export type InsertNewsSentiment = z.infer<typeof insertNewsSentimentSchema>;
+
+// ============================================================
+// EXTERNAL API KEYS - Store keys in DB (like Alpaca credentials)
+// ============================================================
+
+export const externalApiKeys = sqliteTable("external_api_keys", {
+  id: integer("id").primaryKey(),
+  finnhubApiKey: text("finnhub_api_key"),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const mlModels = sqliteTable("ml_models", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  version: text("version").notNull(),
+  modelType: text("model_type").notNull(),
+  featureNamesJson: text("feature_names_json").notNull(),
+  droppedFeatureNamesJson: text("dropped_feature_names_json").notNull(),
+  coefficientsJson: text("coefficients_json").notNull(),
+  intercept: real("intercept").notNull(),
+  normalizationJson: text("normalization_json").notNull(),
+  trainSampleCount: integer("train_sample_count").notNull(),
+  holdoutSampleCount: integer("holdout_sample_count").notNull(),
+  trainAuc: real("train_auc"),
+  holdoutAuc: real("holdout_auc"),
+  trainBrier: real("train_brier"),
+  holdoutBrier: real("holdout_brier"),
+  metadataJson: text("metadata_json"),
+  reportJson: text("report_json"),
+  trainedAt: text("trained_at").notNull(),
+});
+
+export const shadowEvaluations = sqliteTable("shadow_evaluations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  tradeId: integer("trade_id"),
+  symbol: text("symbol").notNull(),
+  strategy: text("strategy").notNull(),
+  direction: text("direction").notNull(),
+  strength: real("strength").notNull(),
+  liveModel: text("live_model").notNull(),
+  liveProbability: real("live_probability").notNull(),
+  liveDecision: text("live_decision").notNull(),
+  heuristicProbability: real("heuristic_probability").notNull(),
+  heuristicDecision: text("heuristic_decision").notNull(),
+  logisticProbability: real("logistic_probability"),
+  logisticDecision: text("logistic_decision"),
+  agreedOnDecision: integer("agreed_on_decision").notNull().default(0),
+  outcome: text("outcome"),
+  pnl: real("pnl"),
+  entryTime: text("entry_time").notNull(),
+  resolvedAt: text("resolved_at"),
+});
+
+export const mlRuntimeConfig = sqliteTable("ml_runtime_config", {
+  id: integer("id").primaryKey(),
+  liveModel: text("live_model").notNull().default("heuristic-v1"),
+  shadowModel: text("shadow_model"),
+  shadowModeEnabled: integer("shadow_mode_enabled").notNull().default(1),
+  promotedAt: text("promoted_at"),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const circuitBreakerState = sqliteTable("circuit_breaker_state", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  date: text("date").notNull(),
+  status: text("status").notNull(),
+  tripReason: text("trip_reason"),
+  tripTime: text("trip_time"),
+  resumeTime: text("resume_time"),
+  dailyStartEquity: real("daily_start_equity"),
+  currentEquity: real("current_equity"),
+  dailyLossPct: real("daily_loss_pct"),
+  consecutiveLosses: integer("consecutive_losses").notNull().default(0),
+  tradesBlockedToday: integer("trades_blocked_today").notNull().default(0),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const deferredLiquidations = sqliteTable("deferred_liquidations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  symbol: text("symbol").notNull(),
+  reason: text("reason").notNull(),
+  requestedAt: text("requested_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const weightRecommendationLog = sqliteTable("weight_recommendation_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  generatedAt: text("generated_at").notNull(),
+  strategy: text("strategy").notNull(),
+  regime: text("regime").notNull(),
+  previousWeight: real("previous_weight").notNull(),
+  recommendedWeight: real("recommended_weight").notNull(),
+  action: text("action").notNull(),
+  actionAt: text("action_at"),
+  confidence: text("confidence").notNull(),
+  sampleSize: integer("sample_size").notNull(),
+  winRateInRegime: real("win_rate_in_regime").notNull(),
+});
+
+export type ExternalApiKeysRow = typeof externalApiKeys.$inferSelect;
+export const insertMlModelSchema = createInsertSchema(mlModels).omit({ id: true });
+export type MlModelRow = typeof mlModels.$inferSelect;
+export type InsertMlModel = z.infer<typeof insertMlModelSchema>;
+export const insertShadowEvaluationSchema = createInsertSchema(shadowEvaluations).omit({ id: true });
+export const insertMlRuntimeConfigSchema = createInsertSchema(mlRuntimeConfig).omit({ id: true });
+export const insertCircuitBreakerStateSchema = createInsertSchema(circuitBreakerState).omit({ id: true });
+export const insertDeferredLiquidationSchema = createInsertSchema(deferredLiquidations).omit({ id: true });
+export const insertWeightRecommendationLogSchema = createInsertSchema(weightRecommendationLog).omit({ id: true });
+export type ShadowEvaluationRow = typeof shadowEvaluations.$inferSelect;
+export type InsertShadowEvaluation = z.infer<typeof insertShadowEvaluationSchema>;
+export type MlRuntimeConfigRow = typeof mlRuntimeConfig.$inferSelect;
+export type InsertMlRuntimeConfig = z.infer<typeof insertMlRuntimeConfigSchema>;
+export type CircuitBreakerStateRow = typeof circuitBreakerState.$inferSelect;
+export type InsertCircuitBreakerState = z.infer<typeof insertCircuitBreakerStateSchema>;
+export type DeferredLiquidationRow = typeof deferredLiquidations.$inferSelect;
+export type InsertDeferredLiquidation = z.infer<typeof insertDeferredLiquidationSchema>;
+export type WeightRecommendationLogRow = typeof weightRecommendationLog.$inferSelect;
+export type InsertWeightRecommendationLog = z.infer<typeof insertWeightRecommendationLogSchema>;
