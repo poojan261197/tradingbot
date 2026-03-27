@@ -1,61 +1,113 @@
-# TradeBot AI — Autonomous Trading Agent
+# TradeBot AI - Autonomous Trading Agent
 
-A real-time autonomous trading agent that connects to **Alpaca Paper Trading** and executes trades using multiple strategies. Built with **Express** + **React** + **Vite** + **Tailwind** + **SQLite** (local persistence).
-
----
-
-## Quick start (new machine)
-
-1. **Install:** Node.js **20+** and `npm`.
-2. **Clone** this repo (do not expect a database file — each developer creates their own locally).
-3. **Install deps:** `npm install`
-4. **Environment:** copy `.env.example` → `.env` and set variables (see [Configuration](#configuration)).
-5. **Database schema:** `npm run db:push` (creates `data/trading-agent.db` if needed).
-6. **Alpaca keys:** set in `.env` *or* paste in the dashboard **Admin** tab (stored in SQLite).
-7. **Run:** `npm run dev` → open **http://127.0.0.1:5000** (or the URL printed in the terminal).
+A real-time autonomous trading agent that connects to Alpaca Paper Trading and executes trades using multiple strategies. Built with Express, React, Vite, Tailwind, and SQLite for local persistence.
 
 ---
 
-## What not to commit
+## Quick Start
 
-- **`.env`** — secrets (already gitignored).
-- **SQLite files** — `*.db`, `*.db-wal`, `*.db-shm`, and everything under `data/` except `data/.gitkeep` (gitignored).  
-  The DB can contain **Alpaca API keys** if you saved them via the Admin UI. Each developer runs `npm run db:push` to create a fresh local DB.
+1. Install Node.js 20+ and `npm`.
+2. Clone this repo.
+3. Run `npm install`.
+4. Copy `.env.example` to `.env`.
+5. Set your required env vars, especially Alpaca keys and `FINNHUB_API_KEY` if you want real news sentiment.
+6. Run `npm run db:push`.
+7. Run `npm run dev`.
+8. Open `http://127.0.0.1:5000`.
+
+Alpaca keys can be set either:
+- in `.env` via `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`
+- in the dashboard Admin tab, where they are stored in local SQLite
+
+If both exist, database values take priority.
+
+---
+
+## What Not To Commit
+
+- `.env`
+- SQLite database files: `*.db`, `*.db-wal`, `*.db-shm`
+- local runtime artifacts under `data/`
+
+The local SQLite DB may contain saved Alpaca credentials and other sensitive runtime state.
 
 ---
 
 ## Configuration
 
-Copy `.env.example` to `.env` and adjust:
+Copy `.env.example` to `.env` and adjust as needed.
+
+### Core setup
 
 | Variable | Purpose |
 |----------|---------|
-| `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` | Alpaca **paper** API credentials (optional if you use the **Admin** tab and SQLite). |
-| `SQLITE_PATH` | Optional. Defaults to `data/trading-agent.db` under the project root. |
-| `STORAGE=memory` | Optional. Use in-memory storage only (no SQLite file); data lost on restart. |
-| `PORT` | HTTP port (default `5000`). |
-| `HOST` | Bind address. On Windows the default is `127.0.0.1`; set `HOST=0.0.0.0` for LAN access if your OS allows it. |
+| `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` | Alpaca paper trading credentials |
+| `FINNHUB_API_KEY` | Finnhub news API key for real sentiment ingestion |
+| `SQLITE_PATH` | Optional SQLite file path, defaults to `data/trading-agent.db` |
+| `STORAGE=memory` | Optional in-memory mode, no persistence |
+| `PORT` | HTTP port, default `5000` |
+| `HOST` | Bind address, default `127.0.0.1` |
 
-### Real-time market data (WebSocket)
+### Trading universe
 
-The server opens **two** connections (stocks + crypto), which matches Alpaca’s “one session per stream endpoint” rule — do not run a second copy of this app with the same API keys or you may see **406 connection limit exceeded**.
+Preferred env names:
+
+| Variable | Purpose |
+|----------|---------|
+| `TRADE_WATCHLIST` | Stock watchlist |
+| `TRADE_CRYPTO_SYMBOLS` | Crypto watchlist |
+
+Legacy names still supported:
+
+| Variable | Purpose |
+|----------|---------|
+| `WATCHLIST_STOCKS` | Legacy stock watchlist |
+| `WATCHLIST_CRYPTO` | Legacy crypto watchlist |
+
+Options routing:
+
+| Variable | Purpose |
+|----------|---------|
+| `OPTIONS_TRADING` | Enable options entries |
+| `PREFER_LISTED_OPTIONS` | Prefer listed options routing |
+| `OPTIONS_MAX_CONTRACTS` | Max contracts per options order |
+
+### WebSocket market data
+
+The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do not run multiple copies of the app with the same Alpaca credentials or you may hit stream limits.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `ALPACA_WS_ENABLED` | `1` | Set `0` to disable streaming and use REST snapshots only. |
-| `ALPACA_STOCK_STREAM_FEED` | `iex` | Stock stream path segment: `iex`, `sip`, or `delayed_sip` (must match your Alpaca data subscription). |
-| `ALPACA_DATA_STREAM_USE_SANDBOX` | unset | Set `true` to use `stream.data.sandbox.alpaca.markets` instead of production stream hosts. |
-| `ALPACA_WS_HEALTH_MAX_AGE_MS` | `90000` | If no stock (or crypto) stream data arrives within this window, REST snapshots are used again. |
-| `ALPACA_REST_TTL_STREAMING_MS` | `60000` | When both streams are healthy, minimum gap between **REST** snapshot calls (reduces HTTP rate usage). |
+| `ALPACA_WS_ENABLED` | `1` | Enable or disable streaming |
+| `ALPACA_STOCK_STREAM_FEED` | `iex` | Stock stream feed |
+| `ALPACA_DATA_STREAM_USE_SANDBOX` | unset | Use Alpaca sandbox data streams |
+| `ALPACA_WS_HEALTH_MAX_AGE_MS` | `90000` | Stream health timeout |
+| `ALPACA_REST_TTL_STREAMING_MS` | `60000` | REST snapshot throttle while streaming is healthy |
+| `ALPACA_OPTIONS_FEED` | `indicative` | Options market-data feed |
+| `ALPACA_DATA_API_ROOT` | Alpaca default | Override Alpaca data root if needed |
 
-Subscriptions are **explicit symbols** only (watchlist stocks + `BTC/USD`) — no `*` wildcards — to avoid **405 symbol limit exceeded**. Options and news use other stream URLs and tiers; they are not wired here.
+### Regime, risk, and ML tuning
 
-**Alpaca keys — two options:**
-
-1. **Environment (recommended for servers):** set `APCA_*` in `.env`.
-2. **Dashboard:** **Admin** tab → save keys → stored in the local SQLite DB. If both exist, **database values take priority** after the server loads them.
-
-Paper trading keys: Alpaca dashboard → **Paper Trading** → **API Keys**.
+| Variable | Purpose |
+|----------|---------|
+| `REGIME_LOOKBACK_DAYS` | ATR/ADX regime lookback |
+| `VOLATILITY_THRESHOLD` | High-volatility regime threshold |
+| `TRADE_CORRELATION_LOOKBACK` | Correlation lookback |
+| `TRADE_CORRELATION_REDUCE_AT` | Reduce size above this correlation |
+| `TRADE_MAX_CORRELATION` | Block entries above this correlation |
+| `TRADE_ATR_STOP_MULTIPLIER` | ATR-based stop sizing |
+| `TRADE_TAKE_PROFIT_RR` | Dynamic reward/risk ratio |
+| `KELLY_FRACTION` | Kelly sizing fraction |
+| `MAX_SECTOR_EXPOSURE` | Sector concentration cap |
+| `CIRCUIT_BREAKER_ENABLED` | Enable circuit breaker |
+| `CIRCUIT_BREAKER_DAILY_LOSS_PCT` | Daily drawdown trip threshold |
+| `CIRCUIT_BREAKER_CONSECUTIVE_LOSSES` | Consecutive-loss trip threshold |
+| `CIRCUIT_BREAKER_COOLDOWN_MINUTES` | Auto-resume cooldown |
+| `ML_PREDICTION_THRESHOLD` | Minimum ML probability to allow a trade |
+| `ML_TRAINING_TARGET_TRADES` | Feature-rich trades needed before ML is train-ready |
+| `ML_LOGISTIC_EPOCHS` / `ML_LOGISTIC_LEARNING_RATE` / `ML_LOGISTIC_L2_PENALTY` | Logistic training knobs |
+| `WEIGHT_REDUCE_THRESHOLD` / `WEIGHT_BOOST_THRESHOLD` | Weight recommendation thresholds |
+| `WEIGHT_MIN_SAMPLE` / `WEIGHT_AUTO_SAMPLE` / `WEIGHT_ADJUSTMENT_STEP` | Recommendation sample gates and adjustment size |
 
 ---
 
@@ -63,75 +115,108 @@ Paper trading keys: Alpaca dashboard → **Paper Trading** → **API Keys**.
 
 | Command | Description |
 |---------|-------------|
-| `npm run dev` | Dev server: Express API + Vite client (hot reload). |
-| `npm run build` | Production build. |
-| `npm run check` | TypeScript (`tsc`) typecheck. |
-| `npm run db:push` | Apply Drizzle schema to SQLite (safe for local dev). |
+| `npm run dev` | Start dev server |
+| `npm run build` | Production build |
+| `npm run check` | TypeScript typecheck |
+| `npm run db:push` | Apply Drizzle schema to SQLite |
 
 ---
 
-## Features (overview)
+## Features
 
-- **Alpaca paper trading** — account, positions, orders, market data (stocks, crypto, options data where enabled).
-- **Multiple strategies** — momentum, sentiment proxy, mean reversion, options-oriented signals.
-- **Reward / weighting** — strategy weights adjust from trade outcomes.
-- **Dashboard** — portfolio, positions, bot trades, market, signals, agent metrics, **Admin** (API keys).
+- Alpaca paper trading for stocks, crypto, and options-aware workflows
+- Multiple strategies: momentum, sentiment, mean reversion, options
+- Real news sentiment via Finnhub
+- Market regime detection with ATR/ADX context
+- Portfolio risk controls: Kelly sizing, sector caps, correlation checks, ATR exits
+- Drawdown circuit breaker with cooldown protection
+- Deferred liquidation sweep at next market open for after-hours option flatten cases
+- ML telemetry, feature snapshots, heuristic + logistic models, and shadow mode
+- Strategy x regime attribution analytics
+- Weight recommendation engine with Apply, Dismiss, and Apply All Eligible flows
+- Dashboard with portfolio, positions, signals, Agent Brain analytics, and admin controls
 
 ---
 
-## Project structure (high level)
+## Project Structure
 
-```
+```text
 trading-agent/
-├── client/src/          # React app (dashboard, TanStack Query)
-├── server/              # Express API, trading engine, Alpaca REST + WebSocket streams, SQLite
-├── shared/schema.ts     # Drizzle schema (SQLite tables + Zod types)
-├── data/                # Local SQLite file (default); only .gitkeep is tracked
-├── drizzle.config.ts    # Drizzle Kit → SQLite
-├── .env.example         # Template env (no secrets)
-└── README.md
+|-- client/src/           React dashboard
+|-- server/               Express API, trading engine, analytics, Alpaca integration
+|-- shared/schema.ts      Drizzle schema and shared types
+|-- data/                 Local SQLite database
+|-- drizzle.config.ts     Drizzle config
+|-- .env.example          Env template
+`-- README.md
 ```
 
 ---
 
-## API surface (selected)
+## Selected API Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/dashboard` | Aggregated dashboard payload |
 | GET | `/api/trades` | Bot trades |
-| GET | `/api/admin/alpaca-credentials` | Status only (masked key hint; no secrets) |
-| PUT | `/api/admin/alpaca-credentials` | Save Alpaca key + secret to DB |
-| DELETE | `/api/admin/alpaca-credentials` | Remove keys from DB (fall back to env) |
-| POST | `/api/engine/start` | Start engine |
-| POST | `/api/engine/stop` | Stop engine |
+| GET | `/api/signals` | Signal log for a Toronto calendar day |
+| GET | `/api/sentiment` | Batch sentiment snapshot |
+| GET | `/api/sentiment/:symbol` | Sentiment history for one symbol |
+| GET | `/api/circuit-breaker` | Current circuit breaker status |
+| GET | `/api/analytics/attribution` | Strategy x regime attribution report |
+| GET | `/api/analytics/recommendations` | Current-regime weight recommendations |
+| GET | `/api/admin/alpaca-credentials` | Masked Alpaca credential status |
+| PUT | `/api/admin/alpaca-credentials` | Save Alpaca credentials to SQLite |
+| DELETE | `/api/admin/alpaca-credentials` | Remove Alpaca credentials from SQLite |
+| POST | `/api/admin/ml/backfill` | Reconstruct historical feature snapshots |
+| POST | `/api/admin/ml/train` | Train logistic candidate model |
+| POST | `/api/admin/ml/promote` | Promote live ML model if gates pass |
+| POST | `/api/admin/circuit-breaker/trip` | Manual breaker trip |
+| POST | `/api/admin/circuit-breaker/reset` | Manual breaker reset |
+| POST | `/api/admin/weights/apply` | Apply one weight recommendation |
+| POST | `/api/admin/weights/dismiss` | Dismiss one recommendation |
+| POST | `/api/admin/weights/apply-all-eligible` | Apply all high-confidence recommendations |
 
-Admin routes are **unauthenticated** — intended for **local / trusted** use only.
+Admin routes are unauthenticated and intended only for local or otherwise trusted environments.
 
 ---
 
 ## Troubleshooting
 
-- **`Alpaca API credentials are not configured`** — Set `APCA_*` in `.env` or save keys in **Admin**, then restart (or save again from Admin to refresh).
-- **First run / empty DB** — Run `npm run db:push` before or after first `npm run dev` (Drizzle will create tables).
-- **Port in use** — Change `PORT` in `.env`.
-- **Windows bind errors** — Keep default `127.0.0.1` or set `HOST` explicitly.
+- `Alpaca API credentials are not configured`
+  Set `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` in `.env` or save them in Admin.
+
+- No real sentiment data
+  Set `FINNHUB_API_KEY`. Without it, sentiment behavior is much more limited.
+
+- `Port 127.0.0.1:5000 is already in use`
+  Another dev server is already running. Stop it before launching another `npm run dev`.
+
+- `406 connection limit exceeded` or `405 symbol limit exceeded`
+  Do not run multiple app instances with the same Alpaca credentials. This app already uses the stock + crypto stream pair.
+
+- First run / empty DB
+  Run `npm run db:push`.
+
+- Windows bind errors
+  Keep `HOST=127.0.0.1` or set `HOST` explicitly.
 
 ---
 
-## Tech stack
+## Tech Stack
 
-- **Frontend:** React 18, Tailwind, shadcn/ui, Recharts, TanStack Query, Wouter  
-- **Backend:** Express 5, TypeScript, Drizzle ORM + **better-sqlite3**  
-- **External:** Alpaca Market Data & Trading APIs (paper)
+- Frontend: React 18, Tailwind, shadcn/ui, Recharts, TanStack Query, Wouter
+- Backend: Express 5, TypeScript, Drizzle ORM, better-sqlite3
+- External APIs: Alpaca, Finnhub
 
 ---
 
-## Important notes
+## Important Notes
 
-- **Paper trading only** for the default Alpaca base URL in code — not live trading unless you change endpoints and keys deliberately.
-- **Not financial advice.** Educational / experimental.
-- **Security:** `.env` and the SQLite file are gitignored; do not commit them. For shared machines, prefer env vars and file permissions on `.env` / `data/`.
+- Paper trading only by default
+- Not financial advice
+- `.env` and SQLite files are gitignored for safety
+- If you save secrets in SQLite via the dashboard, protect the local machine and filesystem accordingly
 
 ---
 
