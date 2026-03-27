@@ -21,6 +21,14 @@ import {
 import { summarizeShadowEvaluations } from "./ml/shadow-evaluation";
 import { buildAttributionReport } from "./analytics/strategy-attribution";
 import {
+  buildDailyPnLSeries,
+  buildPerformanceSummary,
+  buildRollingWinRateSeries,
+  buildStrategyBreakdown,
+  buildTradeLogPage,
+  collectTradeDateKeys,
+} from "./analytics/performance";
+import {
   generateWeightRecommendations,
   normalizeCurrentRegime,
   normalizeWeights,
@@ -105,6 +113,21 @@ function parsePositiveIntQuery(value: unknown, fallback?: number): number | unde
   const parsed = parseInt(String(value), 10);
   if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
   return parsed;
+}
+
+function parseDaysQuery(value: unknown): number | "all" {
+  if (typeof value === "string" && value.trim().toLowerCase() === "all") return "all";
+  const parsed = parsePositiveIntQuery(value);
+  if (parsed === 30 || parsed === 90 || parsed === 365) return parsed;
+  return "all";
+}
+
+function parseSortDirection(value: unknown): "asc" | "desc" {
+  return value === "asc" ? "asc" : "desc";
+}
+
+function parseTradeSortBy(value: unknown): "entryTime" | "profitLoss" | "holdMinutes" {
+  return value === "profitLoss" || value === "holdMinutes" ? value : "entryTime";
 }
 
 function parseStrategyWeights(raw: string | null | undefined): Record<string, number> {
@@ -419,6 +442,134 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("[analytics/recommendations]", err);
       res.status(500).json({
         error: "Failed to build recommendations",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/performance/summary", async (_req, res) => {
+    try {
+      const closedTrades = await storage.getClosedTrades();
+      const summary = buildPerformanceSummary(closedTrades);
+      res.json(summary);
+    } catch (err) {
+      console.error("[analytics/performance/summary]", err);
+      res.status(500).json({
+        error: "Failed to build performance summary",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/performance/daily", async (req, res) => {
+    try {
+      const days = parseDaysQuery(req.query.days);
+      const closedTrades = await storage.getClosedTrades();
+      const daily = buildDailyPnLSeries(closedTrades, days);
+      res.json(daily);
+    } catch (err) {
+      console.error("[analytics/performance/daily]", err);
+      res.status(500).json({
+        error: "Failed to build daily performance",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/performance/winrate", async (req, res) => {
+    try {
+      const window = parsePositiveIntQuery(req.query.window, 10) ?? 10;
+      const closedTrades = await storage.getClosedTrades();
+      const series = buildRollingWinRateSeries(closedTrades, window);
+      res.json(series);
+    } catch (err) {
+      console.error("[analytics/performance/winrate]", err);
+      res.status(500).json({
+        error: "Failed to build win-rate series",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/performance/strategies", async (req, res) => {
+    try {
+      const days = parseDaysQuery(req.query.days);
+      const closedTrades = await storage.getClosedTrades();
+      const rows = buildStrategyBreakdown(closedTrades, days);
+      res.json(rows);
+    } catch (err) {
+      console.error("[analytics/performance/strategies]", err);
+      res.status(500).json({
+        error: "Failed to build strategy breakdown",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/performance/trades", async (req, res) => {
+    try {
+      const page = parsePositiveIntQuery(req.query.page, 1) ?? 1;
+      const limit = parsePositiveIntQuery(req.query.limit, 50) ?? 50;
+      const strategy =
+        typeof req.query.strategy === "string" && req.query.strategy.trim().length > 0
+          ? req.query.strategy.trim()
+          : null;
+      const outcome =
+        req.query.outcome === "win" || req.query.outcome === "loss" || req.query.outcome === "breakeven"
+          ? req.query.outcome
+          : null;
+      const symbol =
+        typeof req.query.symbol === "string" && req.query.symbol.trim().length > 0
+          ? req.query.symbol.trim()
+          : null;
+      const dateFrom =
+        typeof req.query.dateFrom === "string" && isValidCalendarDayParam(req.query.dateFrom)
+          ? req.query.dateFrom
+          : null;
+      const dateTo =
+        typeof req.query.dateTo === "string" && isValidCalendarDayParam(req.query.dateTo)
+          ? req.query.dateTo
+          : null;
+      const sortBy = parseTradeSortBy(req.query.sortBy);
+      const sortDir = parseSortDirection(req.query.sortDir);
+
+      const [closedTrades, shadowRows] = await Promise.all([
+        storage.getClosedTrades(),
+        storage.getRecentShadowEvaluations(2000),
+      ]);
+      const shadowByTradeId = new Map(
+        shadowRows
+          .filter((row) => row.tradeId != null)
+          .map((row) => [row.tradeId as number, row] as const),
+      );
+      const circuitDates = collectTradeDateKeys(closedTrades);
+      const circuitStates = await Promise.all(
+        circuitDates.map(async (date) => [date, await storage.getCircuitBreakerState(date)] as const),
+      );
+      const circuitBreakerByDate = new Map(circuitStates);
+
+      const payload = buildTradeLogPage({
+        trades: closedTrades,
+        filters: {
+          page,
+          limit,
+          strategy,
+          outcome,
+          symbol,
+          dateFrom,
+          dateTo,
+          sortBy,
+          sortDir,
+        },
+        circuitBreakerByDate,
+        shadowByTradeId,
+      });
+
+      res.json(payload);
+    } catch (err) {
+      console.error("[analytics/performance/trades]", err);
+      res.status(500).json({
+        error: "Failed to build trade log",
         message: (err as Error).message,
       });
     }

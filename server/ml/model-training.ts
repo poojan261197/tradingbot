@@ -181,6 +181,20 @@ interface ReconstructedTradeFeatures {
   quality: "high" | "medium" | "low";
 }
 
+interface HistoricalTradeGroupRange {
+  assetType: "stock" | "crypto";
+  symbol: string;
+  dailyStart: string;
+  intradayStart: string;
+  end: string;
+}
+
+interface BackfillCacheContext {
+  groupedRanges: Map<string, HistoricalTradeGroupRange>;
+  dailyBars: Map<string, alpaca.StockBar[]>;
+  intradayBars: Map<string, alpaca.StockBar[]>;
+}
+
 interface LogisticNormalizationStats {
   mean: number;
   stdDev: number;
@@ -234,7 +248,7 @@ const ML_READY_TRADE_TARGET = clampInt(process.env.ML_TRAINING_TARGET_TRADES, 10
 const RECENT_RATE_LOOKBACK_DAYS = 14;
 const LOW_VARIANCE_STDDEV_THRESHOLD = 0.03;
 const HIGH_CORRELATION_THRESHOLD = 0.9;
-const BACKFILL_DELAY_MS = 200;
+const BACKFILL_DELAY_MS = clampInt(process.env.BACKFILL_DELAY_MS, 750, 0, 60_000);
 const DAILY_HISTORY_BUFFER_DAYS = 70;
 const INTRADAY_HISTORY_BUFFER_DAYS = 2;
 const TRAIN_TEST_SPLIT = 0.8;
@@ -480,13 +494,15 @@ export async function backfillTradeFeatures(opts: {
     eligible = eligible.slice(0, opts.limit);
   }
 
+  const backfillCache = buildBackfillCacheContext(eligible);
+
   const results: BackfillResult[] = [];
   const qualityBreakdown = { high: 0, medium: 0, low: 0 };
   const failureReasons: Record<string, number> = {};
 
   for (let index = 0; index < eligible.length; index++) {
     const trade = eligible[index]!;
-    const result = await reconstructTradeForBackfill(trade);
+    const result = await reconstructTradeForBackfill(trade, backfillCache);
     results.push(result.report);
 
     if (result.report.reconstructable && result.report.expectedQuality) {
@@ -871,6 +887,7 @@ function parseStoredTrainingReport(latestModel?: MlModelRow | null): MlTrainingR
 
 async function reconstructTradeForBackfill(
   trade: Trade,
+  cache: BackfillCacheContext,
 ): Promise<{ report: BackfillResult; reconstructed?: ReconstructedTradeFeatures }> {
   const assetType = resolveAssetType(trade);
   const entryTime = trade.timestamp?.trim();
@@ -904,21 +921,13 @@ async function reconstructTradeForBackfill(
 
   try {
     const entryDate = new Date(entryTime);
-    const dailyStart = new Date(entryDate.getTime() - DAILY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000).toISOString();
-    const intradayStart = new Date(entryDate.getTime() - INTRADAY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000).toISOString();
-    const [dailyBars, intradayBars] =
-      assetType === "crypto"
-        ? await Promise.all([
-            alpaca.getCryptoBarsRange([underlyingSymbol], "1Day", dailyStart, entryTime),
-            alpaca.getCryptoBarsRange([underlyingSymbol], "5Min", intradayStart, entryTime),
-          ])
-        : await Promise.all([
-            alpaca.getStockBarsRange([underlyingSymbol], "1Day", dailyStart, entryTime),
-            alpaca.getStockBarsRange([underlyingSymbol], "5Min", intradayStart, entryTime),
-          ]);
-
-    const dailySeries = dailyBars.get(underlyingSymbol) ?? [];
-    const intradaySeries = intradayBars.get(underlyingSymbol) ?? [];
+    const { dailySeries, intradaySeries } = await getHistoricalSeriesForTrade(
+      cache,
+      assetType,
+      underlyingSymbol,
+      entryDate,
+      entryTime,
+    );
 
     if (dailySeries.length === 0 && intradaySeries.length === 0) {
       return { report: { ...baseResult, failureReason: "SYMBOL_NOT_IN_ALPACA" } };
@@ -1017,6 +1026,156 @@ function resolveAssetType(trade: Trade): "stock" | "crypto" | "option" {
   if (trade.type === "option") return "option";
   if (trade.type === "crypto" || trade.symbol.includes("/")) return "crypto";
   return "stock";
+}
+
+function resolveUnderlyingSymbolForTrade(trade: Trade): string | null {
+  if (trade.type === "option") {
+    return parseOCCSymbol(trade.symbol)?.underlying ?? null;
+  }
+  return trade.symbol?.trim() || null;
+}
+
+function buildBackfillCacheContext(trades: Trade[]): BackfillCacheContext {
+  const groupedRanges = new Map<string, HistoricalTradeGroupRange>();
+
+  for (const trade of trades) {
+    const assetType = resolveAssetType(trade);
+    if (assetType === "option") {
+      const underlying = resolveUnderlyingSymbolForTrade(trade);
+      if (!underlying) continue;
+      updateGroupedRange(groupedRanges, {
+        assetType: "stock",
+        symbol: underlying,
+        entryTime: trade.timestamp,
+      });
+      continue;
+    }
+
+    const symbol = resolveUnderlyingSymbolForTrade(trade);
+    if (!symbol) continue;
+    updateGroupedRange(groupedRanges, {
+      assetType,
+      symbol,
+      entryTime: trade.timestamp,
+    });
+  }
+
+  return {
+    groupedRanges,
+    dailyBars: new Map(),
+    intradayBars: new Map(),
+  };
+}
+
+function updateGroupedRange(
+  groupedRanges: Map<string, HistoricalTradeGroupRange>,
+  params: { assetType: "stock" | "crypto"; symbol: string; entryTime: string },
+): void {
+  const entryDate = new Date(params.entryTime);
+  if (!Number.isFinite(entryDate.getTime())) return;
+  const key = `${params.assetType}:${params.symbol}`;
+  const dailyStart = new Date(
+    entryDate.getTime() - DAILY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString();
+  const intradayStart = new Date(
+    entryDate.getTime() - INTRADAY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString();
+  const existing = groupedRanges.get(key);
+
+  if (!existing) {
+    groupedRanges.set(key, {
+      assetType: params.assetType,
+      symbol: params.symbol,
+      dailyStart,
+      intradayStart,
+      end: params.entryTime,
+    });
+    return;
+  }
+
+  if (dailyStart < existing.dailyStart) existing.dailyStart = dailyStart;
+  if (intradayStart < existing.intradayStart) existing.intradayStart = intradayStart;
+  if (params.entryTime > existing.end) existing.end = params.entryTime;
+}
+
+async function getHistoricalSeriesForTrade(
+  cache: BackfillCacheContext,
+  assetType: "stock" | "crypto" | "option",
+  underlyingSymbol: string,
+  entryDate: Date,
+  entryTime: string,
+): Promise<{ dailySeries: alpaca.StockBar[]; intradaySeries: alpaca.StockBar[] }> {
+  const normalizedAssetType = assetType === "option" ? "stock" : assetType;
+  const key = `${normalizedAssetType}:${underlyingSymbol}`;
+  const cachedDaily = cache.dailyBars.get(key);
+  const cachedIntraday = cache.intradayBars.get(key);
+
+  if (!cachedDaily || !cachedIntraday) {
+    const groupedRange = cache.groupedRanges.get(key) ?? {
+      assetType: normalizedAssetType,
+      symbol: underlyingSymbol,
+      dailyStart: new Date(entryDate.getTime() - DAILY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+      intradayStart: new Date(entryDate.getTime() - INTRADAY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+      end: entryTime,
+    };
+    const [fullDaily, fullIntraday] =
+      normalizedAssetType === "crypto"
+        ? await fetchCryptoGroupedBars(groupedRange)
+        : await fetchStockGroupedBars(groupedRange);
+    cache.dailyBars.set(key, fullDaily);
+    cache.intradayBars.set(key, fullIntraday);
+  }
+
+  const fullDailySeries = cache.dailyBars.get(key) ?? [];
+  const fullIntradaySeries = cache.intradayBars.get(key) ?? [];
+  const entryMs = entryDate.getTime();
+
+  return {
+    dailySeries: fullDailySeries.filter((bar) => new Date(bar.t).getTime() <= entryMs),
+    intradaySeries: fullIntradaySeries.filter((bar) => new Date(bar.t).getTime() <= entryMs),
+  };
+}
+
+async function fetchStockGroupedBars(
+  groupedRange: HistoricalTradeGroupRange,
+): Promise<[alpaca.StockBar[], alpaca.StockBar[]]> {
+  const dailyBars = await alpaca.getStockBarsRange(
+    [groupedRange.symbol],
+    "1Day",
+    groupedRange.dailyStart,
+    groupedRange.end,
+  );
+  const intradayBars = await alpaca.getStockBarsRange(
+    [groupedRange.symbol],
+    "5Min",
+    groupedRange.intradayStart,
+    groupedRange.end,
+  );
+  return [
+    dailyBars.get(groupedRange.symbol) ?? [],
+    intradayBars.get(groupedRange.symbol) ?? [],
+  ];
+}
+
+async function fetchCryptoGroupedBars(
+  groupedRange: HistoricalTradeGroupRange,
+): Promise<[alpaca.StockBar[], alpaca.StockBar[]]> {
+  const dailyBars = await alpaca.getCryptoBarsRange(
+    [groupedRange.symbol],
+    "1Day",
+    groupedRange.dailyStart,
+    groupedRange.end,
+  );
+  const intradayBars = await alpaca.getCryptoBarsRange(
+    [groupedRange.symbol],
+    "5Min",
+    groupedRange.intradayStart,
+    groupedRange.end,
+  );
+  return [
+    dailyBars.get(groupedRange.symbol) ?? [],
+    intradayBars.get(groupedRange.symbol) ?? [],
+  ];
 }
 
 function normalizeStrategy(strategy: string | null | undefined): SupportedStrategy | null {

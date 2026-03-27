@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { TopNav } from "@/components/top-nav";
 import { toast } from "@/hooks/use-toast";
 import { PerplexityAttribution } from "@/components/PerplexityAttribution";
 import {
@@ -1021,39 +1022,17 @@ export default function Dashboard() {
 
   return (
     <div className="min-h-screen bg-background">
-      {/* Header */}
-      <header className="sticky top-0 z-50 border-b border-border/50 bg-background/95 backdrop-blur-sm">
-        <div className="flex items-center justify-between px-4 py-3 max-w-[1600px] mx-auto">
-          <div className="flex items-center gap-3">
-            <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-label="TradeBot AI Logo">
-              <rect x="2" y="2" width="28" height="28" rx="6" stroke="currentColor" strokeWidth="2" className="text-primary" />
-              <path d="M8 22L12 14L18 18L24 8" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="text-primary" />
-              <circle cx="24" cy="8" r="2.5" fill="currentColor" className="text-primary" />
-            </svg>
-            <div>
-              <h1 className="text-sm font-semibold tracking-tight">TradeBot AI</h1>
-              <p className="text-[11px] text-muted-foreground">Alpaca Paper Trading</p>
-            </div>
-          </div>
-          <div className="flex items-center gap-3">
-            <Button variant="outline" size="sm" className="h-8 text-xs gap-1.5" asChild>
-              <a href="#/charts" target="_blank" rel="noopener noreferrer">
-                <BarChart3 className="h-3.5 w-3.5" />
-                Candle charts
-              </a>
-            </Button>
-            <div className="flex items-center gap-1.5">
-              <CircleDot className={`h-2.5 w-2.5 ${isMarketOpen ? "text-green-500 animate-pulse-dot" : "text-amber-500"}`} />
-              <span className="text-xs text-muted-foreground">
-                {isMarketOpen ? "Market Open" : "Market Closed"}
-              </span>
-            </div>
-            <Badge variant="outline" className="text-[10px] font-mono py-0.5 border-green-500/30 text-green-500">
-              LIVE PAPER
-            </Badge>
-          </div>
+      <TopNav title="TradeBot AI" subtitle="Alpaca Paper Trading">
+        <div className="flex items-center gap-1.5">
+          <CircleDot className={`h-2.5 w-2.5 ${isMarketOpen ? "text-green-500 animate-pulse-dot" : "text-amber-500"}`} />
+          <span className="text-xs text-muted-foreground">
+            {isMarketOpen ? "Market Open" : "Market Closed"}
+          </span>
         </div>
-      </header>
+        <Badge variant="outline" className="text-[10px] font-mono py-0.5 border-green-500/30 text-green-500">
+          LIVE PAPER
+        </Badge>
+      </TopNav>
 
       <main className="max-w-[1600px] mx-auto p-4 space-y-4">
         {/* KPI Row */}

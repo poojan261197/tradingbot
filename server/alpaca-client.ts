@@ -63,17 +63,60 @@ function authHeaders(): Record<string, string> {
   };
 }
 
+const ALPACA_RETRY_MAX_ATTEMPTS = clampInt(process.env.ALPACA_RETRY_MAX_ATTEMPTS, 5, 0, 10);
+const ALPACA_RETRY_BASE_MS = clampInt(process.env.ALPACA_RETRY_BASE_MS, 1000, 100, 60_000);
+const ALPACA_RETRY_MAX_MS = clampInt(process.env.ALPACA_RETRY_MAX_MS, 10_000, 500, 120_000);
+
 async function alpacaFetch(url: string, options: RequestInit = {}): Promise<any> {
-  const res = await fetch(url, {
-    ...options,
-    headers: { ...authHeaders(), ...((options.headers as Record<string, string>) || {}) },
-  });
-  if (!res.ok) {
+  let attempt = 0;
+
+  while (true) {
+    const res = await fetch(url, {
+      ...options,
+      headers: { ...authHeaders(), ...((options.headers as Record<string, string>) || {}) },
+    });
+
+    if (res.ok) {
+      return res.json();
+    }
+
     const body = await res.text();
+    const shouldRetry =
+      (res.status === 429 || res.status >= 500) && attempt < ALPACA_RETRY_MAX_ATTEMPTS;
+
+    if (shouldRetry) {
+      const retryDelayMs = resolveRetryDelayMs(res.headers.get("retry-after"), attempt);
+      console.warn(
+        `[alpaca] ${res.status} for ${url}. Retry ${attempt + 1}/${ALPACA_RETRY_MAX_ATTEMPTS} in ${retryDelayMs}ms`,
+      );
+      await sleep(retryDelayMs);
+      attempt += 1;
+      continue;
+    }
+
     console.error(`Alpaca API error ${res.status}: ${body}`);
     throw new Error(`Alpaca API error ${res.status}: ${body}`);
   }
-  return res.json();
+}
+
+function resolveRetryDelayMs(retryAfterHeader: string | null, attempt: number): number {
+  const retryAfterSeconds = Number(retryAfterHeader ?? "");
+  if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+    return Math.min(ALPACA_RETRY_MAX_MS, Math.round(retryAfterSeconds * 1000));
+  }
+  const exponentialBackoff = ALPACA_RETRY_BASE_MS * Math.pow(2, attempt);
+  const jitter = Math.floor(Math.random() * 250);
+  return Math.min(ALPACA_RETRY_MAX_MS, exponentialBackoff + jitter);
+}
+
+function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const parsed = parseInt(raw ?? "", 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // ============================================================
