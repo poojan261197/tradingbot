@@ -105,6 +105,27 @@ interface DashboardData {
     kellyRecommendedMaxPositionPct: number;
     kellyEnoughHistory: boolean;
   };
+  circuitBreaker: {
+    id: number;
+    date: string;
+    status: "active" | "tripped" | "cooldown";
+    tripReason: "daily_loss" | "consecutive_losses" | "manual" | null;
+    tripTime: string | null;
+    resumeTime: string | null;
+    dailyStartEquity: number | null;
+    currentEquity: number | null;
+    dailyLossPct: number | null;
+    consecutiveLosses: number;
+    tradesBlockedToday: number;
+    updatedAt: string;
+    displayReason: string;
+    config: {
+      dailyLossPct: number;
+      consecutiveLosses: number;
+      cooldownMinutes: number;
+      enabled: boolean;
+    };
+  };
   mlSummary: {
     model: string;
     generatedAt: string;
@@ -358,6 +379,59 @@ interface BotTradeRecord {
   closedAt: string | null;
 }
 
+interface AttributionBucket {
+  strategy: string;
+  regime: "trending" | "ranging" | "volatile" | "unknown";
+  tradeCount: number;
+  winRate: number;
+  avgProfitLoss: number;
+  avgHoldMinutes: number;
+  totalProfitLoss: number;
+  expectancy: number;
+}
+
+interface AttributionInsight {
+  type: "strong_edge" | "weak_edge" | "regime_mismatch" | "insufficient_data";
+  strategy: string;
+  regime: string;
+  message: string;
+}
+
+interface AttributionReport {
+  generatedAt: string;
+  totalTrades: number;
+  buckets: AttributionBucket[];
+  insights: AttributionInsight[];
+  filters: {
+    days: number | null;
+    strategy: string | null;
+    minTrades: number;
+  };
+}
+
+interface WeightRecommendation {
+  strategy: string;
+  currentWeight: number;
+  recommendedWeight: number;
+  delta: number;
+  reason: string;
+  winRateInRegime: number;
+  sampleSize: number;
+  confidence: "high" | "medium" | "low";
+  regime: string;
+  autoApplyEligible: boolean;
+  recommendationId: string;
+}
+
+interface RecommendationSet {
+  generatedAt: string;
+  currentRegime: string;
+  recommendations: WeightRecommendation[];
+  hasAutoApplyEligible: boolean;
+  projectedWeights: Record<string, number>;
+  sourceDays: number;
+}
+
 function formatCurrency(value: number): string {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
@@ -395,6 +469,37 @@ function formatDaysEstimate(value: number | null): string {
   if (value === 0) return "Ready now";
   if (value < 1) return "<1 day";
   return `${value.toFixed(1)} days`;
+}
+
+function formatHoldMinutes(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "—";
+  if (value >= 60) {
+    return `${(value / 60).toFixed(1)}h`;
+  }
+  return `${value.toFixed(0)}m`;
+}
+
+function formatMinutesUntil(ts: string | null): string {
+  if (!ts) return "—";
+  const diffMs = new Date(ts).getTime() - Date.now();
+  if (!Number.isFinite(diffMs)) return "—";
+  if (diffMs <= 0) return "Ready now";
+  return `${Math.ceil(diffMs / 60000)} min`;
+}
+
+function getCircuitBreakerTone(circuitBreaker: DashboardData["circuitBreaker"]): string {
+  if (circuitBreaker.status !== "active") return "border-red-500/40 bg-red-500/10";
+  const dailyRatio =
+    circuitBreaker.config.dailyLossPct > 0
+      ? Math.abs(circuitBreaker.dailyLossPct ?? 0) / circuitBreaker.config.dailyLossPct
+      : 0;
+  const lossRatio =
+    circuitBreaker.config.consecutiveLosses > 0
+      ? circuitBreaker.consecutiveLosses / circuitBreaker.config.consecutiveLosses
+      : 0;
+  return Math.max(dailyRatio, lossRatio) >= 0.66
+    ? "border-amber-500/40 bg-amber-500/10"
+    : "border-green-500/40 bg-green-500/10";
 }
 
 function formatTime(ts: string): string {
@@ -479,6 +584,39 @@ function getSignalStatusLabel(status: DashboardData["signals"][number]["status"]
   return "Candidate";
 }
 
+function getAttributionCellClass(winRate: number | null, tradeCount: number): string {
+  if (tradeCount < 5 || winRate == null) {
+    return "border-border/50 bg-muted/20 text-muted-foreground";
+  }
+  if (winRate > 0.6) {
+    return "border-green-500/30 bg-green-500/10 text-green-500";
+  }
+  if (winRate < 0.45) {
+    return "border-red-500/30 bg-red-500/10 text-red-500";
+  }
+  return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+}
+
+function formatAttributionRegime(regime: AttributionBucket["regime"]): string {
+  if (regime === "volatile") return "Volatile";
+  if (regime === "ranging") return "Ranging";
+  if (regime === "trending") return "Trending";
+  return "Unknown";
+}
+
+function getInsightBadgeClass(type: AttributionInsight["type"]): string {
+  if (type === "strong_edge") return "border-green-500/30 bg-green-500/10 text-green-500";
+  if (type === "weak_edge") return "border-red-500/30 bg-red-500/10 text-red-500";
+  if (type === "regime_mismatch") return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  return "border-border/50 bg-muted/20 text-muted-foreground";
+}
+
+function getRecommendationConfidenceClass(confidence: WeightRecommendation["confidence"]): string {
+  if (confidence === "high") return "border-green-500/30 bg-green-500/10 text-green-500";
+  if (confidence === "medium") return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  return "border-border/50 bg-muted/20 text-muted-foreground";
+}
+
 function KpiCard({ title, value, subtitle, icon: Icon, trend }: {
   title: string;
   value: string;
@@ -512,7 +650,9 @@ export default function Dashboard() {
   const queryClient = useQueryClient();
   const [apiKeyId, setApiKeyId] = useState("");
   const [apiSecretKey, setApiSecretKey] = useState("");
+  const [activeTab, setActiveTab] = useState("positions");
   const [signalsTradesDay, setSignalsTradesDay] = useState(() => torontoTodayYmd());
+  const [attributionDays, setAttributionDays] = useState<30 | 90 | 0>(30);
   const [mlBackfillReport, setMlBackfillReport] = useState<MlBackfillReport | null>(null);
 
   const { data, isLoading } = useQuery<DashboardData>({
@@ -542,6 +682,35 @@ export default function Dashboard() {
       const res = await apiRequest("GET", "/api/admin/alpaca-credentials");
       return res.json();
     },
+  });
+
+  const { data: attributionReport, isFetching: attributionLoading } = useQuery<AttributionReport>({
+    queryKey: ["/api/analytics/attribution", attributionDays],
+    queryFn: async () => {
+      const params = new URLSearchParams({
+        minTrades: "1",
+      });
+      if (attributionDays > 0) {
+        params.set("days", String(attributionDays));
+      }
+      const res = await apiRequest("GET", `/api/analytics/attribution?${params.toString()}`);
+      return res.json();
+    },
+    enabled: activeTab === "agent",
+    refetchInterval: activeTab === "agent" ? 60_000 : false,
+  });
+
+  const { data: recommendationSet, isFetching: recommendationLoading } = useQuery<RecommendationSet>({
+    queryKey: ["/api/analytics/recommendations", attributionDays],
+    queryFn: async () => {
+      const params = new URLSearchParams({
+        days: String(attributionDays === 0 ? 90 : attributionDays),
+      });
+      const res = await apiRequest("GET", `/api/analytics/recommendations?${params.toString()}`);
+      return res.json();
+    },
+    enabled: activeTab === "agent",
+    refetchInterval: activeTab === "agent" ? 60_000 : false,
   });
 
   const saveAlpacaCreds = useMutation({
@@ -655,6 +824,112 @@ export default function Dashboard() {
     },
   });
 
+  const tripCircuitBreaker = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/circuit-breaker/trip", {
+        reason: "Manual trip from dashboard",
+      });
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      toast({ title: "Circuit breaker tripped", description: "Trading has been paused and positions are flattening." });
+    },
+    onError: (e: Error) => {
+      toast({ title: "Trip failed", description: e.message, variant: "destructive" });
+    },
+  });
+
+  const resetCircuitBreaker = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/circuit-breaker/reset", {});
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      toast({ title: "Circuit breaker reset", description: "Trading is active again." });
+    },
+    onError: (e: Error) => {
+      toast({ title: "Reset failed", description: e.message, variant: "destructive" });
+    },
+  });
+
+  const applyWeightRecommendation = useMutation({
+    mutationFn: async (recommendation: WeightRecommendation) => {
+      const res = await apiRequest("POST", "/api/admin/weights/apply", {
+        strategy: recommendation.strategy,
+        recommendedWeight: recommendation.recommendedWeight,
+        recommendationId: recommendation.recommendationId,
+        days: attributionDays === 0 ? 90 : attributionDays,
+      });
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/analytics/recommendations"] });
+      toast({
+        title: "Weight applied",
+        description: "Strategy weights were updated and normalized.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Apply failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const dismissWeightRecommendation = useMutation({
+    mutationFn: async (recommendation: WeightRecommendation) => {
+      const res = await apiRequest("POST", "/api/admin/weights/dismiss", {
+        strategy: recommendation.strategy,
+        recommendationId: recommendation.recommendationId,
+        days: attributionDays === 0 ? 90 : attributionDays,
+      });
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/analytics/recommendations"] });
+      toast({
+        title: "Recommendation dismissed",
+        description: "It will stay suppressed for the next 24 hours.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Dismiss failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const applyAllEligibleRecommendations = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/admin/weights/apply-all-eligible", {
+        days: attributionDays === 0 ? 90 : attributionDays,
+      });
+      return res.json();
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/analytics/recommendations"] });
+      toast({
+        title: "Eligible weights applied",
+        description: "High-confidence recommendations were applied together.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Apply all failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
   if (isLoading || !data) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
@@ -672,6 +947,7 @@ export default function Dashboard() {
     agentReward,
     positions,
     riskSummary,
+    circuitBreaker,
     mlSummary,
     mlTrainingReport,
     shadowSummary,
@@ -703,6 +979,36 @@ export default function Dashboard() {
   }));
 
   const recentSignals = signals.slice(0, 200);
+  const attributionStrategies = Array.from(
+    new Set((attributionReport?.buckets ?? []).map((bucket) => bucket.strategy)),
+  ).sort((a, b) => {
+    const aLabel = STRATEGY_LABELS[a] ?? a;
+    const bLabel = STRATEGY_LABELS[b] ?? b;
+    return aLabel.localeCompare(bLabel);
+  });
+  const attributionRegimes: AttributionBucket["regime"][] = ["trending", "ranging", "volatile"];
+  const attributionBucketMap = new Map(
+    (attributionReport?.buckets ?? []).map((bucket) => [`${bucket.strategy}:${bucket.regime}`, bucket] as const),
+  );
+  const attributionOverallByStrategy = new Map(
+    attributionStrategies.map((strategy) => {
+      const strategyBuckets = (attributionReport?.buckets ?? []).filter((bucket) => bucket.strategy === strategy);
+      const tradeCount = strategyBuckets.reduce((sum, bucket) => sum + bucket.tradeCount, 0);
+      const totalProfitLoss = strategyBuckets.reduce((sum, bucket) => sum + bucket.totalProfitLoss, 0);
+      const weightedHold = strategyBuckets.reduce((sum, bucket) => sum + bucket.avgHoldMinutes * bucket.tradeCount, 0);
+      const winsEstimate = strategyBuckets.reduce((sum, bucket) => sum + bucket.winRate * bucket.tradeCount, 0);
+      const winRate = tradeCount > 0 ? winsEstimate / tradeCount : null;
+      return [strategy, {
+        tradeCount,
+        winRate,
+        totalProfitLoss,
+        avgHoldMinutes: tradeCount > 0 ? weightedHold / tradeCount : 0,
+      }] as const;
+    }),
+  );
+  const attributionUnknownTrades = (attributionReport?.buckets ?? [])
+    .filter((bucket) => bucket.regime === "unknown")
+    .reduce((sum, bucket) => sum + bucket.tradeCount, 0);
   const dailyPnl = portfolio.dailyPnl;
   const dailyPnlPct = accountData && accountData.lastEquity > 0
     ? (dailyPnl / accountData.lastEquity) * 100
@@ -889,8 +1195,82 @@ export default function Dashboard() {
           </Card>
         </div>
 
+        <Card className={`border-border/50 ${getCircuitBreakerTone(circuitBreaker)}`} data-testid="circuit-breaker-card">
+          <CardHeader className="py-3 px-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <CardTitle className="text-sm font-medium">Circuit Breaker</CardTitle>
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  {circuitBreaker.status === "active" ? "Trading allowed" : circuitBreaker.displayReason}
+                </p>
+              </div>
+              <Badge
+                variant="outline"
+                className={
+                  circuitBreaker.status === "active"
+                    ? "border-green-500/30 text-green-500"
+                    : "border-red-500/30 text-red-500"
+                }
+              >
+                {circuitBreaker.status.toUpperCase()}
+              </Badge>
+            </div>
+          </CardHeader>
+          <CardContent className="px-4 pb-4 pt-0">
+            <div className="grid gap-3 md:grid-cols-3">
+              <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                <p className="text-foreground">
+                  Daily P&amp;L: {formatRatioPctCompact(circuitBreaker.dailyLossPct)}
+                  {" / "}
+                  -{(circuitBreaker.config.dailyLossPct * 100).toFixed(1)}% limit
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  Start equity {circuitBreaker.dailyStartEquity == null ? "—" : formatCurrency(circuitBreaker.dailyStartEquity)}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                <p className="text-foreground">
+                  Consecutive losses: {circuitBreaker.consecutiveLosses} / {circuitBreaker.config.consecutiveLosses}
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  Trades blocked today: {circuitBreaker.tradesBlockedToday}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
+                <p className="text-foreground">
+                  Resume: {circuitBreaker.resumeTime ? formatTime(circuitBreaker.resumeTime) : "Active now"}
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  {circuitBreaker.resumeTime ? `In ${formatMinutesUntil(circuitBreaker.resumeTime)}` : "No cooldown pending"}
+                </p>
+              </div>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={tripCircuitBreaker.isPending || circuitBreaker.status !== "active"}
+                onClick={() => tripCircuitBreaker.mutate()}
+              >
+                {tripCircuitBreaker.isPending ? "Tripping…" : "Trip Manually"}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={resetCircuitBreaker.isPending}
+                onClick={() => resetCircuitBreaker.mutate()}
+              >
+                {resetCircuitBreaker.isPending ? "Resetting…" : "Reset"}
+              </Button>
+              <span className="text-[10px] text-muted-foreground">
+                Auto-resume after {circuitBreaker.config.cooldownMinutes} minutes unless reset manually.
+              </span>
+            </div>
+          </CardContent>
+        </Card>
+
         {/* Tabs */}
-        <Tabs defaultValue="positions" className="w-full">
+        <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
           <div className="flex flex-wrap items-center gap-3 mb-3 px-1">
             <Label htmlFor="signals-trades-day" className="text-xs text-muted-foreground whitespace-nowrap shrink-0">
               Signals &amp; trades day
@@ -2025,6 +2405,281 @@ export default function Dashboard() {
                     <div className="flex items-center gap-1.5"><div className="w-2 h-2 rounded-full bg-blue-500" /><span className="text-[11px] text-muted-foreground">Weight</span></div>
                     <div className="flex items-center gap-1.5"><div className="w-2 h-2 rounded-full bg-green-500" /><span className="text-[11px] text-muted-foreground">Performance</span></div>
                   </div>
+                </CardContent>
+              </Card>
+            </div>
+
+            <div className="mt-4 space-y-4">
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                    <div>
+                      <CardTitle className="text-sm font-medium">Strategy × Regime Attribution</CardTitle>
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        Closed-trade performance by strategy and entry regime.
+                        {attributionReport?.filters.days
+                          ? ` Last ${attributionReport.filters.days} days.`
+                          : " All available closed trades."}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {[30, 90, 0].map((days) => (
+                        <Button
+                          key={days}
+                          size="sm"
+                          variant={attributionDays === days ? "default" : "outline"}
+                          className="h-7 text-[11px]"
+                          onClick={() => setAttributionDays(days as 30 | 90 | 0)}
+                        >
+                          {days === 0 ? "All" : `${days}d`}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent className="p-4 pt-0">
+                  {attributionLoading && !attributionReport ? (
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-6 text-sm text-muted-foreground">
+                      Building attribution report…
+                    </div>
+                  ) : !attributionReport || attributionStrategies.length === 0 ? (
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-6 text-sm text-muted-foreground">
+                      No closed trades match the current attribution filter yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs">
+                          <thead>
+                            <tr className="border-b border-border/50">
+                              <th className="p-3 text-left font-medium text-muted-foreground">Strategy</th>
+                              {attributionRegimes.map((regime) => (
+                                <th key={regime} className="p-3 text-left font-medium text-muted-foreground">
+                                  {formatAttributionRegime(regime)}
+                                </th>
+                              ))}
+                              <th className="p-3 text-left font-medium text-muted-foreground">All</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {attributionStrategies.map((strategy) => {
+                              const overall = attributionOverallByStrategy.get(strategy);
+                              return (
+                                <tr key={strategy} className="border-b border-border/30">
+                                  <td className="p-3">
+                                    <div className="flex items-center gap-2">
+                                      <div
+                                        className="h-2.5 w-2.5 rounded-full"
+                                        style={{ backgroundColor: STRATEGY_COLORS[strategy] || "#6b7280" }}
+                                      />
+                                      <span className="font-medium">{STRATEGY_LABELS[strategy] ?? strategy}</span>
+                                    </div>
+                                  </td>
+                                  {attributionRegimes.map((regime) => {
+                                    const bucket = attributionBucketMap.get(`${strategy}:${regime}`);
+                                    const tradeCount = bucket?.tradeCount ?? 0;
+                                    const winRate = bucket?.winRate ?? null;
+                                    return (
+                                      <td key={`${strategy}-${regime}`} className="p-3">
+                                        <div className={`rounded-lg border px-3 py-2 ${getAttributionCellClass(winRate, tradeCount)}`}>
+                                          <div className="text-sm font-semibold tabular-nums">
+                                            {tradeCount === 0 || winRate == null ? "—" : formatRatioPctCompact(winRate)}
+                                          </div>
+                                          <div className="mt-1 text-[10px] opacity-80">
+                                            n={tradeCount}
+                                            {bucket && bucket.tradeCount > 0 ? ` · ${formatCurrency(bucket.avgProfitLoss)}` : ""}
+                                          </div>
+                                        </div>
+                                      </td>
+                                    );
+                                  })}
+                                  <td className="p-3">
+                                    <div className={`rounded-lg border px-3 py-2 ${getAttributionCellClass(overall?.winRate ?? null, overall?.tradeCount ?? 0)}`}>
+                                      <div className="text-sm font-semibold tabular-nums">
+                                        {overall?.tradeCount ? formatRatioPctCompact(overall.winRate) : "—"}
+                                      </div>
+                                      <div className="mt-1 text-[10px] opacity-80">
+                                        n={overall?.tradeCount ?? 0}
+                                        {overall?.tradeCount ? ` · ${formatCurrency(overall.totalProfitLoss)}` : ""}
+                                      </div>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      <div className="grid gap-3 lg:grid-cols-3">
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3 text-[11px]">
+                          <p className="text-muted-foreground">Trades analyzed</p>
+                          <p className="mt-1 text-lg font-semibold tabular-nums">{attributionReport.totalTrades}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3 text-[11px]">
+                          <p className="text-muted-foreground">Unknown regime trades</p>
+                          <p className="mt-1 text-lg font-semibold tabular-nums">{attributionUnknownTrades}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3 text-[11px]">
+                          <p className="text-muted-foreground">Generated</p>
+                          <p className="mt-1 text-sm font-medium">{formatTorontoDateTime(attributionReport.generatedAt)}</p>
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-border/50 bg-muted/10 p-4">
+                        <div className="flex items-center justify-between gap-3">
+                          <h4 className="text-xs font-medium text-muted-foreground">Insights</h4>
+                          <span className="text-[10px] text-muted-foreground">
+                            Cells with fewer than 5 trades are muted.
+                          </span>
+                        </div>
+                        {attributionReport.insights.length === 0 ? (
+                          <p className="mt-3 text-[11px] text-muted-foreground">
+                            No strong attribution signals yet. More closed trades will sharpen these comparisons.
+                          </p>
+                        ) : (
+                          <div className="mt-3 space-y-2">
+                            {attributionReport.insights.map((insight, index) => (
+                              <div
+                                key={`${insight.type}-${insight.strategy}-${insight.regime}-${index}`}
+                                className="flex items-start gap-2 rounded-lg border border-border/40 bg-background/50 px-3 py-2"
+                              >
+                                <Badge variant="outline" className={`mt-0.5 text-[10px] ${getInsightBadgeClass(insight.type)}`}>
+                                  {insight.type.replace("_", " ")}
+                                </Badge>
+                                <span className="text-[11px] text-foreground">{insight.message}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs">
+                          <thead>
+                            <tr className="border-b border-border/50">
+                              <th className="p-3 text-left font-medium text-muted-foreground">Bucket</th>
+                              <th className="p-3 text-right font-medium text-muted-foreground">Trades</th>
+                              <th className="p-3 text-right font-medium text-muted-foreground">Avg P&amp;L</th>
+                              <th className="p-3 text-right font-medium text-muted-foreground">Expectancy</th>
+                              <th className="p-3 text-right font-medium text-muted-foreground">Avg Hold</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {attributionReport.buckets.map((bucket) => (
+                              <tr key={`${bucket.strategy}-${bucket.regime}`} className="border-b border-border/30">
+                                <td className="p-3">
+                                  <span className="font-medium">{STRATEGY_LABELS[bucket.strategy] ?? bucket.strategy}</span>
+                                  <span className="text-muted-foreground"> · {formatAttributionRegime(bucket.regime)}</span>
+                                </td>
+                                <td className="p-3 text-right tabular-nums">{bucket.tradeCount}</td>
+                                <td className={`p-3 text-right tabular-nums ${bucket.avgProfitLoss >= 0 ? "text-profit" : "text-loss"}`}>
+                                  {formatCurrency(bucket.avgProfitLoss)}
+                                </td>
+                                <td className={`p-3 text-right tabular-nums ${bucket.expectancy >= 0 ? "text-profit" : "text-loss"}`}>
+                                  {formatCurrency(bucket.expectancy)}
+                                </td>
+                                <td className="p-3 text-right tabular-nums text-muted-foreground">
+                                  {formatHoldMinutes(bucket.avgHoldMinutes)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+                    <div>
+                      <CardTitle className="text-sm font-medium">Weight Recommendations</CardTitle>
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        Based on {recommendationSet?.currentRegime ?? "current"} regime · {recommendationSet?.sourceDays ?? (attributionDays === 0 ? 90 : attributionDays)}d attribution window
+                      </p>
+                    </div>
+                    {recommendationSet?.hasAutoApplyEligible && (
+                      <Button
+                        size="sm"
+                        disabled={applyAllEligibleRecommendations.isPending}
+                        onClick={() => applyAllEligibleRecommendations.mutate()}
+                      >
+                        {applyAllEligibleRecommendations.isPending ? "Applying…" : "Apply All Eligible"}
+                      </Button>
+                    )}
+                  </div>
+                </CardHeader>
+                <CardContent className="p-4 pt-0">
+                  {recommendationLoading && !recommendationSet ? (
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-6 text-sm text-muted-foreground">
+                      Scanning for current-regime weight recommendations…
+                    </div>
+                  ) : !recommendationSet || recommendationSet.recommendations.length === 0 ? (
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-6 text-sm text-muted-foreground">
+                      No actionable recommendations for the current regime yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="space-y-3">
+                        {recommendationSet.recommendations.map((recommendation) => (
+                          <div
+                            key={recommendation.recommendationId}
+                            className="rounded-lg border border-border/50 bg-background/40 p-3"
+                          >
+                            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-medium">{STRATEGY_LABELS[recommendation.strategy] ?? recommendation.strategy}</span>
+                                  <span className="text-muted-foreground tabular-nums">
+                                    {recommendation.currentWeight.toFixed(2)} → {recommendation.recommendedWeight.toFixed(2)}
+                                  </span>
+                                  <span className={`tabular-nums text-[11px] font-medium ${recommendation.delta >= 0 ? "text-profit" : "text-loss"}`}>
+                                    {recommendation.delta >= 0 ? "+" : ""}{recommendation.delta.toFixed(2)}
+                                  </span>
+                                  <Badge variant="outline" className={`text-[10px] ${getRecommendationConfidenceClass(recommendation.confidence)}`}>
+                                    {recommendation.confidence}
+                                  </Badge>
+                                </div>
+                                <p className="text-[11px] text-muted-foreground">{recommendation.reason}</p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={applyWeightRecommendation.isPending}
+                                  onClick={() => applyWeightRecommendation.mutate(recommendation)}
+                                >
+                                  {applyWeightRecommendation.isPending ? "Applying…" : "Apply"}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={dismissWeightRecommendation.isPending}
+                                  onClick={() => dismissWeightRecommendation.mutate(recommendation)}
+                                >
+                                  {dismissWeightRecommendation.isPending ? "Dismissing…" : "Dismiss"}
+                                </Button>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="rounded-lg border border-border/50 bg-muted/10 p-4">
+                        <h4 className="text-xs font-medium text-muted-foreground">Projected weights if all shown recommendations are applied</h4>
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {Object.entries(recommendationSet.projectedWeights).map(([strategy, weight]) => (
+                            <Badge key={strategy} variant="outline" className="text-[10px]">
+                              {STRATEGY_LABELS[strategy] ?? strategy} {weight.toFixed(2)}
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </CardContent>
               </Card>
             </div>

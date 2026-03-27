@@ -170,13 +170,59 @@ export const mlRuntimeConfig = sqliteTable("ml_runtime_config", {
   updatedAt: text("updated_at").notNull(),
 });
 
+export const circuitBreakerState = sqliteTable("circuit_breaker_state", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  date: text("date").notNull(),
+  status: text("status").notNull(),
+  tripReason: text("trip_reason"),
+  tripTime: text("trip_time"),
+  resumeTime: text("resume_time"),
+  dailyStartEquity: real("daily_start_equity"),
+  currentEquity: real("current_equity"),
+  dailyLossPct: real("daily_loss_pct"),
+  consecutiveLosses: integer("consecutive_losses").notNull().default(0),
+  tradesBlockedToday: integer("trades_blocked_today").notNull().default(0),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const deferredLiquidations = sqliteTable("deferred_liquidations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  symbol: text("symbol").notNull(),
+  reason: text("reason").notNull(),
+  requestedAt: text("requested_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const weightRecommendationLog = sqliteTable("weight_recommendation_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  generatedAt: text("generated_at").notNull(),
+  strategy: text("strategy").notNull(),
+  regime: text("regime").notNull(),
+  previousWeight: real("previous_weight").notNull(),
+  recommendedWeight: real("recommended_weight").notNull(),
+  action: text("action").notNull(),
+  actionAt: text("action_at"),
+  confidence: text("confidence").notNull(),
+  sampleSize: integer("sample_size").notNull(),
+  winRateInRegime: real("win_rate_in_regime").notNull(),
+});
+
 export type ExternalApiKeysRow = typeof externalApiKeys.$inferSelect;
 export const insertMlModelSchema = createInsertSchema(mlModels).omit({ id: true });
 export type MlModelRow = typeof mlModels.$inferSelect;
 export type InsertMlModel = z.infer<typeof insertMlModelSchema>;
 export const insertShadowEvaluationSchema = createInsertSchema(shadowEvaluations).omit({ id: true });
 export const insertMlRuntimeConfigSchema = createInsertSchema(mlRuntimeConfig).omit({ id: true });
+export const insertCircuitBreakerStateSchema = createInsertSchema(circuitBreakerState).omit({ id: true });
+export const insertDeferredLiquidationSchema = createInsertSchema(deferredLiquidations).omit({ id: true });
+export const insertWeightRecommendationLogSchema = createInsertSchema(weightRecommendationLog).omit({ id: true });
 export type ShadowEvaluationRow = typeof shadowEvaluations.$inferSelect;
 export type InsertShadowEvaluation = z.infer<typeof insertShadowEvaluationSchema>;
 export type MlRuntimeConfigRow = typeof mlRuntimeConfig.$inferSelect;
 export type InsertMlRuntimeConfig = z.infer<typeof insertMlRuntimeConfigSchema>;
+export type CircuitBreakerStateRow = typeof circuitBreakerState.$inferSelect;
+export type InsertCircuitBreakerState = z.infer<typeof insertCircuitBreakerStateSchema>;
+export type DeferredLiquidationRow = typeof deferredLiquidations.$inferSelect;
+export type InsertDeferredLiquidation = z.infer<typeof insertDeferredLiquidationSchema>;
+export type WeightRecommendationLogRow = typeof weightRecommendationLog.$inferSelect;
+export type InsertWeightRecommendationLog = z.infer<typeof insertWeightRecommendationLogSchema>;

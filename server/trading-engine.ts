@@ -1,7 +1,7 @@
 import { storage } from "./storage";
 import type { Trade, InsertTrade, InsertSignal } from "@shared/schema";
 import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
-import { torontoCalendarYmd } from "@shared/toronto-time";
+import { torontoCalendarYmd, torontoTodayYmd } from "@shared/toronto-time";
 import * as alpaca from "./alpaca-client";
 import * as alpacaMarketStream from "./alpaca-market-stream";
 import { pickClosestAtmOption } from "./options-picker";
@@ -21,6 +21,10 @@ import {
   summarizeSectorExposure,
   type DynamicExitThresholds,
 } from "./risk/portfolio-risk";
+import {
+  CircuitBreaker,
+  getCircuitBreakerConfig,
+} from "./risk/circuit-breaker";
 import { buildFeatureVector, type MlFeatureVector } from "./ml/feature-engineering";
 import {
   predictSignalProbability,
@@ -218,6 +222,9 @@ const EOD_MINUTES_BEFORE_CLOSE = Math.min(
   120,
   Math.max(1, parseInt(process.env.EOD_FLATTEN_MINUTES_BEFORE_CLOSE || "10", 10)),
 );
+const circuitBreaker = new CircuitBreaker(getCircuitBreakerConfig(), async (reason) => {
+  await flattenAllTrackedPositions(reason);
+});
 
 // ============================================================
 // REAL MARKET DATA (via Alpaca)
@@ -985,6 +992,22 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
 
   const marketRegime = getSymbolMarketRegime(signal.symbol);
   const mlTelemetry = buildMlTelemetryFields(signal.mlPrediction);
+  const circuitCheck = await circuitBreaker.checkBeforeTrade();
+  if (!circuitCheck.allowed) {
+    await storage.incrementCircuitBreakerBlockedTrades(torontoTodayYmd());
+    await storage.createSignal({
+      symbol: signal.symbol,
+      strategy: signal.strategy,
+      reason: appendRegimeContext(
+        `FILTERED: Circuit breaker active [${circuitCheck.reason ?? "trading paused"}]`,
+        marketRegime,
+      ),
+      ...buildSignalSnapshotFields(signal, "filtered"),
+      timestamp: new Date().toISOString(),
+    });
+    console.log(`[CIRCUIT BREAKER] Blocked ${signal.symbol} ${signal.strategy}: ${circuitCheck.reason}`);
+    return null;
+  }
 
   // ============================================================
   // SENTIMENT FILTER PHASE 1
@@ -1353,6 +1376,16 @@ async function liquidateBotTrade(
       pnl: round2(totalPnl),
       resolvedAt: new Date().toISOString(),
     });
+    try {
+      const account = await alpaca.getAccount();
+      await circuitBreaker.recordTradeOutcome({
+        profitLoss: round2(totalPnl),
+        isWin: totalPnl > 0,
+        currentEquity: parseFloat(account.equity),
+      });
+    } catch (error) {
+      console.error("[CIRCUIT BREAKER] Failed to record trade outcome:", error);
+    }
 
     const reward = await calculateReward({
       ...trade,
@@ -1392,10 +1425,43 @@ async function flattenEndOfDayBotTrades(): Promise<void> {
   }
 }
 
-async function flattenAllAlpacaEquityPositions(): Promise<void> {
+function isOptionAsset(symbol: string, assetClass?: string | null): boolean {
+  if (assetClass === "option") return true;
+  return /^[A-Z]{1,6}\d{6}[CP]\d{8}$/.test(symbol.toUpperCase());
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function cancelRestingOrdersForSymbols(symbols: string[]): Promise<void> {
+  const uniqueSymbols = Array.from(new Set(symbols.map((symbol) => symbol.trim()).filter(Boolean)));
+  if (uniqueSymbols.length === 0) return;
+  let openOrders: alpaca.AlpacaOrder[] = [];
+  try {
+    openOrders = await alpaca.getOrders("open", 500);
+  } catch (error) {
+    console.warn("[FLATTEN] Could not load open orders before flatten:", error);
+    return;
+  }
+
+  const targetSymbols = new Set(uniqueSymbols);
+  for (const order of openOrders) {
+    if (!targetSymbols.has(order.symbol)) continue;
+    try {
+      await alpaca.cancelOrder(order.id);
+      console.log(`[FLATTEN] Cancelled resting order ${order.id} for ${order.symbol}`);
+    } catch (error) {
+      console.warn(`[FLATTEN] Could not cancel order ${order.id} for ${order.symbol}:`, error);
+    }
+  }
+
+  await sleep(500);
+}
+
+async function flattenAllAlpacaPositions(reason = "Manual flatten"): Promise<void> {
   const positions = [...cachedAlpacaPositions];
   for (const pos of positions) {
-    if (pos.asset_class === "crypto") continue;
     const rawQty = parseFloat(pos.qty);
     const qty = Math.abs(rawQty);
     if (qty <= 0) continue;
@@ -1407,13 +1473,121 @@ async function flattenAllAlpacaEquityPositions(): Promise<void> {
         qty,
         side: side as "buy" | "sell",
         type: "market",
-        time_in_force: "day",
+        time_in_force: pos.asset_class === "crypto" ? "gtc" : "day",
       });
-      console.log(`[EOD] Submitted broker flatten ${side} ${qty} ${pos.symbol}`);
+      console.log(`[FLATTEN] Submitted broker flatten ${side} ${qty} ${pos.symbol} (${reason})`);
     } catch (e) {
-      console.error(`[EOD] Broker flatten failed ${pos.symbol}:`, e);
+      console.error(`[FLATTEN] Broker flatten failed ${pos.symbol}:`, e);
     }
   }
+}
+
+export async function flattenAllTrackedPositions(reason: string): Promise<void> {
+  const marketIsOpen = cachedMarketClock?.is_open ?? false;
+  const positions = [...cachedAlpacaPositions];
+  const openTrades = await storage.getOpenTrades();
+  const trackedSymbols = [
+    ...openTrades.map((trade) => trade.symbol),
+    ...positions.map((pos) => pos.symbol),
+  ];
+  await cancelRestingOrdersForSymbols(trackedSymbols);
+
+  for (const trade of openTrades) {
+    if (trade.type === "option" && !marketIsOpen) {
+      await storage.markDeferredLiquidation(trade.symbol, reason);
+      console.log(`[FLATTEN] Option ${trade.symbol} deferred to market open (${reason})`);
+      continue;
+    }
+    await liquidateBotTrade(trade, reason, positions);
+  }
+
+  await syncAlpacaState();
+  const remainingBrokerSymbols = new Set((await storage.getOpenTrades()).map((trade) => trade.symbol));
+  const residualPositions = cachedAlpacaPositions.filter((pos) => !remainingBrokerSymbols.has(pos.symbol));
+  if (residualPositions.length === 0) return;
+
+  const snapshot = [...cachedAlpacaPositions];
+  for (const pos of residualPositions) {
+    const rawQty = parseFloat(pos.qty);
+    const qty = Math.abs(rawQty);
+    if (qty <= 0) continue;
+    if (isOptionAsset(pos.symbol, pos.asset_class) && !marketIsOpen) {
+      await storage.markDeferredLiquidation(pos.symbol, reason);
+      console.log(`[FLATTEN] Option ${pos.symbol} deferred to market open (${reason})`);
+      continue;
+    }
+    const side = pos.side === "long" ? "sell" : "buy";
+    try {
+      await alpaca.cancelOppositeSideOpenOrders(pos.symbol, side as "buy" | "sell");
+      await alpaca.submitOrder({
+        symbol: pos.symbol,
+        qty,
+        side: side as "buy" | "sell",
+        type: "market",
+        time_in_force: pos.asset_class === "crypto" ? "gtc" : "day",
+      });
+      console.log(`[CIRCUIT BREAKER] Flattened residual broker position ${side} ${qty} ${pos.symbol}`);
+    } catch (error) {
+      console.error(`[CIRCUIT BREAKER] Failed to flatten residual ${pos.symbol}:`, error);
+    }
+  }
+  await syncAlpacaState();
+}
+
+async function liquidateDeferredPositions(): Promise<void> {
+  if (!(cachedMarketClock?.is_open ?? false)) return;
+  const deferred = await storage.getDeferredLiquidations();
+  if (deferred.length === 0) return;
+
+  console.log(`[FLATTEN] Processing ${deferred.length} deferred liquidations at market open`);
+  await cancelRestingOrdersForSymbols(deferred.map((item) => item.symbol));
+
+  const openTrades = await storage.getOpenTrades();
+  let refreshedPositions = [...cachedAlpacaPositions];
+
+  for (const item of deferred) {
+    const openTrade = openTrades.find((trade) => trade.symbol === item.symbol);
+    if (openTrade) {
+      const closed = await liquidateBotTrade(
+        openTrade,
+        `Deferred liquidation (${item.reason})`,
+        refreshedPositions,
+      );
+      if (closed) {
+        await storage.clearDeferredLiquidation(item.symbol);
+      }
+      continue;
+    }
+
+    const matchedPosition = refreshedPositions.find((pos) => pos.symbol === item.symbol);
+    if (!matchedPosition) {
+      await storage.clearDeferredLiquidation(item.symbol);
+      continue;
+    }
+
+    const qty = Math.abs(parseFloat(matchedPosition.qty));
+    if (!(qty > 0)) {
+      await storage.clearDeferredLiquidation(item.symbol);
+      continue;
+    }
+
+    const side = matchedPosition.side === "long" ? "sell" : "buy";
+    try {
+      await alpaca.submitOrder({
+        symbol: matchedPosition.symbol,
+        qty,
+        side: side as "buy" | "sell",
+        type: "market",
+        time_in_force: matchedPosition.asset_class === "crypto" ? "gtc" : "day",
+      });
+      console.log(`[FLATTEN] Submitted deferred liquidation ${side} ${qty} ${matchedPosition.symbol}`);
+      await storage.clearDeferredLiquidation(item.symbol);
+    } catch (error) {
+      console.error(`[FLATTEN] Deferred liquidation failed ${matchedPosition.symbol}:`, error);
+    }
+  }
+
+  await syncAlpacaState();
 }
 
 function isPreCloseEodWindow(): boolean {
@@ -1463,7 +1637,7 @@ async function endOfDayPass(): Promise<void> {
     if (ymd !== lastFullAlpacaFlattenNyYmd) {
       lastFullAlpacaFlattenNyYmd = ymd;
       console.log("[EOD] EOD_FLATTEN_ALL_ALPACA=true — one-shot flatten of non-crypto Alpaca positions");
-      await flattenAllAlpacaEquityPositions();
+      await flattenAllAlpacaPositions("End of day broker flatten");
     }
   }
 }
@@ -1533,6 +1707,9 @@ export async function syncAlpacaState() {
 export function getAlpacaPositions() { return cachedAlpacaPositions; }
 export function getAlpacaAccount() { return cachedAlpacaAccount; }
 export function getAlpacaClock() { return cachedMarketClock; }
+export async function getCircuitBreakerStatus() { return circuitBreaker.getStatus(); }
+export async function tripCircuitBreakerManually(reason: string) { await circuitBreaker.tripManually(reason); }
+export async function resetCircuitBreakerManually() { await circuitBreaker.resetManually(); }
 
 // ============================================================
 // MAIN TRADING LOOP
@@ -1562,6 +1739,7 @@ export async function startTradingEngine() {
 
   // Record initial equity
   if (cachedAlpacaAccount) {
+    const equity = parseFloat(cachedAlpacaAccount.equity);
     await storage.updatePortfolio({
       cash: parseFloat(cachedAlpacaAccount.cash),
       totalValue: parseFloat(cachedAlpacaAccount.portfolio_value),
@@ -1570,6 +1748,10 @@ export async function startTradingEngine() {
       timestamp: new Date().toISOString(),
       value: parseFloat(cachedAlpacaAccount.portfolio_value),
     });
+    if (cachedMarketClock?.is_open) {
+      await circuitBreaker.initializeDay(equity);
+      await liquidateDeferredPositions();
+    }
   }
 
   tradingInterval = setInterval(async () => {
@@ -1593,6 +1775,10 @@ export async function startTradingEngine() {
           timestamp: new Date().toISOString(),
           value: equity,
         });
+        if (cachedMarketClock?.is_open) {
+          await circuitBreaker.initializeDay(equity);
+          await liquidateDeferredPositions();
+        }
       }
 
       // US session: flatten bot equity/options before the close (+ post-close cleanup if anything left)

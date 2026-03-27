@@ -15,6 +15,9 @@ import {
   mlModels,
   shadowEvaluations,
   mlRuntimeConfig,
+  circuitBreakerState,
+  deferredLiquidations,
+  weightRecommendationLog,
 } from "@shared/schema";
 import type {
   Trade,
@@ -35,6 +38,11 @@ import type {
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
   InsertMlRuntimeConfig,
+  CircuitBreakerStateRow,
+  InsertCircuitBreakerState,
+  DeferredLiquidationRow,
+  WeightRecommendationLogRow,
+  InsertWeightRecommendationLog,
 } from "@shared/schema";
 import type { IStorage } from "./storage-types";
 import { torontoDateKeyFromIso } from "@shared/toronto-time";
@@ -616,5 +624,150 @@ export class DbStorage implements IStorage {
       })
       .returning()
       .get();
+  }
+
+  async getCircuitBreakerState(date: string): Promise<CircuitBreakerStateRow | null> {
+    await this.init();
+    return (
+      this.db
+        .select()
+        .from(circuitBreakerState)
+        .where(eq(circuitBreakerState.date, date))
+        .orderBy(desc(circuitBreakerState.updatedAt), desc(circuitBreakerState.id))
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
+  async upsertCircuitBreakerState(
+    state: Partial<InsertCircuitBreakerState> & { date: string },
+  ): Promise<CircuitBreakerStateRow> {
+    await this.init();
+    const existing = await this.getCircuitBreakerState(state.date);
+    if (existing) {
+      const merged = {
+        ...existing,
+        ...state,
+        updatedAt: state.updatedAt ?? new Date().toISOString(),
+      };
+      const { id, ...data } = merged;
+      return this.db
+        .update(circuitBreakerState)
+        .set(data)
+        .where(eq(circuitBreakerState.id, id))
+        .returning()
+        .get();
+    }
+
+    return this.db
+      .insert(circuitBreakerState)
+      .values({
+        date: state.date,
+        status: state.status ?? "active",
+        tripReason: state.tripReason ?? null,
+        tripTime: state.tripTime ?? null,
+        resumeTime: state.resumeTime ?? null,
+        dailyStartEquity: state.dailyStartEquity ?? null,
+        currentEquity: state.currentEquity ?? null,
+        dailyLossPct: state.dailyLossPct ?? null,
+        consecutiveLosses: state.consecutiveLosses ?? 0,
+        tradesBlockedToday: state.tradesBlockedToday ?? 0,
+        updatedAt: state.updatedAt ?? new Date().toISOString(),
+      })
+      .returning()
+      .get();
+  }
+
+  async incrementCircuitBreakerBlockedTrades(date: string): Promise<CircuitBreakerStateRow> {
+    await this.init();
+    const existing = await this.getCircuitBreakerState(date);
+    return this.upsertCircuitBreakerState({
+      date,
+      status: existing?.status ?? "active",
+      tradesBlockedToday: (existing?.tradesBlockedToday ?? 0) + 1,
+    });
+  }
+
+  async markDeferredLiquidation(symbol: string, reason: string): Promise<DeferredLiquidationRow> {
+    await this.init();
+    const now = new Date().toISOString();
+    const existing = this.db
+      .select()
+      .from(deferredLiquidations)
+      .where(eq(deferredLiquidations.symbol, symbol))
+      .limit(1)
+      .get();
+    if (existing) {
+      return this.db
+        .update(deferredLiquidations)
+        .set({
+          reason,
+          updatedAt: now,
+        })
+        .where(eq(deferredLiquidations.id, existing.id))
+        .returning()
+        .get();
+    }
+
+    return this.db
+      .insert(deferredLiquidations)
+      .values({
+        symbol,
+        reason,
+        requestedAt: now,
+        updatedAt: now,
+      })
+      .returning()
+      .get();
+  }
+
+  async getDeferredLiquidations(): Promise<DeferredLiquidationRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(deferredLiquidations)
+      .orderBy(asc(deferredLiquidations.requestedAt), asc(deferredLiquidations.id))
+      .all();
+  }
+
+  async clearDeferredLiquidation(symbol: string): Promise<void> {
+    await this.init();
+    this.db.delete(deferredLiquidations).where(eq(deferredLiquidations.symbol, symbol)).run();
+  }
+
+  async logWeightRecommendationAction(
+    entry: InsertWeightRecommendationLog,
+  ): Promise<WeightRecommendationLogRow> {
+    await this.init();
+    return this.db
+      .insert(weightRecommendationLog)
+      .values({
+        generatedAt: entry.generatedAt,
+        strategy: entry.strategy,
+        regime: entry.regime,
+        previousWeight: entry.previousWeight,
+        recommendedWeight: entry.recommendedWeight,
+        action: entry.action,
+        actionAt: entry.actionAt ?? null,
+        confidence: entry.confidence,
+        sampleSize: entry.sampleSize,
+        winRateInRegime: entry.winRateInRegime,
+      })
+      .returning()
+      .get();
+  }
+
+  async getWeightRecommendationLogSince(sinceIso: string): Promise<WeightRecommendationLogRow[]> {
+    await this.init();
+    const rows = this.db
+      .select()
+      .from(weightRecommendationLog)
+      .orderBy(desc(weightRecommendationLog.actionAt), desc(weightRecommendationLog.generatedAt), desc(weightRecommendationLog.id))
+      .all();
+    const sinceMs = new Date(sinceIso).getTime();
+    return rows.filter((row) => {
+      const rowMs = new Date(row.actionAt ?? row.generatedAt).getTime();
+      return Number.isFinite(rowMs) && rowMs >= sinceMs;
+    });
   }
 }

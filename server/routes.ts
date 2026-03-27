@@ -10,6 +10,7 @@ import {
   getAlpacaPositions, getAlpacaAccount, getAlpacaClock, syncAlpacaState,
   restartAlpacaMarketDataStreams, getPrimaryMarketRegime,
   getDynamicExitSnapshot, getHistoricalPriceSeries, getWatchlistConfig, getSymbolMarketRegime,
+  getCircuitBreakerStatus, resetCircuitBreakerManually, tripCircuitBreakerManually,
 } from "./trading-engine";
 import {
   backfillTradeFeatures,
@@ -18,6 +19,14 @@ import {
   trainLogisticModel,
 } from "./ml/model-training";
 import { summarizeShadowEvaluations } from "./ml/shadow-evaluation";
+import { buildAttributionReport } from "./analytics/strategy-attribution";
+import {
+  generateWeightRecommendations,
+  normalizeCurrentRegime,
+  normalizeWeights,
+  sumWeights,
+} from "./analytics/weight-recommender";
+import { describeTripReason, getCircuitBreakerConfig } from "./risk/circuit-breaker";
 import {
   computeKellySizing,
   resolveSectorForSymbol,
@@ -47,6 +56,23 @@ const mlPromoteBodySchema = z.object({
   modelVersion: z.string().trim().optional(),
 });
 
+const circuitBreakerManualBodySchema = z.object({
+  reason: z.string().trim().optional(),
+});
+
+const weightApplyBodySchema = z.object({
+  strategy: z.string().trim().min(1),
+  recommendedWeight: z.number().min(0.01).max(1),
+  recommendationId: z.string().trim().min(1),
+  days: z.number().int().positive().max(365).optional(),
+});
+
+const weightDismissBodySchema = z.object({
+  strategy: z.string().trim().min(1),
+  recommendationId: z.string().trim().min(1),
+  days: z.number().int().positive().max(365).optional(),
+});
+
 function resolveQueryCalendarDay(queryDay: unknown): string {
   if (typeof queryDay === "string" && isValidCalendarDayParam(queryDay)) {
     return queryDay;
@@ -72,6 +98,34 @@ function normalizeSignalStatus(
   if (reason?.startsWith("EXECUTED:")) return "executed";
   if (reason?.startsWith("FILTERED:")) return "filtered";
   return "candidate";
+}
+
+function parsePositiveIntQuery(value: unknown, fallback?: number): number | undefined {
+  if (value == null || value === "") return fallback;
+  const parsed = parseInt(String(value), 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return parsed;
+}
+
+function parseStrategyWeights(raw: string | null | undefined): Record<string, number> {
+  const fallback = {
+    momentum: 0.25,
+    sentiment: 0.25,
+    mean_reversion: 0.25,
+    options: 0.25,
+  };
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      momentum: Number(parsed.momentum ?? fallback.momentum),
+      sentiment: Number(parsed.sentiment ?? fallback.sentiment),
+      mean_reversion: Number(parsed.mean_reversion ?? fallback.mean_reversion),
+      options: Number(parsed.options ?? fallback.options),
+    };
+  } catch {
+    return fallback;
+  }
 }
 
 export async function registerRoutes(httpServer: Server, app: Express): Promise<void> {
@@ -242,10 +296,362 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  app.get("/api/circuit-breaker", async (_req, res) => {
+    try {
+      const status = await getCircuitBreakerStatus();
+      const config = getCircuitBreakerConfig();
+      res.json({
+        ...status,
+        displayReason: describeTripReason(status.tripReason, config),
+        config,
+      });
+    } catch (err) {
+      console.error("[circuit-breaker]", err);
+      res.status(500).json({
+        error: "Failed to fetch circuit breaker status",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/circuit-breaker/trip", async (req, res) => {
+    const parsed = circuitBreakerManualBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      await tripCircuitBreakerManually(parsed.data.reason ?? "Manual trip");
+      const status = await getCircuitBreakerStatus();
+      res.json(status);
+    } catch (err) {
+      console.error("[admin/circuit-breaker/trip]", err);
+      res.status(500).json({
+        error: "Manual trip failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/circuit-breaker/reset", async (_req, res) => {
+    try {
+      await resetCircuitBreakerManually();
+      const status = await getCircuitBreakerStatus();
+      res.json(status);
+    } catch (err) {
+      console.error("[admin/circuit-breaker/reset]", err);
+      res.status(500).json({
+        error: "Circuit breaker reset failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/attribution", async (req, res) => {
+    try {
+      const days = parsePositiveIntQuery(req.query.days);
+      const strategyFilter =
+        typeof req.query.strategy === "string" && req.query.strategy.trim().length > 0
+          ? req.query.strategy.trim()
+          : null;
+      const minTrades = parsePositiveIntQuery(req.query.minTrades, 1) ?? 1;
+      const allClosedTrades = await storage.getClosedTrades();
+      const nowMs = Date.now();
+      const filteredTrades = allClosedTrades.filter((trade) => {
+        if (strategyFilter && trade.strategy !== strategyFilter) return false;
+        if (!days) return true;
+        const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
+        if (!Number.isFinite(closedTime)) return false;
+        return closedTime >= nowMs - days * 24 * 60 * 60 * 1000;
+      });
+
+      const report = await buildAttributionReport(filteredTrades);
+      res.json({
+        ...report,
+        buckets: report.buckets.filter((bucket) => bucket.tradeCount >= minTrades),
+        filters: {
+          days: days ?? null,
+          strategy: strategyFilter,
+          minTrades,
+        },
+      });
+    } catch (err) {
+      console.error("[analytics/attribution]", err);
+      res.status(500).json({
+        error: "Failed to build attribution report",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/recommendations", async (req, res) => {
+    try {
+      const days = parsePositiveIntQuery(req.query.days, 90) ?? 90;
+      const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
+        storage.getClosedTrades(),
+        storage.getAgentReward(),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+      ]);
+      const filteredTrades = closedTrades.filter((trade) => {
+        const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
+        return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
+      });
+      const report = await buildAttributionReport(filteredTrades);
+      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
+      const suppressed = dismissedLogs
+        .filter((row) => row.action === "dismissed")
+        .map((row) => ({ strategy: row.strategy, regime: row.regime }));
+      const recommendationSet = generateWeightRecommendations({
+        report,
+        currentWeights,
+        currentRegime,
+        suppressed,
+      });
+
+      res.json({
+        ...recommendationSet,
+        sourceDays: days,
+      });
+    } catch (err) {
+      console.error("[analytics/recommendations]", err);
+      res.status(500).json({
+        error: "Failed to build recommendations",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/weights/apply", async (req, res) => {
+    const parsed = weightApplyBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const days = parsed.data.days ?? 90;
+      const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
+        storage.getClosedTrades(),
+        storage.getAgentReward(),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+      ]);
+      const filteredTrades = closedTrades.filter((trade) => {
+        const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
+        return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
+      });
+      const report = await buildAttributionReport(filteredTrades);
+      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
+      const suppressed = dismissedLogs
+        .filter((row) => row.action === "dismissed")
+        .map((row) => ({ strategy: row.strategy, regime: row.regime }));
+      const recommendationSet = generateWeightRecommendations({
+        report,
+        currentWeights,
+        currentRegime,
+        suppressed,
+      });
+      const recommendation = recommendationSet.recommendations.find(
+        (item) =>
+          item.strategy === parsed.data.strategy &&
+          item.recommendationId === parsed.data.recommendationId,
+      );
+      if (!recommendation) {
+        return res.status(400).json({
+          error: "Recommendation not found",
+        });
+      }
+
+      const nextWeights = normalizeWeights(currentWeights, recommendation.strategy, parsed.data.recommendedWeight);
+      const totalWeight = sumWeights(nextWeights);
+      if (totalWeight < 0.99 || totalWeight > 1.01) {
+        return res.status(400).json({
+          error: "Weight normalization drifted out of tolerance",
+          totalWeight,
+        });
+      }
+
+      await storage.updateAgentReward({
+        strategyWeights: JSON.stringify(nextWeights),
+      });
+      await storage.logWeightRecommendationAction({
+        generatedAt: recommendationSet.generatedAt,
+        strategy: recommendation.strategy,
+        regime: recommendation.regime,
+        previousWeight: recommendation.currentWeight,
+        recommendedWeight: recommendation.recommendedWeight,
+        action: "applied",
+        actionAt: new Date().toISOString(),
+        confidence: recommendation.confidence,
+        sampleSize: recommendation.sampleSize,
+        winRateInRegime: recommendation.winRateInRegime,
+      });
+
+      res.json({
+        ok: true,
+        weights: nextWeights,
+        recommendation,
+      });
+    } catch (err) {
+      console.error("[admin/weights/apply]", err);
+      res.status(500).json({
+        error: "Failed to apply recommendation",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/weights/dismiss", async (req, res) => {
+    const parsed = weightDismissBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const days = parsed.data.days ?? 90;
+      const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
+        storage.getClosedTrades(),
+        storage.getAgentReward(),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+      ]);
+      const filteredTrades = closedTrades.filter((trade) => {
+        const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
+        return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
+      });
+      const report = await buildAttributionReport(filteredTrades);
+      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
+      const suppressed = dismissedLogs
+        .filter((row) => row.action === "dismissed")
+        .map((row) => ({ strategy: row.strategy, regime: row.regime }));
+      const recommendationSet = generateWeightRecommendations({
+        report,
+        currentWeights,
+        currentRegime,
+        suppressed,
+      });
+      const recommendation = recommendationSet.recommendations.find(
+        (item) =>
+          item.strategy === parsed.data.strategy &&
+          item.recommendationId === parsed.data.recommendationId,
+      );
+      if (!recommendation) {
+        return res.status(400).json({
+          error: "Recommendation not found",
+        });
+      }
+
+      await storage.logWeightRecommendationAction({
+        generatedAt: recommendationSet.generatedAt,
+        strategy: recommendation.strategy,
+        regime: recommendation.regime,
+        previousWeight: recommendation.currentWeight,
+        recommendedWeight: recommendation.recommendedWeight,
+        action: "dismissed",
+        actionAt: new Date().toISOString(),
+        confidence: recommendation.confidence,
+        sampleSize: recommendation.sampleSize,
+        winRateInRegime: recommendation.winRateInRegime,
+      });
+
+      res.json({ ok: true, recommendation });
+    } catch (err) {
+      console.error("[admin/weights/dismiss]", err);
+      res.status(500).json({
+        error: "Failed to dismiss recommendation",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/weights/apply-all-eligible", async (req, res) => {
+    try {
+      const days = parsePositiveIntQuery(req.body?.days, 90) ?? 90;
+      const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
+        storage.getClosedTrades(),
+        storage.getAgentReward(),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+      ]);
+      const filteredTrades = closedTrades.filter((trade) => {
+        const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
+        return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
+      });
+      const report = await buildAttributionReport(filteredTrades);
+      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
+      const suppressed = dismissedLogs
+        .filter((row) => row.action === "dismissed")
+        .map((row) => ({ strategy: row.strategy, regime: row.regime }));
+      const recommendationSet = generateWeightRecommendations({
+        report,
+        currentWeights,
+        currentRegime,
+        suppressed,
+      });
+      const eligible = recommendationSet.recommendations.filter((item) => item.autoApplyEligible);
+      if (eligible.length === 0) {
+        return res.status(400).json({
+          error: "No auto-apply eligible recommendations",
+        });
+      }
+
+      let nextWeights = { ...currentWeights };
+      for (const recommendation of eligible) {
+        nextWeights = normalizeWeights(nextWeights, recommendation.strategy, recommendation.recommendedWeight);
+      }
+      const totalWeight = sumWeights(nextWeights);
+      if (totalWeight < 0.99 || totalWeight > 1.01) {
+        return res.status(400).json({
+          error: "Weight normalization drifted out of tolerance",
+          totalWeight,
+        });
+      }
+
+      await storage.updateAgentReward({
+        strategyWeights: JSON.stringify(nextWeights),
+      });
+      const actionAt = new Date().toISOString();
+      for (const recommendation of eligible) {
+        await storage.logWeightRecommendationAction({
+          generatedAt: recommendationSet.generatedAt,
+          strategy: recommendation.strategy,
+          regime: recommendation.regime,
+          previousWeight: recommendation.currentWeight,
+          recommendedWeight: recommendation.recommendedWeight,
+          action: "auto_applied",
+          actionAt,
+          confidence: recommendation.confidence,
+          sampleSize: recommendation.sampleSize,
+          winRateInRegime: recommendation.winRateInRegime,
+        });
+      }
+
+      res.json({
+        ok: true,
+        applied: eligible,
+        weights: nextWeights,
+      });
+    } catch (err) {
+      console.error("[admin/weights/apply-all-eligible]", err);
+      res.status(500).json({
+        error: "Failed to auto-apply recommendations",
+        message: (err as Error).message,
+      });
+    }
+  });
+
   // Dashboard summary — merges real Alpaca data + bot signals
   app.get("/api/dashboard", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
-    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowRows, runtimeConfig] = await Promise.all([
+    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowRows, runtimeConfig, circuitBreakerStatus] = await Promise.all([
       storage.getPortfolio(),
       storage.getAgentReward(),
       storage.getOpenTrades(),
@@ -255,6 +661,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       storage.getLatestMlModel(),
       storage.getRecentShadowEvaluations(500),
       storage.getMlRuntimeConfig(),
+      getCircuitBreakerStatus(),
     ]);
 
     const marketData = getMarketData();
@@ -266,6 +673,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const mlSummary = summarizeHistoricalMlPerformance(closedTrades.slice(0, 500));
     const mlTrainingReport = buildCalibrationReport(closedTrades.slice(0, 500), latestMlModel);
     const shadowSummary = summarizeShadowEvaluations(shadowRows, runtimeConfig);
+    const circuitConfig = getCircuitBreakerConfig();
 
     const openBotBySymbol = new Map(
       botOpenTrades.map((t) => [t.symbol, t] as const),
@@ -449,6 +857,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       mlSummary,
       mlTrainingReport,
       shadowSummary,
+      circuitBreaker: {
+        ...circuitBreakerStatus,
+        displayReason: describeTripReason(circuitBreakerStatus.tripReason, circuitConfig),
+        config: circuitConfig,
+      },
       signals: enrichedSignals,
       equityCurve: equityCurve.slice(-100),
       marketData,

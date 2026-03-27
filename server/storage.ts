@@ -18,6 +18,11 @@ import type {
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
   InsertMlRuntimeConfig,
+  CircuitBreakerStateRow,
+  InsertCircuitBreakerState,
+  DeferredLiquidationRow,
+  WeightRecommendationLogRow,
+  InsertWeightRecommendationLog,
 } from "@shared/schema";
 import type { IStorage } from "./storage-types";
 import { DbStorage } from "./db-storage";
@@ -45,6 +50,9 @@ export class MemStorage implements IStorage {
     promotedAt: null,
     updatedAt: new Date().toISOString(),
   };
+  private circuitBreakerByDate: Map<string, CircuitBreakerStateRow> = new Map();
+  private deferredLiquidations: Map<string, DeferredLiquidationRow> = new Map();
+  private weightRecommendationLog: WeightRecommendationLogRow[] = [];
 
   constructor() {
     const now = new Date().toISOString();
@@ -359,6 +367,96 @@ export class MemStorage implements IStorage {
       updatedAt: config.updatedAt ?? new Date().toISOString(),
     };
     return this.mlRuntimeConfig;
+  }
+
+  async getCircuitBreakerState(date: string): Promise<CircuitBreakerStateRow | null> {
+    return this.circuitBreakerByDate.get(date) ?? null;
+  }
+
+  async upsertCircuitBreakerState(
+    state: Partial<InsertCircuitBreakerState> & { date: string },
+  ): Promise<CircuitBreakerStateRow> {
+    const existing = this.circuitBreakerByDate.get(state.date);
+    const nextId = existing?.id ?? this.circuitBreakerByDate.size + 1;
+    const row: CircuitBreakerStateRow = {
+      id: nextId,
+      date: state.date,
+      status: state.status ?? existing?.status ?? "active",
+      tripReason: state.tripReason ?? existing?.tripReason ?? null,
+      tripTime: state.tripTime ?? existing?.tripTime ?? null,
+      resumeTime: state.resumeTime ?? existing?.resumeTime ?? null,
+      dailyStartEquity: state.dailyStartEquity ?? existing?.dailyStartEquity ?? null,
+      currentEquity: state.currentEquity ?? existing?.currentEquity ?? null,
+      dailyLossPct: state.dailyLossPct ?? existing?.dailyLossPct ?? null,
+      consecutiveLosses: state.consecutiveLosses ?? existing?.consecutiveLosses ?? 0,
+      tradesBlockedToday: state.tradesBlockedToday ?? existing?.tradesBlockedToday ?? 0,
+      updatedAt: state.updatedAt ?? new Date().toISOString(),
+    };
+    this.circuitBreakerByDate.set(state.date, row);
+    return row;
+  }
+
+  async incrementCircuitBreakerBlockedTrades(date: string): Promise<CircuitBreakerStateRow> {
+    const existing = await this.getCircuitBreakerState(date);
+    return this.upsertCircuitBreakerState({
+      date,
+      status: existing?.status ?? "active",
+      tradesBlockedToday: (existing?.tradesBlockedToday ?? 0) + 1,
+    });
+  }
+
+  async markDeferredLiquidation(symbol: string, reason: string): Promise<DeferredLiquidationRow> {
+    const existing = this.deferredLiquidations.get(symbol);
+    const now = new Date().toISOString();
+    const row: DeferredLiquidationRow = {
+      id: existing?.id ?? this.deferredLiquidations.size + 1,
+      symbol,
+      reason,
+      requestedAt: existing?.requestedAt ?? now,
+      updatedAt: now,
+    };
+    this.deferredLiquidations.set(symbol, row);
+    return row;
+  }
+
+  async getDeferredLiquidations(): Promise<DeferredLiquidationRow[]> {
+    return Array.from(this.deferredLiquidations.values()).sort(
+      (a, b) => new Date(a.requestedAt).getTime() - new Date(b.requestedAt).getTime(),
+    );
+  }
+
+  async clearDeferredLiquidation(symbol: string): Promise<void> {
+    this.deferredLiquidations.delete(symbol);
+  }
+
+  async logWeightRecommendationAction(
+    entry: InsertWeightRecommendationLog,
+  ): Promise<WeightRecommendationLogRow> {
+    const row: WeightRecommendationLogRow = {
+      id: this.weightRecommendationLog.length + 1,
+      generatedAt: entry.generatedAt,
+      strategy: entry.strategy,
+      regime: entry.regime,
+      previousWeight: entry.previousWeight,
+      recommendedWeight: entry.recommendedWeight,
+      action: entry.action,
+      actionAt: entry.actionAt ?? null,
+      confidence: entry.confidence,
+      sampleSize: entry.sampleSize,
+      winRateInRegime: entry.winRateInRegime,
+    };
+    this.weightRecommendationLog.push(row);
+    return row;
+  }
+
+  async getWeightRecommendationLogSince(sinceIso: string): Promise<WeightRecommendationLogRow[]> {
+    const sinceMs = new Date(sinceIso).getTime();
+    return this.weightRecommendationLog
+      .filter((row) => {
+        const rowMs = new Date(row.actionAt ?? row.generatedAt).getTime();
+        return Number.isFinite(rowMs) && rowMs >= sinceMs;
+      })
+      .sort((a, b) => new Date(b.actionAt ?? b.generatedAt).getTime() - new Date(a.actionAt ?? a.generatedAt).getTime());
   }
 }
 

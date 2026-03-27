@@ -17,6 +17,11 @@ import type {
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
   InsertMlRuntimeConfig,
+  CircuitBreakerStateRow,
+  InsertCircuitBreakerState,
+  DeferredLiquidationRow,
+  WeightRecommendationLogRow,
+  InsertWeightRecommendationLog,
 } from "@shared/schema";
 
 export interface IStorage {
@@ -69,4 +74,17 @@ export interface IStorage {
 
   getMlRuntimeConfig(): Promise<MlRuntimeConfigRow>;
   saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>): Promise<MlRuntimeConfigRow>;
+
+  getCircuitBreakerState(date: string): Promise<CircuitBreakerStateRow | null>;
+  upsertCircuitBreakerState(
+    state: Partial<InsertCircuitBreakerState> & { date: string },
+  ): Promise<CircuitBreakerStateRow>;
+  incrementCircuitBreakerBlockedTrades(date: string): Promise<CircuitBreakerStateRow>;
+
+  markDeferredLiquidation(symbol: string, reason: string): Promise<DeferredLiquidationRow>;
+  getDeferredLiquidations(): Promise<DeferredLiquidationRow[]>;
+  clearDeferredLiquidation(symbol: string): Promise<void>;
+
+  logWeightRecommendationAction(entry: InsertWeightRecommendationLog): Promise<WeightRecommendationLogRow>;
+  getWeightRecommendationLogSince(sinceIso: string): Promise<WeightRecommendationLogRow[]>;
 }
