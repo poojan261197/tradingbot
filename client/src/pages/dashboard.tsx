@@ -687,6 +687,7 @@ export default function Dashboard() {
   const [apiSecretKey, setApiSecretKey] = useState("");
   const [activeTab, setActiveTab] = useState("positions");
   const [signalsTradesDay, setSignalsTradesDay] = useState(() => torontoTodayYmd());
+  const [signalStatusFilter, setSignalStatusFilter] = useState<"all" | "executed" | "filtered" | "candidate">("all");
   const [attributionDays, setAttributionDays] = useState<30 | 90 | 0>(30);
   const [mlBackfillReport, setMlBackfillReport] = useState<MlBackfillReport | null>(null);
 
@@ -1013,7 +1014,17 @@ export default function Dashboard() {
     performance: Math.round(Number(value) * 100 + (Math.random() * 20 - 10)),
   }));
 
-  const recentSignals = signals.slice(0, 200);
+  const signalStatusCounts = {
+    all: signals.length,
+    executed: signals.filter((sig) => sig.status === "executed").length,
+    filtered: signals.filter((sig) => sig.status === "filtered").length,
+    candidate: signals.filter((sig) => sig.status === "candidate").length,
+  };
+  const recentSignals = (
+    signalStatusFilter === "all"
+      ? signals
+      : signals.filter((sig) => sig.status === signalStatusFilter)
+  ).slice(0, 200);
   const attributionStrategies = Array.from(
     new Set((attributionReport?.buckets ?? []).map((bucket) => bucket.strategy)),
   ).sort((a, b) => {
@@ -2306,10 +2317,35 @@ export default function Dashboard() {
                     </div>
                   </div>
                 )}
+                <div className="px-4 pb-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {([
+                      { key: "all", label: "All", count: signalStatusCounts.all },
+                      { key: "executed", label: "Executed", count: signalStatusCounts.executed },
+                      { key: "filtered", label: "Filtered", count: signalStatusCounts.filtered },
+                      { key: "candidate", label: "Candidates", count: signalStatusCounts.candidate },
+                    ] as const).map((option) => (
+                      <Button
+                        key={option.key}
+                        size="sm"
+                        variant={signalStatusFilter === option.key ? "default" : "outline"}
+                        className="h-8 text-[11px]"
+                        onClick={() => setSignalStatusFilter(option.key)}
+                      >
+                        {option.label} ({option.count})
+                      </Button>
+                    ))}
+                    <span className="text-[10px] text-muted-foreground">
+                      Showing {recentSignals.length} of {signalStatusCounts[signalStatusFilter]} rows
+                    </span>
+                  </div>
+                </div>
                 {recentSignals.length === 0 ? (
                   <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                     <Zap className="h-8 w-8 mb-2 opacity-50" />
-                    <p className="text-sm">No signals for this day</p>
+                    <p className="text-sm">
+                      {signalStatusFilter === "all" ? "No signals for this day" : `No ${signalStatusFilter} signals for this day`}
+                    </p>
                     <p className="text-xs opacity-60 text-center max-w-sm px-4">
                       Pick another date or confirm the engine is running and SQLite is set up.
                     </p>
