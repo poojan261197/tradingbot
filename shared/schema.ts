@@ -177,6 +177,7 @@ export const circuitBreakerState = sqliteTable("circuit_breaker_state", {
   tripReason: text("trip_reason"),
   tripTime: text("trip_time"),
   resumeTime: text("resume_time"),
+  lastResetTime: text("last_reset_time"),
   dailyStartEquity: real("daily_start_equity"),
   currentEquity: real("current_equity"),
   dailyLossPct: real("daily_loss_pct"),

@@ -176,6 +176,7 @@ Expected impact:
 - ATR-based stop management
 - Drawdown circuit breaker with cooldown protection
 - Deferred liquidation sweep at market open
+- Restart safe mode with startup warm-up and post-reset entry cooldown
 
 Current progress:
 - `server/risk/portfolio-risk.ts` - correlation risk assessment + dynamic ATR exit thresholds
@@ -183,9 +184,10 @@ Current progress:
 - `client/src/pages/dashboard.tsx` - portfolio risk snapshot, live position risk bands, and sector-aware position labels
 - `server/routes.ts` - dashboard payload includes sector exposure, Kelly sizing, and active universe metadata
 - `shared/schema.ts` / `server/storage.ts` / `server/db-storage.ts` - added persisted `circuit_breaker_state` with Toronto day state, cooldown metadata, and blocked-trade counters
-- `server/risk/circuit-breaker.ts` - daily loss and consecutive-loss circuit breaker with auto-resume cooldown plus manual trip/reset controls
-- `server/trading-engine.ts` - breaker now initializes from daily equity, blocks new entries while tripped, records outcomes after closes, and flattens tracked positions synchronously when tripped
+- `server/risk/circuit-breaker.ts` - daily loss and consecutive-loss circuit breaker with auto-resume cooldown, persisted manual-reset cooldown, and manual trip/reset controls
+- `server/trading-engine.ts` - breaker now initializes from daily equity, blocks new entries while tripped, records outcomes after closes, flattens tracked positions with option-aware limit exits, and enforces restart warm-up / post-reset entry gating before new positions can open
 - `server/routes.ts` / `client/src/pages/dashboard.tsx` - always-visible circuit breaker card plus `GET /api/circuit-breaker`, manual trip, and manual reset endpoints
+- `.env.example` - `CIRCUIT_BREAKER_COOLDOWN_MINUTES`, `BREAKER_RESET_COOLDOWN_MINUTES`, `STARTUP_WARMUP_SECONDS`, `RESTART_ENTRY_BLOCK_MINUTES`
 
 **Phase 4 - ML Prediction (Active)**
 - Feature engineering from technicals, sentiment, and regime

@@ -109,10 +109,11 @@ interface DashboardData {
   circuitBreaker: {
     id: number;
     date: string;
-    status: "active" | "tripped" | "cooldown";
+    status: "active" | "tripped" | "cooldown" | "warming_up";
     tripReason: "daily_loss" | "consecutive_losses" | "manual" | null;
     tripTime: string | null;
     resumeTime: string | null;
+    lastResetTime?: string | null;
     dailyStartEquity: number | null;
     currentEquity: number | null;
     dailyLossPct: number | null;
@@ -124,7 +125,25 @@ interface DashboardData {
       dailyLossPct: number;
       consecutiveLosses: number;
       cooldownMinutes: number;
+      resetCooldownMinutes: number;
       enabled: boolean;
+    };
+    warmup: {
+      active: boolean;
+      remainingSeconds: number;
+      startupSync: {
+        positionsSynced: boolean;
+        ordersSynced: boolean;
+        breakerReconciled: boolean;
+        staleTradesClosed: number;
+        untrackedBrokerPositions: number;
+        openOrderCount: number;
+      };
+    };
+    resetCooldown: {
+      active: boolean;
+      remainingSeconds: number;
+      resumeTime: string | null;
     };
   };
   mlSummary: {
@@ -243,27 +262,39 @@ interface DashboardData {
     shadowModel: string | null;
     shadowModeEnabled: boolean;
     promotedAt: string | null;
+    resolvedTrades: {
+      total: number;
+      agreements: number;
+      disagreements: number;
+      disagreementEdge: number | null;
+      skipDecisionCount: number;
+      skipAccuracy: number | null;
+      heuristicWinRate: number | null;
+      logisticWinRate: number | null;
+      heuristicOnlyWins: number;
+      logisticOnlyWins: number;
+    };
+    signalAgreement: {
+      total: number;
+      agreementRate: number | null;
+      disagreementRate: number | null;
+    };
     totalEvaluations: number;
     resolvedEvaluations: number;
     agreementRate: number | null;
-    agreementTradeCount: number;
-    agreementResolvedCount: number;
-    agreementWinRate: number | null;
     disagreementCount: number;
     disagreementResolvedCount: number;
     disagreementWinRate: number | null;
-    heuristicTradeCount: number;
-    logisticTradeCount: number;
     heuristicRealizedWinRate: number | null;
     logisticRealizedWinRate: number | null;
     heuristicOnlyWins: number;
     logisticOnlyWins: number;
-    unresolvedLogisticOnlyCalls: number;
     promotionGate: {
-      minimumEvaluationsMet: boolean;
-      disagreementEdgeMet: boolean;
-      realizedWinRateMet: boolean;
+      sufficientResolved: boolean;
+      logisticWinsDisagreements: boolean;
+      logisticSkipAccuracyMet: boolean;
       canPromote: boolean;
+      blockerReason: string | null;
     };
   };
   signals: Array<{
@@ -489,7 +520,10 @@ function formatMinutesUntil(ts: string | null): string {
 }
 
 function getCircuitBreakerTone(circuitBreaker: DashboardData["circuitBreaker"]): string {
-  if (circuitBreaker.status !== "active") return "border-red-500/40 bg-red-500/10";
+  if (circuitBreaker.status === "tripped") return "border-red-500/40 bg-red-500/10";
+  if (circuitBreaker.status === "warming_up" || circuitBreaker.status === "cooldown") {
+    return "border-amber-500/40 bg-amber-500/10";
+  }
   const dailyRatio =
     circuitBreaker.config.dailyLossPct > 0
       ? Math.abs(circuitBreaker.dailyLossPct ?? 0) / circuitBreaker.config.dailyLossPct
@@ -1188,7 +1222,9 @@ export default function Dashboard() {
                 className={
                   circuitBreaker.status === "active"
                     ? "border-green-500/30 text-green-500"
-                    : "border-red-500/30 text-red-500"
+                    : circuitBreaker.status === "warming_up" || circuitBreaker.status === "cooldown"
+                      ? "border-amber-500/30 text-amber-500"
+                      : "border-red-500/30 text-red-500"
                 }
               >
                 {circuitBreaker.status.toUpperCase()}
@@ -1198,7 +1234,16 @@ export default function Dashboard() {
           <CardContent className="px-4 pb-4 pt-0">
             <div className="grid gap-3 md:grid-cols-3">
               <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
-                <p className="text-foreground">
+                {circuitBreaker.warmup.active ? (
+                  <>
+                    <p className="text-foreground">Startup safe mode active</p>
+                    <p className="mt-1 text-muted-foreground">
+                      New entries blocked for {circuitBreaker.warmup.remainingSeconds}s more.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-foreground">
                   Daily P&amp;L: {formatRatioPctCompact(circuitBreaker.dailyLossPct)}
                   {" / "}
                   -{(circuitBreaker.config.dailyLossPct * 100).toFixed(1)}% limit
@@ -1206,22 +1251,52 @@ export default function Dashboard() {
                 <p className="mt-1 text-muted-foreground">
                   Start equity {circuitBreaker.dailyStartEquity == null ? "—" : formatCurrency(circuitBreaker.dailyStartEquity)}
                 </p>
+                  </>
+                )}
               </div>
               <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
-                <p className="text-foreground">
+                {circuitBreaker.warmup.active ? (
+                  <>
+                    <p className="text-foreground">
+                      Position sync: {circuitBreaker.warmup.startupSync.positionsSynced ? "✓ complete" : "pending"}
+                    </p>
+                    <p className="mt-1 text-muted-foreground">
+                      Order sync: {circuitBreaker.warmup.startupSync.ordersSynced ? "✓ complete" : "pending"}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-foreground">
                   Consecutive losses: {circuitBreaker.consecutiveLosses} / {circuitBreaker.config.consecutiveLosses}
                 </p>
                 <p className="mt-1 text-muted-foreground">
                   Trades blocked today: {circuitBreaker.tradesBlockedToday}
                 </p>
+                  </>
+                )}
               </div>
               <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
-                <p className="text-foreground">
+                {circuitBreaker.warmup.active ? (
+                  <>
+                    <p className="text-foreground">
+                      Breaker state: {circuitBreaker.warmup.startupSync.breakerReconciled ? "✓ reconciled" : "pending"}
+                    </p>
+                    <p className="mt-1 text-muted-foreground">
+                      {circuitBreaker.warmup.startupSync.staleTradesClosed > 0
+                        ? `${circuitBreaker.warmup.startupSync.staleTradesClosed} stale DB trades closed during sync`
+                        : `${circuitBreaker.warmup.startupSync.untrackedBrokerPositions} broker positions not managed by this bot`}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-foreground">
                   Resume: {circuitBreaker.resumeTime ? formatTime(circuitBreaker.resumeTime) : "Active now"}
                 </p>
                 <p className="mt-1 text-muted-foreground">
                   {circuitBreaker.resumeTime ? `In ${formatMinutesUntil(circuitBreaker.resumeTime)}` : "No cooldown pending"}
                 </p>
+                  </>
+                )}
               </div>
             </div>
             <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -1242,7 +1317,9 @@ export default function Dashboard() {
                 {resetCircuitBreaker.isPending ? "Resetting…" : "Reset"}
               </Button>
               <span className="text-[10px] text-muted-foreground">
-                Auto-resume after {circuitBreaker.config.cooldownMinutes} minutes unless reset manually.
+                {circuitBreaker.resetCooldown.active
+                  ? `Post-reset cooldown active for ${Math.ceil(circuitBreaker.resetCooldown.remainingSeconds / 60)} more min.`
+                  : `Auto-resume after ${circuitBreaker.config.cooldownMinutes} minutes unless reset manually.`}
               </span>
             </div>
           </CardContent>
@@ -2106,53 +2183,57 @@ export default function Dashboard() {
                     </div>
                     <div className="mt-3 grid gap-3 md:grid-cols-4">
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Agreement Rate</p>
-                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.agreementRate)}</p>
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Signal Agreement Rate</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.signalAgreement.agreementRate)}</p>
                         <p className="text-[10px] text-muted-foreground">
-                          {shadowSummary.totalEvaluations} shadow evaluations
+                          {shadowSummary.signalAgreement.total} signal evaluations
                         </p>
                       </div>
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3">
                         <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Disagreement Edge</p>
-                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.disagreementWinRate)}</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.resolvedTrades.disagreementEdge)}</p>
                         <p className="text-[10px] text-muted-foreground">
-                          Logistic right on disagreements
+                          Resolved trade disagreements only
                         </p>
                       </div>
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3">
                         <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Heuristic Win Rate</p>
-                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.heuristicRealizedWinRate)}</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.resolvedTrades.heuristicWinRate)}</p>
                         <p className="text-[10px] text-muted-foreground">
-                          {shadowSummary.heuristicTradeCount} resolved live-model trades
+                          Outcome-resolved trade pool
                         </p>
                       </div>
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Logistic Win Rate</p>
-                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.logisticRealizedWinRate)}</p>
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Skip Accuracy</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.resolvedTrades.skipAccuracy)}</p>
                         <p className="text-[10px] text-muted-foreground">
-                          {shadowSummary.logisticTradeCount} resolved shadow-trade votes
+                          Logistic skip calls on resolved disagreements
                         </p>
                       </div>
                     </div>
                     <div className="mt-3 grid gap-3 lg:grid-cols-2">
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
-                        <p className="text-foreground">Decision stats</p>
-                        <p className="mt-1 text-muted-foreground">Resolved evaluations: {shadowSummary.resolvedEvaluations}</p>
-                        <p className="text-muted-foreground">Agreements with outcomes: {shadowSummary.agreementResolvedCount}</p>
-                        <p className="text-muted-foreground">Agreement win rate: {formatRatioPctCompact(shadowSummary.agreementWinRate)}</p>
-                        <p className="text-muted-foreground">Resolved disagreements: {shadowSummary.disagreementResolvedCount}</p>
-                        <p className="text-muted-foreground">Unresolved logistic-only calls: {shadowSummary.unresolvedLogisticOnlyCalls}</p>
+                        <p className="text-foreground">Outcome-resolved trades</p>
+                        <p className="mt-1 text-muted-foreground">Resolved trade evaluations: {shadowSummary.resolvedTrades.total}</p>
+                        <p className="text-muted-foreground">Resolved agreements: {shadowSummary.resolvedTrades.agreements}</p>
+                        <p className="text-muted-foreground">Resolved disagreements: {shadowSummary.resolvedTrades.disagreements}</p>
+                        <p className="text-muted-foreground">Disagreement edge: {formatRatioPctCompact(shadowSummary.resolvedTrades.disagreementEdge)}</p>
+                        <p className="text-muted-foreground">Skip decisions: {shadowSummary.resolvedTrades.skipDecisionCount}</p>
+                        <p className="text-muted-foreground">Skip accuracy: {formatRatioPctCompact(shadowSummary.resolvedTrades.skipAccuracy)}</p>
+                        <p className="text-muted-foreground">
+                          Heuristic-only wins: {shadowSummary.resolvedTrades.heuristicOnlyWins} · Logistic-only wins: {shadowSummary.resolvedTrades.logisticOnlyWins}
+                        </p>
                       </div>
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
                         <p className="text-foreground">Promotion gate</p>
-                        <p className={shadowSummary.promotionGate.minimumEvaluationsMet ? "mt-1 text-green-500" : "mt-1 text-muted-foreground"}>
-                          {shadowSummary.promotionGate.minimumEvaluationsMet ? "Passed" : "Waiting"}: 20+ evaluations
+                        <p className={shadowSummary.promotionGate.sufficientResolved ? "mt-1 text-green-500" : "mt-1 text-muted-foreground"}>
+                          {shadowSummary.promotionGate.sufficientResolved ? "Passed" : "Waiting"}: 20+ resolved disagreements
                         </p>
-                        <p className={shadowSummary.promotionGate.disagreementEdgeMet ? "text-green-500" : "text-muted-foreground"}>
-                          {shadowSummary.promotionGate.disagreementEdgeMet ? "Passed" : "Waiting"}: disagreement win rate &gt; 55%
+                        <p className={shadowSummary.promotionGate.logisticWinsDisagreements ? "text-green-500" : "text-muted-foreground"}>
+                          {shadowSummary.promotionGate.logisticWinsDisagreements ? "Passed" : "Waiting"}: disagreement win rate &gt; 55%
                         </p>
-                        <p className={shadowSummary.promotionGate.realizedWinRateMet ? "text-green-500" : "text-muted-foreground"}>
-                          {shadowSummary.promotionGate.realizedWinRateMet ? "Passed" : "Waiting"}: logistic realized win rate &ge; heuristic
+                        <p className={shadowSummary.promotionGate.logisticSkipAccuracyMet ? "text-green-500" : "text-muted-foreground"}>
+                          {shadowSummary.promotionGate.logisticSkipAccuracyMet ? "Passed" : "Waiting"}: skip accuracy &ge; 60%
                         </p>
                         <p className="mt-1 text-muted-foreground">
                           Heuristic-only wins: {shadowSummary.heuristicOnlyWins} · Logistic-only wins: {shadowSummary.logisticOnlyWins}

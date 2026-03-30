@@ -6,6 +6,7 @@ export interface CircuitBreakerConfig {
   dailyLossPct: number;
   consecutiveLosses: number;
   cooldownMinutes: number;
+  resetCooldownMinutes: number;
   enabled: boolean;
 }
 
@@ -25,6 +26,7 @@ const DEFAULT_CONFIG: CircuitBreakerConfig = {
   dailyLossPct: clampNumber(process.env.CIRCUIT_BREAKER_DAILY_LOSS_PCT, 0.03, 0.001, 0.25),
   consecutiveLosses: clampInt(process.env.CIRCUIT_BREAKER_CONSECUTIVE_LOSSES, 3, 1, 20),
   cooldownMinutes: clampInt(process.env.CIRCUIT_BREAKER_COOLDOWN_MINUTES, 60, 1, 1440),
+  resetCooldownMinutes: clampInt(process.env.BREAKER_RESET_COOLDOWN_MINUTES, 10, 0, 240),
   enabled: parseEnvBool(process.env.CIRCUIT_BREAKER_ENABLED, true),
 };
 
@@ -37,7 +39,7 @@ export class CircuitBreaker {
 
   constructor(
     private readonly config: CircuitBreakerConfig,
-    private readonly flattenAllPositions: (reason: string) => Promise<void>,
+    private readonly flattenAllPositionsOnManualTrip: (reason: string) => Promise<void>,
   ) {}
 
   async initializeDay(equity: number): Promise<void> {
@@ -77,6 +79,17 @@ export class CircuitBreaker {
     await this.checkCooldownExpiry();
     const state = await this.getOrCreateTodayState();
     if (state.status === "active") {
+      const resetCooldown = getResetCooldown(state.lastResetTime, this.config.resetCooldownMinutes);
+      if (resetCooldown.active) {
+        return {
+          allowed: false,
+          status: "cooldown",
+          reason: `Post-reset cooldown: ${resetCooldown.remainingMinutes} min remaining`,
+          resumeTime: resetCooldown.resumeTime,
+          dailyLossPct: state.dailyLossPct ?? 0,
+          consecutiveLosses: state.consecutiveLosses,
+        };
+      }
       return {
         allowed: true,
         status: "active",
@@ -112,6 +125,7 @@ export class CircuitBreaker {
       tripReason: state.tripReason,
       tripTime: state.tripTime,
       resumeTime: state.resumeTime,
+      lastResetTime: state.lastResetTime,
       dailyStartEquity,
       currentEquity: outcome.currentEquity,
       dailyLossPct,
@@ -144,6 +158,7 @@ export class CircuitBreaker {
       tripReason: null,
       tripTime: null,
       resumeTime: null,
+      lastResetTime: null,
       currentEquity: state.currentEquity,
       dailyStartEquity: state.dailyStartEquity,
       dailyLossPct: state.dailyLossPct ?? 0,
@@ -161,12 +176,14 @@ export class CircuitBreaker {
 
   async resetManually(): Promise<void> {
     const state = await this.getOrCreateTodayState();
+    const resetAt = new Date().toISOString();
     await storage.upsertCircuitBreakerState({
       date: state.date,
       status: "active",
       tripReason: null,
       tripTime: null,
       resumeTime: null,
+      lastResetTime: resetAt,
       currentEquity: state.currentEquity,
       dailyStartEquity: state.dailyStartEquity,
       dailyLossPct: state.dailyLossPct ?? 0,
@@ -174,6 +191,9 @@ export class CircuitBreaker {
       tradesBlockedToday: state.tradesBlockedToday,
       updatedAt: new Date().toISOString(),
     });
+    console.log(
+      `[CIRCUIT BREAKER] Manual reset. Entry cooldown: ${this.config.resetCooldownMinutes}min`,
+    );
   }
 
   async getStatus(): Promise<CircuitBreakerStateRow> {
@@ -192,6 +212,7 @@ export class CircuitBreaker {
       tripReason: null,
       tripTime: null,
       resumeTime: null,
+      lastResetTime: null,
       dailyStartEquity: equity ?? null,
       currentEquity: equity ?? null,
       dailyLossPct: 0,
@@ -206,13 +227,16 @@ export class CircuitBreaker {
     const resumeTime = new Date(now.getTime() + this.config.cooldownMinutes * 60_000);
     this.trippingDates.add(state.date);
     try {
-      await this.flattenAllPositions(`circuit_breaker_${reason}`);
+      if (reason === "manual") {
+        await this.flattenAllPositionsOnManualTrip(`circuit_breaker_${reason}`);
+      }
       await storage.upsertCircuitBreakerState({
         date: state.date,
         status: "tripped",
         tripReason: reason,
         tripTime: now.toISOString(),
         resumeTime: resumeTime.toISOString(),
+        lastResetTime: null,
         currentEquity: state.currentEquity,
         dailyStartEquity: state.dailyStartEquity,
         dailyLossPct: state.dailyLossPct ?? 0,
@@ -220,7 +244,15 @@ export class CircuitBreaker {
         tradesBlockedToday: state.tradesBlockedToday,
         updatedAt: now.toISOString(),
       });
-      console.log(`[CIRCUIT BREAKER] Tripped: ${reason}. Resume at ${resumeTime.toISOString()}`);
+      if (reason === "manual") {
+        console.log(
+          `[CIRCUIT BREAKER] Tripped: ${reason}. Portfolio flatten submitted. Resume at ${resumeTime.toISOString()}`,
+        );
+      } else {
+        console.log(
+          `[CIRCUIT BREAKER] Tripped: ${reason}. New entries blocked; existing positions remain under normal exit logic until ${resumeTime.toISOString()}`,
+        );
+      }
     } finally {
       this.trippingDates.delete(state.date);
     }
@@ -244,7 +276,34 @@ export function describeTripReason(
 }
 
 function describeBlockedReason(state: CircuitBreakerStateRow): string {
+  const resetCooldown = getResetCooldown(state.lastResetTime, DEFAULT_CONFIG.resetCooldownMinutes);
+  if (state.status === "active" && resetCooldown.active) {
+    return `Post-reset cooldown: ${resetCooldown.remainingMinutes} min remaining`;
+  }
   return describeTripReason(state.tripReason, DEFAULT_CONFIG);
+}
+
+function getResetCooldown(
+  lastResetTime: string | null | undefined,
+  cooldownMinutes: number,
+): { active: boolean; remainingMinutes: number; resumeTime?: string } {
+  if (!lastResetTime || cooldownMinutes <= 0) {
+    return { active: false, remainingMinutes: 0 };
+  }
+  const resetMs = new Date(lastResetTime).getTime();
+  if (!Number.isFinite(resetMs)) {
+    return { active: false, remainingMinutes: 0 };
+  }
+  const resumeMs = resetMs + cooldownMinutes * 60_000;
+  const remainingMs = resumeMs - Date.now();
+  if (remainingMs <= 0) {
+    return { active: false, remainingMinutes: 0 };
+  }
+  return {
+    active: true,
+    remainingMinutes: Math.max(1, Math.ceil(remainingMs / 60_000)),
+    resumeTime: new Date(resumeMs).toISOString(),
+  };
 }
 
 function computeDailyLossPct(

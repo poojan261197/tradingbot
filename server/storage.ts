@@ -299,6 +299,13 @@ export class MemStorage implements IStorage {
       .slice(0, limit);
   }
 
+  async getResolvedShadowEvaluations(limit = 200): Promise<ShadowEvaluationRow[]> {
+    return Array.from(this.shadowEvaluations.values())
+      .filter((row) => row.tradeId != null && row.outcome != null && row.resolvedAt != null)
+      .sort((a, b) => new Date(b.resolvedAt ?? b.entryTime).getTime() - new Date(a.resolvedAt ?? a.entryTime).getTime())
+      .slice(0, limit);
+  }
+
   async createShadowEvaluation(evaluation: InsertShadowEvaluation): Promise<ShadowEvaluationRow> {
     const id = this.shadowEvaluationId++;
     const row: ShadowEvaluationRow = {
@@ -339,7 +346,8 @@ export class MemStorage implements IStorage {
   async resolveShadowEvaluationsForTrade(
     tradeId: number,
     resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
-  ): Promise<void> {
+  ): Promise<number> {
+    let resolvedCount = 0;
     for (const [id, row] of Array.from(this.shadowEvaluations.entries())) {
       if (row.tradeId !== tradeId) continue;
       this.shadowEvaluations.set(id, {
@@ -348,7 +356,9 @@ export class MemStorage implements IStorage {
         pnl: resolution.pnl,
         resolvedAt: resolution.resolvedAt,
       });
+      resolvedCount += 1;
     }
+    return resolvedCount;
   }
 
   async getMlRuntimeConfig(): Promise<MlRuntimeConfigRow> {
@@ -385,6 +395,7 @@ export class MemStorage implements IStorage {
       tripReason: state.tripReason ?? existing?.tripReason ?? null,
       tripTime: state.tripTime ?? existing?.tripTime ?? null,
       resumeTime: state.resumeTime ?? existing?.resumeTime ?? null,
+      lastResetTime: state.lastResetTime ?? existing?.lastResetTime ?? null,
       dailyStartEquity: state.dailyStartEquity ?? existing?.dailyStartEquity ?? null,
       currentEquity: state.currentEquity ?? existing?.currentEquity ?? null,
       dailyLossPct: state.dailyLossPct ?? existing?.dailyLossPct ?? null,

@@ -10,7 +10,7 @@ import {
   getAlpacaPositions, getAlpacaAccount, getAlpacaClock, syncAlpacaState,
   restartAlpacaMarketDataStreams, getPrimaryMarketRegime,
   getDynamicExitSnapshot, getHistoricalPriceSeries, getWatchlistConfig, getSymbolMarketRegime,
-  getCircuitBreakerStatus, resetCircuitBreakerManually, tripCircuitBreakerManually,
+  getCircuitBreakerStatus, getEntryGuardStatus, resetCircuitBreakerManually, tripCircuitBreakerManually,
 } from "./trading-engine";
 import {
   backfillTradeFeatures,
@@ -151,6 +151,59 @@ function parseStrategyWeights(raw: string | null | undefined): Record<string, nu
   }
 }
 
+async function buildShadowSummaryPayload() {
+  const [resolvedTradeEvaluations, signalEvaluations, runtimeConfig] = await Promise.all([
+    storage.getResolvedShadowEvaluations(200),
+    storage.getRecentShadowEvaluations(500),
+    storage.getMlRuntimeConfig(),
+  ]);
+  return summarizeShadowEvaluations({
+    resolvedTradeEvaluations,
+    signalEvaluations,
+    runtimeConfig,
+  });
+}
+
+async function buildCircuitBreakerPayload() {
+  const [status, entryGuard] = await Promise.all([
+    getCircuitBreakerStatus(),
+    getEntryGuardStatus(),
+  ]);
+  const config = getCircuitBreakerConfig();
+  const startupWarmupActive = status.status === "active" && entryGuard.status === "warming_up";
+  const resetCooldownActive = status.status === "active" && entryGuard.status === "cooldown";
+  const mergedStatus = startupWarmupActive
+    ? "warming_up"
+    : resetCooldownActive
+      ? "cooldown"
+      : status.status;
+
+  return {
+    ...status,
+    status: mergedStatus,
+    resumeTime:
+      startupWarmupActive || resetCooldownActive
+        ? entryGuard.resumeTime
+        : status.resumeTime,
+    displayReason: startupWarmupActive
+      ? "Startup safe mode active."
+      : resetCooldownActive
+        ? entryGuard.reason
+        : describeTripReason(status.tripReason, config),
+    config,
+    warmup: {
+      active: startupWarmupActive,
+      remainingSeconds: startupWarmupActive ? entryGuard.remainingSeconds : 0,
+      startupSync: entryGuard.startupSync,
+    },
+    resetCooldown: {
+      active: resetCooldownActive,
+      remainingSeconds: resetCooldownActive ? entryGuard.remainingSeconds : 0,
+      resumeTime: resetCooldownActive ? entryGuard.resumeTime : null,
+    },
+  };
+}
+
 export async function registerRoutes(httpServer: Server, app: Express): Promise<void> {
   attachChartWebSocket(httpServer);
 
@@ -283,12 +336,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
-      const [shadowRows, runtimeConfig, latestModel] = await Promise.all([
-        storage.getRecentShadowEvaluations(500),
+      const [shadowSummary, runtimeConfig, latestModel] = await Promise.all([
+        buildShadowSummaryPayload(),
         storage.getMlRuntimeConfig(),
         storage.getLatestMlModel(),
       ]);
-      const shadowSummary = summarizeShadowEvaluations(shadowRows, runtimeConfig);
       const targetModel = parsed.data.modelVersion || latestModel?.version || "logistic-v1";
       if (!latestModel || latestModel.version !== targetModel) {
         return res.status(400).json({
@@ -321,13 +373,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get("/api/circuit-breaker", async (_req, res) => {
     try {
-      const status = await getCircuitBreakerStatus();
-      const config = getCircuitBreakerConfig();
-      res.json({
-        ...status,
-        displayReason: describeTripReason(status.tripReason, config),
-        config,
-      });
+      res.json(await buildCircuitBreakerPayload());
     } catch (err) {
       console.error("[circuit-breaker]", err);
       res.status(500).json({
@@ -347,8 +393,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
     try {
       await tripCircuitBreakerManually(parsed.data.reason ?? "Manual trip");
-      const status = await getCircuitBreakerStatus();
-      res.json(status);
+      res.json(await buildCircuitBreakerPayload());
     } catch (err) {
       console.error("[admin/circuit-breaker/trip]", err);
       res.status(500).json({
@@ -361,8 +406,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.post("/api/admin/circuit-breaker/reset", async (_req, res) => {
     try {
       await resetCircuitBreakerManually();
-      const status = await getCircuitBreakerStatus();
-      res.json(status);
+      res.json(await buildCircuitBreakerPayload());
     } catch (err) {
       console.error("[admin/circuit-breaker/reset]", err);
       res.status(500).json({
@@ -404,6 +448,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("[analytics/attribution]", err);
       res.status(500).json({
         error: "Failed to build attribution report",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/shadow-evaluation", async (_req, res) => {
+    try {
+      res.json(await buildShadowSummaryPayload());
+    } catch (err) {
+      console.error("[analytics/shadow-evaluation]", err);
+      res.status(500).json({
+        error: "Failed to build shadow summary",
         message: (err as Error).message,
       });
     }
@@ -802,7 +858,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Dashboard summary — merges real Alpaca data + bot signals
   app.get("/api/dashboard", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
-    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowRows, runtimeConfig, circuitBreakerStatus] = await Promise.all([
+    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowSummary, circuitBreakerStatus] = await Promise.all([
       storage.getPortfolio(),
       storage.getAgentReward(),
       storage.getOpenTrades(),
@@ -810,9 +866,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       storage.getEquityCurve(),
       storage.getClosedTrades(),
       storage.getLatestMlModel(),
-      storage.getRecentShadowEvaluations(500),
-      storage.getMlRuntimeConfig(),
-      getCircuitBreakerStatus(),
+      buildShadowSummaryPayload(),
+      buildCircuitBreakerPayload(),
     ]);
 
     const marketData = getMarketData();
@@ -823,9 +878,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const watchlistConfig = getWatchlistConfig();
     const mlSummary = summarizeHistoricalMlPerformance(closedTrades.slice(0, 500));
     const mlTrainingReport = buildCalibrationReport(closedTrades.slice(0, 500), latestMlModel);
-    const shadowSummary = summarizeShadowEvaluations(shadowRows, runtimeConfig);
-    const circuitConfig = getCircuitBreakerConfig();
-
     const openBotBySymbol = new Map(
       botOpenTrades.map((t) => [t.symbol, t] as const),
     );
@@ -1008,11 +1060,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       mlSummary,
       mlTrainingReport,
       shadowSummary,
-      circuitBreaker: {
-        ...circuitBreakerStatus,
-        displayReason: describeTripReason(circuitBreakerStatus.tripReason, circuitConfig),
-        config: circuitConfig,
-      },
+      circuitBreaker: circuitBreakerStatus,
       signals: enrichedSignals,
       equityCurve: equityCurve.slice(-100),
       marketData,
