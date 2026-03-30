@@ -1331,9 +1331,8 @@ function resolveMarkForTrade(
 
 function roundOrderPrice(price: number): number {
   if (!Number.isFinite(price) || price <= 0) return 0;
-  return price >= 1
-    ? Math.round(price * 100) / 100
-    : Math.round(price * 10000) / 10000;
+  // Alpaca options orders expect limit prices rounded to cents.
+  return round2(price);
 }
 
 async function submitOptionCloseOrder(params: {
