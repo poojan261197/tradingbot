@@ -475,6 +475,17 @@ export class DbStorage implements IStorage {
       .get();
   }
 
+  async getMlModel(version: string): Promise<MlModelRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(mlModels)
+      .where(eq(mlModels.version, version))
+      .orderBy(desc(mlModels.trainedAt), desc(mlModels.id))
+      .limit(1)
+      .get();
+  }
+
   async saveMlModel(model: InsertMlModel): Promise<MlModelRow> {
     await this.init();
     return this.db

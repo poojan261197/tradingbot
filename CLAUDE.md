@@ -213,12 +213,31 @@ Current progress:
 - `shared/schema.ts` / `server/storage.ts` / `server/db-storage.ts` - added `shadow_evaluations` plus `ml_runtime_config` so live-vs-shadow model comparisons are persisted and the active model can be promoted deliberately
 - `server/trading-engine.ts` / `server/ml/predictor.ts` - each signal now scores both `heuristic-v1` and `logistic-v1`, logs the comparison in shadow mode, and still only trades using the current live model from runtime config
 - `server/ml/shadow-evaluation.ts` / `server/routes.ts` / `client/src/pages/dashboard.tsx` - dashboard now shows agreement rate, disagreement edge, shadow win-rate comparisons, and a gated `Promote To Live` action
-- Promotion gate requires: 20+ shadow evaluations, logistic disagreement win rate > 55%, and logistic realized win rate >= heuristic realized win rate on resolved shadow-period trades
+- Promotion gate for filter-style logistic models now requires: 20+ resolved disagreements, logistic disagreement edge > 55%, and logistic skip accuracy >= 60%
 - `server/index.ts` / `server/routes.ts` - startup flow is now safer: the trading engine only starts after the HTTP server successfully binds to port `5000`, and duplicate `npm run dev` launches now fail fast instead of half-starting Alpaca websockets
 - Current live ML runtime state: `heuristic-v1` is still the active trading model, `logistic-v1` runs in shadow mode, and promotion remains blocked until live disagreement/outcome metrics satisfy the gate
 - After the first post-shadow rollout engine cycle on 2026-03-26, shadow logging was confirmed live with 21 evaluations recorded; models were fully aligned at that moment, so agreement rate was 100% and disagreement metrics were still warming up
 - Pending: shadow mode promotion decision once 20+ resolved disagreements accumulate
 - Pending: rolling retrain scaffold so the next candidate can enter shadow mode automatically
+
+## ML Model History
+
+### logistic-v1
+- Trained: 2026-03-26, 134 samples, 5 features
+- Holdout: AUC 0.6316, Brier 0.2466
+- Status: shadow mode as of 2026-03-30 after brief live promotion
+- Known issue: `regimeConfidence` dominates when regime is `uncertain`, collapsing live scores into a tight 38-44% band and freezing trading when the market stays in low-confidence regime conditions
+
+### logistic-v2
+- Trained: 2026-03-30, 154 samples, 11 features
+- Holdout: AUC 0.5202, Brier 0.3215
+- Status: persisted for analysis only, never deployed to live or shadow
+- Lesson: 11 features were too wide for a 154-sample dataset. Categorical regime encoding plus strategy features added variance without enough data to support them, and mild uncertain-regime oversampling (6 winners duplicated 2x) did not improve generalization
+
+### logistic-v3 (planned)
+- Wait for 30+ resolved shadow disagreements before training
+- Planned feature set: `signalStrength`, `momentumBias`, `meanReversionBias`, `regimeIsKnown` (binary), and `strategyType` only if holdout confirms it adds value
+- Target: beat `logistic-v1` holdout AUC 0.6316 with fewer features and avoid another uncertain-regime trading freeze
 
 **Phase 4.5 - Attribution & Weight Tuning (Complete)**
 - `server/analytics/strategy-attribution.ts` - strategy × regime attribution report built from closed trades and reconstructed entry regimes

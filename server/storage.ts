@@ -268,6 +268,11 @@ export class MemStorage implements IStorage {
     return this.latestMlModel;
   }
 
+  async getMlModel(version: string): Promise<MlModelRow | undefined> {
+    if (this.latestMlModel?.version === version) return this.latestMlModel;
+    return undefined;
+  }
+
   async saveMlModel(model: InsertMlModel): Promise<MlModelRow> {
     const nextId = (this.latestMlModel?.id ?? 0) + 1;
     const row: MlModelRow = {

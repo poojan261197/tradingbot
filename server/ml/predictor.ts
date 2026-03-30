@@ -14,7 +14,7 @@ export interface MlPrediction {
   decision: "allow" | "block";
   score: number;
   summary: string;
-  model: "heuristic-v1" | "logistic-v1";
+  model: "heuristic-v1" | "logistic-v1" | "logistic-v2";
 }
 
 export function predictSignalProbability(features: MlFeatureVector): MlPrediction {
@@ -68,7 +68,7 @@ export function predictSignalProbabilityFromModel(
   features: MlFeatureVector,
   model: MlModelRow,
 ): MlPrediction | null {
-  if (model.version !== "logistic-v1") return null;
+  if (model.version !== "logistic-v1" && model.version !== "logistic-v2") return null;
   try {
     const featureNames = JSON.parse(model.featureNamesJson) as Array<keyof MlFeatureVector>;
     const coefficients = JSON.parse(model.coefficientsJson) as number[];
@@ -103,7 +103,7 @@ export function predictSignalProbabilityFromModel(
         decision === "allow"
           ? `Logistic model supports trade (${round(probability * 100, 1)}%)`
           : `Logistic model would skip (${round(probability * 100, 1)}%)`,
-      model: "logistic-v1",
+      model: model.version as "logistic-v1" | "logistic-v2",
     };
   } catch {
     return null;

@@ -62,6 +62,7 @@ export interface IStorage {
   clearExternalApiKeys(): Promise<void>;
 
   getLatestMlModel(): Promise<MlModelRow | undefined>;
+  getMlModel(version: string): Promise<MlModelRow | undefined>;
   saveMlModel(model: InsertMlModel): Promise<MlModelRow>;
 
   getRecentShadowEvaluations(limit?: number): Promise<ShadowEvaluationRow[]>;

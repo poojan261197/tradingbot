@@ -1,5 +1,5 @@
 import { storage } from "./storage";
-import type { Trade, InsertTrade, InsertSignal } from "@shared/schema";
+import type { Trade, InsertTrade, InsertSignal, MlRuntimeConfigRow } from "@shared/schema";
 import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
 import { torontoCalendarYmd, torontoTodayYmd } from "@shared/toronto-time";
 import * as alpaca from "./alpaca-client";
@@ -751,7 +751,7 @@ function chooseLiveMlPrediction(
   logisticPrediction: MlPrediction | null,
 ): ShadowDecisionSnapshot {
   const livePrediction =
-    activeModel === "logistic-v1" && logisticPrediction != null
+    activeModel.startsWith("logistic-") && logisticPrediction != null
       ? logisticPrediction
       : heuristicPrediction;
   const heuristicDecision = toTradeDecision(heuristicPrediction);
@@ -770,6 +770,12 @@ function chooseLiveMlPrediction(
         ? heuristicDecision === logisticDecision
         : false,
   };
+}
+
+function resolveConfiguredLogisticModelVersion(runtimeConfig: MlRuntimeConfigRow): string | null {
+  if (runtimeConfig.liveModel.startsWith("logistic-")) return runtimeConfig.liveModel;
+  if (runtimeConfig.shadowModel?.startsWith("logistic-")) return runtimeConfig.shadowModel;
+  return null;
 }
 
 function serializeMlFeatures(features?: MlFeatureVector | null): string | null {
@@ -2080,10 +2086,11 @@ export async function startTradingEngine() {
         maybeLogEntryGuard(entryGuard);
         return;
       }
-      const [runtimeConfig, latestMlModel] = await Promise.all([
-        storage.getMlRuntimeConfig(),
-        storage.getLatestMlModel(),
-      ]);
+      const runtimeConfig = await storage.getMlRuntimeConfig();
+      const configuredLogisticModelVersion = resolveConfiguredLogisticModelVersion(runtimeConfig);
+      const latestMlModel = configuredLogisticModelVersion
+        ? await storage.getMlModel(configuredLogisticModelVersion)
+        : undefined;
 
       const symbols: string[] = [
         ...(isOpen ? WATCHLIST_STOCKS : []),
