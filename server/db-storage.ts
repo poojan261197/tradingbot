@@ -2,7 +2,7 @@ import fs from "fs";
 import path from "path";
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { asc, desc, eq } from "drizzle-orm";
+import { asc, desc, eq, sql } from "drizzle-orm";
 import {
   trades,
   agentRewards,
@@ -177,6 +177,7 @@ export class DbStorage implements IStorage {
         mlThreshold: t.mlThreshold ?? null,
         mlModel: t.mlModel ?? null,
         mlFeaturesJson: t.mlFeaturesJson ?? null,
+        explorationTrade: t.explorationTrade ?? false,
         timestamp: t.timestamp,
         closedAt: t.closedAt ?? null,
       })
@@ -475,6 +476,17 @@ export class DbStorage implements IStorage {
       .get();
   }
 
+  async getMlModel(version: string): Promise<MlModelRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(mlModels)
+      .where(eq(mlModels.version, version))
+      .orderBy(desc(mlModels.trainedAt), desc(mlModels.id))
+      .limit(1)
+      .get();
+  }
+
   async saveMlModel(model: InsertMlModel): Promise<MlModelRow> {
     await this.init();
     return this.db
@@ -507,6 +519,17 @@ export class DbStorage implements IStorage {
       .select()
       .from(shadowEvaluations)
       .orderBy(desc(shadowEvaluations.entryTime), desc(shadowEvaluations.id))
+      .limit(limit)
+      .all();
+  }
+
+  async getResolvedShadowEvaluations(limit = 200): Promise<ShadowEvaluationRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(shadowEvaluations)
+      .where(sql`${shadowEvaluations.tradeId} is not null and ${shadowEvaluations.outcome} is not null and ${shadowEvaluations.resolvedAt} is not null`)
+      .orderBy(desc(shadowEvaluations.resolvedAt), desc(shadowEvaluations.id))
       .limit(limit)
       .all();
   }
@@ -563,9 +586,9 @@ export class DbStorage implements IStorage {
   async resolveShadowEvaluationsForTrade(
     tradeId: number,
     resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
-  ): Promise<void> {
+  ): Promise<number> {
     await this.init();
-    this.db
+    const result = this.db
       .update(shadowEvaluations)
       .set({
         outcome: resolution.outcome,
@@ -574,6 +597,7 @@ export class DbStorage implements IStorage {
       })
       .where(eq(shadowEvaluations.tradeId, tradeId))
       .run();
+    return result.changes ?? 0;
   }
 
   async getMlRuntimeConfig(): Promise<MlRuntimeConfigRow> {
@@ -667,6 +691,7 @@ export class DbStorage implements IStorage {
         tripReason: state.tripReason ?? null,
         tripTime: state.tripTime ?? null,
         resumeTime: state.resumeTime ?? null,
+        lastResetTime: state.lastResetTime ?? null,
         dailyStartEquity: state.dailyStartEquity ?? null,
         currentEquity: state.currentEquity ?? null,
         dailyLossPct: state.dailyLossPct ?? null,

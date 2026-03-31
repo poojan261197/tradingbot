@@ -10,7 +10,7 @@ import {
   getAlpacaPositions, getAlpacaAccount, getAlpacaClock, syncAlpacaState,
   restartAlpacaMarketDataStreams, getPrimaryMarketRegime,
   getDynamicExitSnapshot, getHistoricalPriceSeries, getWatchlistConfig, getSymbolMarketRegime,
-  getCircuitBreakerStatus, resetCircuitBreakerManually, tripCircuitBreakerManually,
+  getCircuitBreakerStatus, getEntryGuardStatus, resetCircuitBreakerManually, tripCircuitBreakerManually,
 } from "./trading-engine";
 import {
   backfillTradeFeatures,
@@ -20,6 +20,14 @@ import {
 } from "./ml/model-training";
 import { summarizeShadowEvaluations } from "./ml/shadow-evaluation";
 import { buildAttributionReport } from "./analytics/strategy-attribution";
+import {
+  buildDailyPnLSeries,
+  buildPerformanceSummary,
+  buildRollingWinRateSeries,
+  buildStrategyBreakdown,
+  buildTradeLogPage,
+  collectTradeDateKeys,
+} from "./analytics/performance";
 import {
   generateWeightRecommendations,
   normalizeCurrentRegime,
@@ -93,9 +101,10 @@ function normalizeMlDecision(value: string | null | undefined): "allow" | "block
 function normalizeSignalStatus(
   value: string | null | undefined,
   reason?: string | null,
-): "candidate" | "filtered" | "executed" {
-  if (value === "filtered" || value === "executed") return value;
+): "candidate" | "filtered" | "executed" | "execution_blocked" {
+  if (value === "filtered" || value === "executed" || value === "execution_blocked") return value;
   if (reason?.startsWith("EXECUTED:")) return "executed";
+  if (reason?.startsWith("EXECUTION BLOCKED:")) return "execution_blocked";
   if (reason?.startsWith("FILTERED:")) return "filtered";
   return "candidate";
 }
@@ -105,6 +114,21 @@ function parsePositiveIntQuery(value: unknown, fallback?: number): number | unde
   const parsed = parseInt(String(value), 10);
   if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
   return parsed;
+}
+
+function parseDaysQuery(value: unknown): number | "all" {
+  if (typeof value === "string" && value.trim().toLowerCase() === "all") return "all";
+  const parsed = parsePositiveIntQuery(value);
+  if (parsed === 30 || parsed === 90 || parsed === 365) return parsed;
+  return "all";
+}
+
+function parseSortDirection(value: unknown): "asc" | "desc" {
+  return value === "asc" ? "asc" : "desc";
+}
+
+function parseTradeSortBy(value: unknown): "entryTime" | "profitLoss" | "holdMinutes" {
+  return value === "profitLoss" || value === "holdMinutes" ? value : "entryTime";
 }
 
 function parseStrategyWeights(raw: string | null | undefined): Record<string, number> {
@@ -126,6 +150,59 @@ function parseStrategyWeights(raw: string | null | undefined): Record<string, nu
   } catch {
     return fallback;
   }
+}
+
+async function buildShadowSummaryPayload() {
+  const [resolvedTradeEvaluations, signalEvaluations, runtimeConfig] = await Promise.all([
+    storage.getResolvedShadowEvaluations(200),
+    storage.getRecentShadowEvaluations(500),
+    storage.getMlRuntimeConfig(),
+  ]);
+  return summarizeShadowEvaluations({
+    resolvedTradeEvaluations,
+    signalEvaluations,
+    runtimeConfig,
+  });
+}
+
+async function buildCircuitBreakerPayload() {
+  const [status, entryGuard] = await Promise.all([
+    getCircuitBreakerStatus(),
+    getEntryGuardStatus(),
+  ]);
+  const config = getCircuitBreakerConfig();
+  const startupWarmupActive = status.status === "active" && entryGuard.status === "warming_up";
+  const resetCooldownActive = status.status === "active" && entryGuard.status === "cooldown";
+  const mergedStatus = startupWarmupActive
+    ? "warming_up"
+    : resetCooldownActive
+      ? "cooldown"
+      : status.status;
+
+  return {
+    ...status,
+    status: mergedStatus,
+    resumeTime:
+      startupWarmupActive || resetCooldownActive
+        ? entryGuard.resumeTime
+        : status.resumeTime,
+    displayReason: startupWarmupActive
+      ? "Startup safe mode active."
+      : resetCooldownActive
+        ? entryGuard.reason
+        : describeTripReason(status.tripReason, config),
+    config,
+    warmup: {
+      active: startupWarmupActive,
+      remainingSeconds: startupWarmupActive ? entryGuard.remainingSeconds : 0,
+      startupSync: entryGuard.startupSync,
+    },
+    resetCooldown: {
+      active: resetCooldownActive,
+      remainingSeconds: resetCooldownActive ? entryGuard.remainingSeconds : 0,
+      resumeTime: resetCooldownActive ? entryGuard.resumeTime : null,
+    },
+  };
 }
 
 export async function registerRoutes(httpServer: Server, app: Express): Promise<void> {
@@ -260,14 +337,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
-      const [shadowRows, runtimeConfig, latestModel] = await Promise.all([
-        storage.getRecentShadowEvaluations(500),
+      const [shadowSummary, runtimeConfig] = await Promise.all([
+        buildShadowSummaryPayload(),
         storage.getMlRuntimeConfig(),
-        storage.getLatestMlModel(),
       ]);
-      const shadowSummary = summarizeShadowEvaluations(shadowRows, runtimeConfig);
-      const targetModel = parsed.data.modelVersion || latestModel?.version || "logistic-v1";
-      if (!latestModel || latestModel.version !== targetModel) {
+      const targetModel =
+        parsed.data.modelVersion ||
+        runtimeConfig.shadowModel ||
+        "logistic-v1";
+      const trainedModel = await storage.getMlModel(targetModel);
+      if (!trainedModel) {
         return res.status(400).json({
           error: "Promotion failed",
           message: `No trained ${targetModel} model is available to promote.`,
@@ -298,13 +377,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get("/api/circuit-breaker", async (_req, res) => {
     try {
-      const status = await getCircuitBreakerStatus();
-      const config = getCircuitBreakerConfig();
-      res.json({
-        ...status,
-        displayReason: describeTripReason(status.tripReason, config),
-        config,
-      });
+      res.json(await buildCircuitBreakerPayload());
     } catch (err) {
       console.error("[circuit-breaker]", err);
       res.status(500).json({
@@ -324,8 +397,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
     try {
       await tripCircuitBreakerManually(parsed.data.reason ?? "Manual trip");
-      const status = await getCircuitBreakerStatus();
-      res.json(status);
+      res.json(await buildCircuitBreakerPayload());
     } catch (err) {
       console.error("[admin/circuit-breaker/trip]", err);
       res.status(500).json({
@@ -338,8 +410,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.post("/api/admin/circuit-breaker/reset", async (_req, res) => {
     try {
       await resetCircuitBreakerManually();
-      const status = await getCircuitBreakerStatus();
-      res.json(status);
+      res.json(await buildCircuitBreakerPayload());
     } catch (err) {
       console.error("[admin/circuit-breaker/reset]", err);
       res.status(500).json({
@@ -386,6 +457,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  app.get("/api/analytics/shadow-evaluation", async (_req, res) => {
+    try {
+      res.json(await buildShadowSummaryPayload());
+    } catch (err) {
+      console.error("[analytics/shadow-evaluation]", err);
+      res.status(500).json({
+        error: "Failed to build shadow summary",
+        message: (err as Error).message,
+      });
+    }
+  });
+
   app.get("/api/analytics/recommendations", async (req, res) => {
     try {
       const days = parsePositiveIntQuery(req.query.days, 90) ?? 90;
@@ -419,6 +502,134 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("[analytics/recommendations]", err);
       res.status(500).json({
         error: "Failed to build recommendations",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/performance/summary", async (_req, res) => {
+    try {
+      const closedTrades = await storage.getClosedTrades();
+      const summary = buildPerformanceSummary(closedTrades);
+      res.json(summary);
+    } catch (err) {
+      console.error("[analytics/performance/summary]", err);
+      res.status(500).json({
+        error: "Failed to build performance summary",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/performance/daily", async (req, res) => {
+    try {
+      const days = parseDaysQuery(req.query.days);
+      const closedTrades = await storage.getClosedTrades();
+      const daily = buildDailyPnLSeries(closedTrades, days);
+      res.json(daily);
+    } catch (err) {
+      console.error("[analytics/performance/daily]", err);
+      res.status(500).json({
+        error: "Failed to build daily performance",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/performance/winrate", async (req, res) => {
+    try {
+      const window = parsePositiveIntQuery(req.query.window, 10) ?? 10;
+      const closedTrades = await storage.getClosedTrades();
+      const series = buildRollingWinRateSeries(closedTrades, window);
+      res.json(series);
+    } catch (err) {
+      console.error("[analytics/performance/winrate]", err);
+      res.status(500).json({
+        error: "Failed to build win-rate series",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/performance/strategies", async (req, res) => {
+    try {
+      const days = parseDaysQuery(req.query.days);
+      const closedTrades = await storage.getClosedTrades();
+      const rows = buildStrategyBreakdown(closedTrades, days);
+      res.json(rows);
+    } catch (err) {
+      console.error("[analytics/performance/strategies]", err);
+      res.status(500).json({
+        error: "Failed to build strategy breakdown",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/performance/trades", async (req, res) => {
+    try {
+      const page = parsePositiveIntQuery(req.query.page, 1) ?? 1;
+      const limit = parsePositiveIntQuery(req.query.limit, 50) ?? 50;
+      const strategy =
+        typeof req.query.strategy === "string" && req.query.strategy.trim().length > 0
+          ? req.query.strategy.trim()
+          : null;
+      const outcome =
+        req.query.outcome === "win" || req.query.outcome === "loss" || req.query.outcome === "breakeven"
+          ? req.query.outcome
+          : null;
+      const symbol =
+        typeof req.query.symbol === "string" && req.query.symbol.trim().length > 0
+          ? req.query.symbol.trim()
+          : null;
+      const dateFrom =
+        typeof req.query.dateFrom === "string" && isValidCalendarDayParam(req.query.dateFrom)
+          ? req.query.dateFrom
+          : null;
+      const dateTo =
+        typeof req.query.dateTo === "string" && isValidCalendarDayParam(req.query.dateTo)
+          ? req.query.dateTo
+          : null;
+      const sortBy = parseTradeSortBy(req.query.sortBy);
+      const sortDir = parseSortDirection(req.query.sortDir);
+
+      const [closedTrades, shadowRows] = await Promise.all([
+        storage.getClosedTrades(),
+        storage.getRecentShadowEvaluations(2000),
+      ]);
+      const shadowByTradeId = new Map(
+        shadowRows
+          .filter((row) => row.tradeId != null)
+          .map((row) => [row.tradeId as number, row] as const),
+      );
+      const circuitDates = collectTradeDateKeys(closedTrades);
+      const circuitStates = await Promise.all(
+        circuitDates.map(async (date) => [date, await storage.getCircuitBreakerState(date)] as const),
+      );
+      const circuitBreakerByDate = new Map(circuitStates);
+
+      const payload = buildTradeLogPage({
+        trades: closedTrades,
+        filters: {
+          page,
+          limit,
+          strategy,
+          outcome,
+          symbol,
+          dateFrom,
+          dateTo,
+          sortBy,
+          sortDir,
+        },
+        circuitBreakerByDate,
+        shadowByTradeId,
+      });
+
+      res.json(payload);
+    } catch (err) {
+      console.error("[analytics/performance/trades]", err);
+      res.status(500).json({
+        error: "Failed to build trade log",
         message: (err as Error).message,
       });
     }
@@ -651,17 +862,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Dashboard summary — merges real Alpaca data + bot signals
   app.get("/api/dashboard", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
-    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowRows, runtimeConfig, circuitBreakerStatus] = await Promise.all([
+    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowSummary, circuitBreakerStatus] = await Promise.all([
       storage.getPortfolio(),
       storage.getAgentReward(),
       storage.getOpenTrades(),
-      storage.getSignalsForTorontoDay(calendarDay, 500),
+      storage.getSignalsForTorontoDay(calendarDay, 2000),
       storage.getEquityCurve(),
       storage.getClosedTrades(),
       storage.getLatestMlModel(),
-      storage.getRecentShadowEvaluations(500),
-      storage.getMlRuntimeConfig(),
-      getCircuitBreakerStatus(),
+      buildShadowSummaryPayload(),
+      buildCircuitBreakerPayload(),
     ]);
 
     const marketData = getMarketData();
@@ -672,9 +882,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const watchlistConfig = getWatchlistConfig();
     const mlSummary = summarizeHistoricalMlPerformance(closedTrades.slice(0, 500));
     const mlTrainingReport = buildCalibrationReport(closedTrades.slice(0, 500), latestMlModel);
-    const shadowSummary = summarizeShadowEvaluations(shadowRows, runtimeConfig);
-    const circuitConfig = getCircuitBreakerConfig();
-
     const openBotBySymbol = new Map(
       botOpenTrades.map((t) => [t.symbol, t] as const),
     );
@@ -857,11 +1064,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       mlSummary,
       mlTrainingReport,
       shadowSummary,
-      circuitBreaker: {
-        ...circuitBreakerStatus,
-        displayReason: describeTripReason(circuitBreakerStatus.tripReason, circuitConfig),
-        config: circuitConfig,
-      },
+      circuitBreaker: circuitBreakerStatus,
       signals: enrichedSignals,
       equityCurve: equityCurve.slice(-100),
       marketData,
@@ -923,7 +1126,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Signals — optional ?day=YYYY-MM-DD (Toronto calendar day, default today)
   app.get("/api/signals", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
-    const signals = await storage.getSignalsForTorontoDay(calendarDay, 500);
+    const signals = await storage.getSignalsForTorontoDay(calendarDay, 2000);
     res.json(signals);
   });
 

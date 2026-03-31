@@ -62,15 +62,17 @@ export interface IStorage {
   clearExternalApiKeys(): Promise<void>;
 
   getLatestMlModel(): Promise<MlModelRow | undefined>;
+  getMlModel(version: string): Promise<MlModelRow | undefined>;
   saveMlModel(model: InsertMlModel): Promise<MlModelRow>;
 
   getRecentShadowEvaluations(limit?: number): Promise<ShadowEvaluationRow[]>;
+  getResolvedShadowEvaluations(limit?: number): Promise<ShadowEvaluationRow[]>;
   createShadowEvaluation(evaluation: InsertShadowEvaluation): Promise<ShadowEvaluationRow>;
   updateShadowEvaluation(id: number, updates: Partial<ShadowEvaluationRow>): Promise<ShadowEvaluationRow | undefined>;
   resolveShadowEvaluationsForTrade(
     tradeId: number,
     resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
-  ): Promise<void>;
+  ): Promise<number>;
 
   getMlRuntimeConfig(): Promise<MlRuntimeConfigRow>;
   saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>): Promise<MlRuntimeConfigRow>;

@@ -21,6 +21,7 @@ export const trades = sqliteTable("trades", {
   mlThreshold: real("ml_threshold"),
   mlModel: text("ml_model"),
   mlFeaturesJson: text("ml_features_json"),
+  explorationTrade: integer("exploration_trade", { mode: "boolean" }).notNull().default(false),
   timestamp: text("timestamp").notNull(),
   closedAt: text("closed_at"),
 });
@@ -177,6 +178,7 @@ export const circuitBreakerState = sqliteTable("circuit_breaker_state", {
   tripReason: text("trip_reason"),
   tripTime: text("trip_time"),
   resumeTime: text("resume_time"),
+  lastResetTime: text("last_reset_time"),
   dailyStartEquity: real("daily_start_equity"),
   currentEquity: real("current_equity"),
   dailyLossPct: real("daily_loss_pct"),

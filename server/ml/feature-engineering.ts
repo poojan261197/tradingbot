@@ -25,6 +25,7 @@ export interface MlFeatureVector {
   symbol: string;
   strategy: string;
   direction: "bullish" | "bearish" | "neutral";
+  explorationTrade: number;
   signalStrength: number;
   trendBias: number;
   momentumBias: number;
@@ -33,12 +34,21 @@ export interface MlFeatureVector {
   volumeBias: number;
   regimeConfidence: number;
   regimeBias: number;
+  regimeIsTrending: number;
+  regimeIsRanging: number;
+  regimeIsVolatile: number;
+  regimeIsUncertain: number;
+  strategyIsMomentum: number;
+  strategyIsMeanReversion: number;
+  strategyIsSentiment: number;
+  strategyIsOptions: number;
 }
 
 export function buildFeatureVector(params: {
   signal: MlSignalContext;
   price: MlPriceSnapshot;
   marketRegime: MarketRegimeSnapshot | null;
+  explorationTrade?: boolean;
 }): MlFeatureVector {
   const { signal, price, marketRegime } = params;
   const directionSign =
@@ -72,6 +82,7 @@ export function buildFeatureVector(params: {
     symbol: signal.symbol,
     strategy: signal.strategy,
     direction: signal.direction,
+    explorationTrade: params.explorationTrade ? 1 : 0,
     signalStrength: clamp(signal.strength, 0, 1),
     trendBias: clamp(trendBiasRaw * directionSign, -1, 1),
     momentumBias: clamp(momentumBiasRaw * directionSign, -1, 1),
@@ -80,6 +91,14 @@ export function buildFeatureVector(params: {
     volumeBias: clamp(volumeBiasRaw, -1, 1),
     regimeConfidence: clamp(marketRegime?.confidence ?? 0, 0, 1),
     regimeBias: clamp(regimeBias, -1, 1),
+    regimeIsTrending: marketRegime?.regime === "trending" ? 1 : 0,
+    regimeIsRanging: marketRegime?.regime === "ranging" ? 1 : 0,
+    regimeIsVolatile: marketRegime?.volatility === "high" ? 1 : 0,
+    regimeIsUncertain: !marketRegime || marketRegime.regime === "uncertain" ? 1 : 0,
+    strategyIsMomentum: signal.strategy === "momentum" ? 1 : 0,
+    strategyIsMeanReversion: signal.strategy === "mean_reversion" ? 1 : 0,
+    strategyIsSentiment: signal.strategy === "sentiment" ? 1 : 0,
+    strategyIsOptions: signal.strategy === "options" ? 1 : 0,
   };
 }
 

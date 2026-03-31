@@ -39,6 +39,7 @@ export interface MlFeatureInsight {
 export interface MlReadinessSummary {
   targetTrades: number;
   collectedTrades: number;
+  explorationTrades: number;
   remainingTrades: number;
   progressRatio: number;
   status: "not_ready" | "ready_to_train";
@@ -156,7 +157,7 @@ const CALIBRATION_BUCKETS = [
   { label: "75%+", min: 0.75, max: 1.000001 },
 ] as const;
 
-type MlNumericFeatureKey =
+type MlTelemetryFeatureKey =
   | "signalStrength"
   | "trendBias"
   | "momentumBias"
@@ -166,19 +167,49 @@ type MlNumericFeatureKey =
   | "regimeConfidence"
   | "regimeBias";
 
-type MlFeatureRecord = Record<MlNumericFeatureKey, number | null>;
+type MlTrainingFeatureKey =
+  | "signalStrength"
+  | "momentumBias"
+  | "meanReversionBias"
+  | "regimeIsTrending"
+  | "regimeIsRanging"
+  | "regimeIsVolatile"
+  | "regimeIsUncertain"
+  | "strategyIsMomentum"
+  | "strategyIsMeanReversion"
+  | "strategyIsSentiment"
+  | "strategyIsOptions";
+
+type MlTelemetryFeatureRecord = Record<MlTelemetryFeatureKey, number | null>;
+type MlTrainingFeatureRecord = Record<MlTrainingFeatureKey, number | null>;
 type SupportedStrategy = "momentum" | "mean_reversion" | "sentiment" | "options";
 
 interface ParsedFeatureTrade {
   trade: Trade;
-  features: MlFeatureRecord;
-  missingKeys: MlNumericFeatureKey[];
+  telemetryFeatures: MlTelemetryFeatureRecord;
+  telemetryMissingKeys: MlTelemetryFeatureKey[];
+  trainingFeatures: MlTrainingFeatureRecord;
+  trainingMissingKeys: MlTrainingFeatureKey[];
 }
 
 interface ReconstructedTradeFeatures {
   features: MlFeatureVector;
   signal: StrategySignal;
   quality: "high" | "medium" | "low";
+}
+
+interface HistoricalTradeGroupRange {
+  assetType: "stock" | "crypto";
+  symbol: string;
+  dailyStart: string;
+  intradayStart: string;
+  end: string;
+}
+
+interface BackfillCacheContext {
+  groupedRanges: Map<string, HistoricalTradeGroupRange>;
+  dailyBars: Map<string, alpaca.StockBar[]>;
+  intradayBars: Map<string, alpaca.StockBar[]>;
 }
 
 interface LogisticNormalizationStats {
@@ -188,7 +219,7 @@ interface LogisticNormalizationStats {
 
 interface PreparedTrainingSample {
   trade: Trade;
-  features: MlFeatureRecord;
+  features: MlTrainingFeatureRecord;
   label: 0 | 1;
 }
 
@@ -196,15 +227,16 @@ interface PreparedTrainingDataset {
   samples: PreparedTrainingSample[];
   trainSamples: PreparedTrainingSample[];
   holdoutSamples: PreparedTrainingSample[];
-  droppedFeatures: MlNumericFeatureKey[];
-  usedFeatures: MlNumericFeatureKey[];
+  baseTrainSampleCount: number;
+  droppedFeatures: MlTrainingFeatureKey[];
+  usedFeatures: MlTrainingFeatureKey[];
 }
 
 interface TrainedLogisticModelArtifact {
-  version: "logistic-v1";
+  version: "logistic-v2";
   modelType: "logistic_regression";
-  featureNames: MlNumericFeatureKey[];
-  droppedFeatures: MlNumericFeatureKey[];
+  featureNames: MlTrainingFeatureKey[];
+  droppedFeatures: MlTrainingFeatureKey[];
   coefficients: number[];
   intercept: number;
   normalization: Record<string, LogisticNormalizationStats>;
@@ -218,7 +250,7 @@ interface TrainedLogisticModelArtifact {
   };
 }
 
-const FEATURE_LABELS: Record<MlNumericFeatureKey, string> = {
+const TELEMETRY_FEATURE_LABELS: Record<MlTelemetryFeatureKey, string> = {
   signalStrength: "Signal strength",
   trendBias: "Trend bias",
   momentumBias: "Momentum bias",
@@ -229,16 +261,32 @@ const FEATURE_LABELS: Record<MlNumericFeatureKey, string> = {
   regimeBias: "Regime bias",
 };
 
-const FEATURE_KEYS = Object.keys(FEATURE_LABELS) as MlNumericFeatureKey[];
+const TRAINING_FEATURE_LABELS: Record<MlTrainingFeatureKey, string> = {
+  signalStrength: "Signal strength",
+  momentumBias: "Momentum bias",
+  meanReversionBias: "Mean reversion bias",
+  regimeIsTrending: "Regime is trending",
+  regimeIsRanging: "Regime is ranging",
+  regimeIsVolatile: "Regime is volatile",
+  regimeIsUncertain: "Regime is uncertain",
+  strategyIsMomentum: "Strategy is momentum",
+  strategyIsMeanReversion: "Strategy is mean reversion",
+  strategyIsSentiment: "Strategy is sentiment",
+  strategyIsOptions: "Strategy is options",
+};
+
+const TELEMETRY_FEATURE_KEYS = Object.keys(TELEMETRY_FEATURE_LABELS) as MlTelemetryFeatureKey[];
+const TRAINING_FEATURE_KEYS = Object.keys(TRAINING_FEATURE_LABELS) as MlTrainingFeatureKey[];
 const ML_READY_TRADE_TARGET = clampInt(process.env.ML_TRAINING_TARGET_TRADES, 100, 25, 5000);
 const RECENT_RATE_LOOKBACK_DAYS = 14;
 const LOW_VARIANCE_STDDEV_THRESHOLD = 0.03;
 const HIGH_CORRELATION_THRESHOLD = 0.9;
-const BACKFILL_DELAY_MS = 200;
+const BACKFILL_DELAY_MS = clampInt(process.env.BACKFILL_DELAY_MS, 750, 0, 60_000);
 const DAILY_HISTORY_BUFFER_DAYS = 70;
 const INTRADAY_HISTORY_BUFFER_DAYS = 2;
+const REGIME_VOLATILITY_THRESHOLD = clampNumber(process.env.VOLATILITY_THRESHOLD, 0.025, 0.005, 0.2);
 const TRAIN_TEST_SPLIT = 0.8;
-const LOGISTIC_MODEL_VERSION = "logistic-v1" as const;
+const LOGISTIC_MODEL_VERSION = "logistic-v2" as const;
 const LOGISTIC_CLASS_WEIGHT_WIN = 1;
 const LOGISTIC_CLASS_WEIGHT_LOSS = 1.15;
 const LOGISTIC_EPOCHS = clampInt(process.env.ML_LOGISTIC_EPOCHS, 900, 100, 5000);
@@ -350,7 +398,7 @@ export function buildCalibrationReport(
     baselineModel: "heuristic-v1",
     candidateModel: stored?.candidateModel ?? null,
     sampleSize: dataset.samples.length,
-    trainSampleCount: dataset.trainSamples.length,
+    trainSampleCount: dataset.baseTrainSampleCount,
     holdoutSampleCount: dataset.holdoutSamples.length,
     heuristic: {
       model: "heuristic-v1",
@@ -410,7 +458,7 @@ export async function trainLogisticModel(opts?: {
     baselineModel: "heuristic-v1",
     candidateModel: artifact.version,
     sampleSize: dataset.samples.length,
-    trainSampleCount: dataset.trainSamples.length,
+    trainSampleCount: dataset.baseTrainSampleCount,
     holdoutSampleCount: dataset.holdoutSamples.length,
     heuristic: {
       model: "heuristic-v1",
@@ -429,7 +477,7 @@ export async function trainLogisticModel(opts?: {
     deploymentReady,
     trainedAt,
     note:
-      "Training uses a chronological 80/20 split with z-score normalization from the training window only. Low-variance features stay in stored snapshots but are excluded from logistic inputs for now.",
+      "Training uses a chronological 80/20 split with z-score normalization from the training window only. Uncertain-regime winners are mildly oversampled in the training fold, while low-variance features stay in stored snapshots but are excluded from logistic inputs for now.",
   };
 
   if (opts?.persist !== false) {
@@ -441,7 +489,7 @@ export async function trainLogisticModel(opts?: {
       coefficientsJson: JSON.stringify(artifact.coefficients),
       intercept: round(artifact.intercept, 6),
       normalizationJson: JSON.stringify(artifact.normalization),
-      trainSampleCount: dataset.trainSamples.length,
+      trainSampleCount: dataset.baseTrainSampleCount,
       holdoutSampleCount: dataset.holdoutSamples.length,
       trainAuc,
       holdoutAuc,
@@ -480,13 +528,15 @@ export async function backfillTradeFeatures(opts: {
     eligible = eligible.slice(0, opts.limit);
   }
 
+  const backfillCache = buildBackfillCacheContext(eligible);
+
   const results: BackfillResult[] = [];
   const qualityBreakdown = { high: 0, medium: 0, low: 0 };
   const failureReasons: Record<string, number> = {};
 
   for (let index = 0; index < eligible.length; index++) {
     const trade = eligible[index]!;
-    const result = await reconstructTradeForBackfill(trade);
+    const result = await reconstructTradeForBackfill(trade, backfillCache);
     results.push(result.report);
 
     if (result.report.reconstructable && result.report.expectedQuality) {
@@ -550,15 +600,15 @@ function summarizeFeatureInsights(featureTrades: ParsedFeatureTrade[]): MlFeatur
   const losers = featureTrades.filter((entry) => !isWinningTrade(entry.trade));
   if (winners.length === 0 || losers.length === 0) return [];
 
-  return FEATURE_KEYS
+  return TELEMETRY_FEATURE_KEYS
     .map((key) => {
-      const winnerAverage = averageOf(winners.map((entry) => entry.features[key]));
-      const loserAverage = averageOf(losers.map((entry) => entry.features[key]));
+      const winnerAverage = averageOf(winners.map((entry) => entry.telemetryFeatures[key]));
+      const loserAverage = averageOf(losers.map((entry) => entry.telemetryFeatures[key]));
       const delta =
         winnerAverage == null || loserAverage == null ? null : round(winnerAverage - loserAverage, 4);
       return {
         feature: key,
-        label: FEATURE_LABELS[key],
+        label: TELEMETRY_FEATURE_LABELS[key],
         winnerAverage,
         loserAverage,
         delta,
@@ -575,11 +625,13 @@ function summarizeReadiness(
   generatedAt: string,
 ): MlReadinessSummary {
   const collectedTrades = featureTrades.length;
+  const explorationTrades = closedTrades.filter((trade) => trade.explorationTrade).length;
   const remainingTrades = Math.max(0, ML_READY_TRADE_TARGET - collectedTrades);
   const recentTradeRatePerDay = computeRecentTradeRate(closedTrades, generatedAt);
   return {
     targetTrades: ML_READY_TRADE_TARGET,
     collectedTrades,
+    explorationTrades,
     remainingTrades,
     progressRatio: ML_READY_TRADE_TARGET > 0 ? collectedTrades / ML_READY_TRADE_TARGET : 0,
     status: collectedTrades >= ML_READY_TRADE_TARGET ? "ready_to_train" : "not_ready",
@@ -597,29 +649,29 @@ function summarizeReadiness(
 }
 
 function summarizeFeatureQuality(featureTrades: ParsedFeatureTrade[]): MlFeatureQualitySummary {
-  const nullFeatureCounts = FEATURE_KEYS
+  const nullFeatureCounts = TELEMETRY_FEATURE_KEYS
     .map((key) => ({
       feature: key,
-      label: FEATURE_LABELS[key],
+      label: TELEMETRY_FEATURE_LABELS[key],
       count: featureTrades.reduce(
-        (sum, entry) => sum + (entry.features[key] == null ? 1 : 0),
+        (sum, entry) => sum + (entry.telemetryFeatures[key] == null ? 1 : 0),
         0,
       ),
     }))
     .filter((item) => item.count > 0)
     .sort((a, b) => b.count - a.count);
 
-  const lowVarianceFeatures = FEATURE_KEYS
+  const lowVarianceFeatures = TELEMETRY_FEATURE_KEYS
     .map((key) => {
       const values = featureTrades
-        .map((entry) => entry.features[key])
+        .map((entry) => entry.telemetryFeatures[key])
         .filter((value): value is number => Number.isFinite(value));
       if (values.length < 2) return null;
       const stdDev = standardDeviation(values);
       if (stdDev >= LOW_VARIANCE_STDDEV_THRESHOLD) return null;
       return {
         feature: key,
-        label: FEATURE_LABELS[key],
+        label: TELEMETRY_FEATURE_LABELS[key],
         stdDev: round(stdDev, 4),
       };
     })
@@ -627,12 +679,12 @@ function summarizeFeatureQuality(featureTrades: ParsedFeatureTrade[]): MlFeature
     .sort((a, b) => a.stdDev - b.stdDev);
 
   const highCorrelationPairs: Array<{ pair: string; correlation: number }> = [];
-  for (let i = 0; i < FEATURE_KEYS.length; i++) {
-    const left = FEATURE_KEYS[i]!;
-    for (let j = i + 1; j < FEATURE_KEYS.length; j++) {
-      const right = FEATURE_KEYS[j]!;
+  for (let i = 0; i < TELEMETRY_FEATURE_KEYS.length; i++) {
+    const left = TELEMETRY_FEATURE_KEYS[i]!;
+    for (let j = i + 1; j < TELEMETRY_FEATURE_KEYS.length; j++) {
+      const right = TELEMETRY_FEATURE_KEYS[j]!;
       const pairValues = featureTrades
-        .map((entry) => [entry.features[left], entry.features[right]] as const)
+        .map((entry) => [entry.telemetryFeatures[left], entry.telemetryFeatures[right]] as const)
         .filter(
           (pair): pair is readonly [number, number] =>
             Number.isFinite(pair[0]) && Number.isFinite(pair[1]),
@@ -644,14 +696,14 @@ function summarizeFeatureQuality(featureTrades: ParsedFeatureTrade[]): MlFeature
       );
       if (correlation == null || Math.abs(correlation) < HIGH_CORRELATION_THRESHOLD) continue;
       highCorrelationPairs.push({
-        pair: `${FEATURE_LABELS[left]} vs ${FEATURE_LABELS[right]}`,
+        pair: `${TELEMETRY_FEATURE_LABELS[left]} vs ${TELEMETRY_FEATURE_LABELS[right]}`,
         correlation: round(correlation, 3),
       });
     }
   }
   highCorrelationPairs.sort((a, b) => Math.abs(b.correlation) - Math.abs(a.correlation));
 
-  const completeFeatureTrades = featureTrades.filter((entry) => entry.missingKeys.length === 0).length;
+  const completeFeatureTrades = featureTrades.filter((entry) => entry.telemetryMissingKeys.length === 0).length;
 
   return {
     completeFeatureTrades,
@@ -666,11 +718,11 @@ function prepareTrainingDataset(trades: Trade[]): PreparedTrainingDataset | null
   const samples = trades
     .filter((trade) => trade.status === "closed" && trade.pnl != null)
     .map(parseFeatureTrade)
-    .filter((entry): entry is ParsedFeatureTrade => entry != null && entry.missingKeys.length === 0)
+    .filter((entry): entry is ParsedFeatureTrade => entry != null && entry.trainingMissingKeys.length === 0)
     .sort((left, right) => (resolveTradeTime(left.trade) ?? 0) - (resolveTradeTime(right.trade) ?? 0))
     .map((entry) => ({
       trade: entry.trade,
-      features: entry.features,
+      features: entry.trainingFeatures,
       label: (isWinningTrade(entry.trade) ? 1 : 0) as 0 | 1,
     }));
 
@@ -688,18 +740,23 @@ function prepareTrainingDataset(trades: Trade[]): PreparedTrainingDataset | null
     return null;
   }
 
-  // We keep persisting the full snapshot, but low-variance features are excluded from the
-  // training matrix until we have a larger dataset and can justify keeping them.
-  const droppedFeatures = FEATURE_KEYS.filter((key) => {
-    const values = trainSamples.map((sample) => sample.features[key]).filter(isFiniteNumber);
+  const augmentedTrainSamples = [
+    ...trainSamples,
+    ...trainSamples.filter((sample) => sample.features.regimeIsUncertain === 1 && sample.label === 1),
+    ...trainSamples.filter((sample) => sample.features.regimeIsUncertain === 1 && sample.label === 1),
+  ];
+
+  const droppedFeatures = TRAINING_FEATURE_KEYS.filter((key) => {
+    const values = augmentedTrainSamples.map((sample) => sample.features[key]).filter(isFiniteNumber);
     return values.length >= 2 && standardDeviation(values) < LOW_VARIANCE_STDDEV_THRESHOLD;
   });
-  const usedFeatures = FEATURE_KEYS.filter((key) => !droppedFeatures.includes(key));
+  const usedFeatures = TRAINING_FEATURE_KEYS.filter((key) => !droppedFeatures.includes(key));
 
   return {
     samples,
-    trainSamples,
+    trainSamples: augmentedTrainSamples,
     holdoutSamples,
+    baseTrainSampleCount: trainSamples.length,
     droppedFeatures,
     usedFeatures,
   };
@@ -760,7 +817,7 @@ function fitLogisticRegression(dataset: PreparedTrainingDataset): TrainedLogisti
       learningRate: LOGISTIC_LEARNING_RATE,
       epochs: LOGISTIC_EPOCHS,
       l2Penalty: LOGISTIC_L2_PENALTY,
-      trainSampleCount: dataset.trainSamples.length,
+      trainSampleCount: dataset.baseTrainSampleCount,
       holdoutSampleCount: dataset.holdoutSamples.length,
     },
   };
@@ -768,7 +825,7 @@ function fitLogisticRegression(dataset: PreparedTrainingDataset): TrainedLogisti
 
 function buildNormalizationStats(
   samples: PreparedTrainingSample[],
-  features: MlNumericFeatureKey[],
+  features: MlTrainingFeatureKey[],
 ): Record<string, LogisticNormalizationStats> {
   const stats: Record<string, LogisticNormalizationStats> = {};
   for (const feature of features) {
@@ -784,8 +841,8 @@ function buildNormalizationStats(
 }
 
 function normalizeFeatureVector(
-  features: MlFeatureRecord,
-  featureNames: MlNumericFeatureKey[],
+  features: MlTrainingFeatureRecord,
+  featureNames: MlTrainingFeatureKey[],
   normalization: Record<string, LogisticNormalizationStats>,
 ): number[] {
   return featureNames.map((feature) => {
@@ -838,7 +895,7 @@ function buildCoefficientSummary(
 ): MlFeatureCoefficientSummary[] {
   const used = artifact.featureNames.map((feature, index) => ({
     feature,
-    label: FEATURE_LABELS[feature],
+    label: TRAINING_FEATURE_LABELS[feature],
     coefficient: artifact.coefficients[index] ?? null,
     status: "used" as const,
   }));
@@ -849,11 +906,11 @@ function buildCoefficientSummary(
 }
 
 function buildDroppedFeatureNotes(
-  droppedFeatures: MlNumericFeatureKey[],
+  droppedFeatures: MlTrainingFeatureKey[],
 ): MlFeatureCoefficientSummary[] {
   return droppedFeatures.map((feature) => ({
     feature,
-    label: FEATURE_LABELS[feature],
+    label: TRAINING_FEATURE_LABELS[feature],
     coefficient: null,
     status: "dropped",
     note: "Dropped from logistic training inputs due to low variance in the training window.",
@@ -871,6 +928,7 @@ function parseStoredTrainingReport(latestModel?: MlModelRow | null): MlTrainingR
 
 async function reconstructTradeForBackfill(
   trade: Trade,
+  cache: BackfillCacheContext,
 ): Promise<{ report: BackfillResult; reconstructed?: ReconstructedTradeFeatures }> {
   const assetType = resolveAssetType(trade);
   const entryTime = trade.timestamp?.trim();
@@ -904,21 +962,13 @@ async function reconstructTradeForBackfill(
 
   try {
     const entryDate = new Date(entryTime);
-    const dailyStart = new Date(entryDate.getTime() - DAILY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000).toISOString();
-    const intradayStart = new Date(entryDate.getTime() - INTRADAY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000).toISOString();
-    const [dailyBars, intradayBars] =
-      assetType === "crypto"
-        ? await Promise.all([
-            alpaca.getCryptoBarsRange([underlyingSymbol], "1Day", dailyStart, entryTime),
-            alpaca.getCryptoBarsRange([underlyingSymbol], "5Min", intradayStart, entryTime),
-          ])
-        : await Promise.all([
-            alpaca.getStockBarsRange([underlyingSymbol], "1Day", dailyStart, entryTime),
-            alpaca.getStockBarsRange([underlyingSymbol], "5Min", intradayStart, entryTime),
-          ]);
-
-    const dailySeries = dailyBars.get(underlyingSymbol) ?? [];
-    const intradaySeries = intradayBars.get(underlyingSymbol) ?? [];
+    const { dailySeries, intradaySeries } = await getHistoricalSeriesForTrade(
+      cache,
+      assetType,
+      underlyingSymbol,
+      entryDate,
+      entryTime,
+    );
 
     if (dailySeries.length === 0 && intradaySeries.length === 0) {
       return { report: { ...baseResult, failureReason: "SYMBOL_NOT_IN_ALPACA" } };
@@ -974,7 +1024,7 @@ async function reconstructTradeForBackfill(
         reconstructable: true,
         expectedQuality: quality,
         featurePreview: Object.fromEntries(
-          FEATURE_KEYS.map((key) => [key, round(features[key], 4)]),
+          TELEMETRY_FEATURE_KEYS.map((key) => [key, round(features[key], 4)]),
         ),
       },
     };
@@ -1019,6 +1069,156 @@ function resolveAssetType(trade: Trade): "stock" | "crypto" | "option" {
   return "stock";
 }
 
+function resolveUnderlyingSymbolForTrade(trade: Trade): string | null {
+  if (trade.type === "option") {
+    return parseOCCSymbol(trade.symbol)?.underlying ?? null;
+  }
+  return trade.symbol?.trim() || null;
+}
+
+function buildBackfillCacheContext(trades: Trade[]): BackfillCacheContext {
+  const groupedRanges = new Map<string, HistoricalTradeGroupRange>();
+
+  for (const trade of trades) {
+    const assetType = resolveAssetType(trade);
+    if (assetType === "option") {
+      const underlying = resolveUnderlyingSymbolForTrade(trade);
+      if (!underlying) continue;
+      updateGroupedRange(groupedRanges, {
+        assetType: "stock",
+        symbol: underlying,
+        entryTime: trade.timestamp,
+      });
+      continue;
+    }
+
+    const symbol = resolveUnderlyingSymbolForTrade(trade);
+    if (!symbol) continue;
+    updateGroupedRange(groupedRanges, {
+      assetType,
+      symbol,
+      entryTime: trade.timestamp,
+    });
+  }
+
+  return {
+    groupedRanges,
+    dailyBars: new Map(),
+    intradayBars: new Map(),
+  };
+}
+
+function updateGroupedRange(
+  groupedRanges: Map<string, HistoricalTradeGroupRange>,
+  params: { assetType: "stock" | "crypto"; symbol: string; entryTime: string },
+): void {
+  const entryDate = new Date(params.entryTime);
+  if (!Number.isFinite(entryDate.getTime())) return;
+  const key = `${params.assetType}:${params.symbol}`;
+  const dailyStart = new Date(
+    entryDate.getTime() - DAILY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString();
+  const intradayStart = new Date(
+    entryDate.getTime() - INTRADAY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString();
+  const existing = groupedRanges.get(key);
+
+  if (!existing) {
+    groupedRanges.set(key, {
+      assetType: params.assetType,
+      symbol: params.symbol,
+      dailyStart,
+      intradayStart,
+      end: params.entryTime,
+    });
+    return;
+  }
+
+  if (dailyStart < existing.dailyStart) existing.dailyStart = dailyStart;
+  if (intradayStart < existing.intradayStart) existing.intradayStart = intradayStart;
+  if (params.entryTime > existing.end) existing.end = params.entryTime;
+}
+
+async function getHistoricalSeriesForTrade(
+  cache: BackfillCacheContext,
+  assetType: "stock" | "crypto" | "option",
+  underlyingSymbol: string,
+  entryDate: Date,
+  entryTime: string,
+): Promise<{ dailySeries: alpaca.StockBar[]; intradaySeries: alpaca.StockBar[] }> {
+  const normalizedAssetType = assetType === "option" ? "stock" : assetType;
+  const key = `${normalizedAssetType}:${underlyingSymbol}`;
+  const cachedDaily = cache.dailyBars.get(key);
+  const cachedIntraday = cache.intradayBars.get(key);
+
+  if (!cachedDaily || !cachedIntraday) {
+    const groupedRange = cache.groupedRanges.get(key) ?? {
+      assetType: normalizedAssetType,
+      symbol: underlyingSymbol,
+      dailyStart: new Date(entryDate.getTime() - DAILY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+      intradayStart: new Date(entryDate.getTime() - INTRADAY_HISTORY_BUFFER_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+      end: entryTime,
+    };
+    const [fullDaily, fullIntraday] =
+      normalizedAssetType === "crypto"
+        ? await fetchCryptoGroupedBars(groupedRange)
+        : await fetchStockGroupedBars(groupedRange);
+    cache.dailyBars.set(key, fullDaily);
+    cache.intradayBars.set(key, fullIntraday);
+  }
+
+  const fullDailySeries = cache.dailyBars.get(key) ?? [];
+  const fullIntradaySeries = cache.intradayBars.get(key) ?? [];
+  const entryMs = entryDate.getTime();
+
+  return {
+    dailySeries: fullDailySeries.filter((bar) => new Date(bar.t).getTime() <= entryMs),
+    intradaySeries: fullIntradaySeries.filter((bar) => new Date(bar.t).getTime() <= entryMs),
+  };
+}
+
+async function fetchStockGroupedBars(
+  groupedRange: HistoricalTradeGroupRange,
+): Promise<[alpaca.StockBar[], alpaca.StockBar[]]> {
+  const dailyBars = await alpaca.getStockBarsRange(
+    [groupedRange.symbol],
+    "1Day",
+    groupedRange.dailyStart,
+    groupedRange.end,
+  );
+  const intradayBars = await alpaca.getStockBarsRange(
+    [groupedRange.symbol],
+    "5Min",
+    groupedRange.intradayStart,
+    groupedRange.end,
+  );
+  return [
+    dailyBars.get(groupedRange.symbol) ?? [],
+    intradayBars.get(groupedRange.symbol) ?? [],
+  ];
+}
+
+async function fetchCryptoGroupedBars(
+  groupedRange: HistoricalTradeGroupRange,
+): Promise<[alpaca.StockBar[], alpaca.StockBar[]]> {
+  const dailyBars = await alpaca.getCryptoBarsRange(
+    [groupedRange.symbol],
+    "1Day",
+    groupedRange.dailyStart,
+    groupedRange.end,
+  );
+  const intradayBars = await alpaca.getCryptoBarsRange(
+    [groupedRange.symbol],
+    "5Min",
+    groupedRange.intradayStart,
+    groupedRange.end,
+  );
+  return [
+    dailyBars.get(groupedRange.symbol) ?? [],
+    intradayBars.get(groupedRange.symbol) ?? [],
+  ];
+}
+
 function normalizeStrategy(strategy: string | null | undefined): SupportedStrategy | null {
   if (
     strategy === "momentum" ||
@@ -1056,18 +1256,88 @@ function parseFeatureTrade(trade: Trade): ParsedFeatureTrade | null {
   try {
     const parsed = JSON.parse(trade.mlFeaturesJson) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object") return null;
-    const features = {} as MlFeatureRecord;
-    const missingKeys: MlNumericFeatureKey[] = [];
-    for (const key of FEATURE_KEYS) {
+    const telemetryFeatures = {} as MlTelemetryFeatureRecord;
+    const telemetryMissingKeys: MlTelemetryFeatureKey[] = [];
+    for (const key of TELEMETRY_FEATURE_KEYS) {
       const value = parsed[key];
-      features[key] =
+      telemetryFeatures[key] =
         typeof value === "number" && Number.isFinite(value) ? value : null;
-      if (features[key] == null) missingKeys.push(key);
+      if (telemetryFeatures[key] == null) telemetryMissingKeys.push(key);
     }
-    return { trade, features, missingKeys };
+    const trainingFeatures = deriveTrainingFeatures(parsed, trade, telemetryFeatures);
+    const trainingMissingKeys = TRAINING_FEATURE_KEYS.filter((key) => trainingFeatures[key] == null);
+    return { trade, telemetryFeatures, telemetryMissingKeys, trainingFeatures, trainingMissingKeys };
   } catch {
     return null;
   }
+}
+
+function deriveTrainingFeatures(
+  parsed: Record<string, unknown>,
+  trade: Trade,
+  telemetryFeatures: MlTelemetryFeatureRecord,
+): MlTrainingFeatureRecord {
+  const strategy = normalizeStrategy(String(parsed.strategy ?? trade.strategy ?? "").trim()) ?? "momentum";
+  const explicitTrending = readNumericFeature(parsed, "regimeIsTrending");
+  const explicitRanging = readNumericFeature(parsed, "regimeIsRanging");
+  const explicitVolatile = readNumericFeature(parsed, "regimeIsVolatile");
+  const explicitUncertain = readNumericFeature(parsed, "regimeIsUncertain");
+  const regimeBias = telemetryFeatures.regimeBias;
+  const regimeConfidence = telemetryFeatures.regimeConfidence;
+  const volatilityPct = telemetryFeatures.volatilityPct;
+
+  const hasExplicitRegimeFlags =
+    explicitTrending != null || explicitRanging != null || explicitVolatile != null || explicitUncertain != null;
+
+  const inferredTrending =
+    hasExplicitRegimeFlags
+      ? explicitTrending ?? 0
+      : regimeBias != null && Math.abs(regimeBias) >= 0.95
+        ? 1
+        : 0;
+  const inferredRanging =
+    hasExplicitRegimeFlags
+      ? explicitRanging ?? 0
+      : regimeBias != null && (closeTo(regimeBias, 0.75) || closeTo(regimeBias, -0.5) || closeTo(regimeBias, 0.1))
+        ? 1
+        : 0;
+  const inferredVolatile =
+    hasExplicitRegimeFlags
+      ? explicitVolatile ?? 0
+      : volatilityPct != null && volatilityPct >= REGIME_VOLATILITY_THRESHOLD
+        ? 1
+        : 0;
+  const inferredUncertain =
+    hasExplicitRegimeFlags
+      ? explicitUncertain ?? 0
+      : inferredTrending === 0 && inferredRanging === 0
+        ? 1
+        : regimeConfidence != null && regimeConfidence <= 0
+          ? 1
+          : 0;
+
+  return {
+    signalStrength: telemetryFeatures.signalStrength,
+    momentumBias: telemetryFeatures.momentumBias,
+    meanReversionBias: telemetryFeatures.meanReversionBias,
+    regimeIsTrending: inferredTrending,
+    regimeIsRanging: inferredRanging,
+    regimeIsVolatile: inferredVolatile,
+    regimeIsUncertain: inferredUncertain,
+    strategyIsMomentum: strategy === "momentum" ? 1 : 0,
+    strategyIsMeanReversion: strategy === "mean_reversion" ? 1 : 0,
+    strategyIsSentiment: strategy === "sentiment" ? 1 : 0,
+    strategyIsOptions: strategy === "options" ? 1 : 0,
+  };
+}
+
+function readNumericFeature(parsed: Record<string, unknown>, key: string): number | null {
+  const value = parsed[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function closeTo(value: number, target: number, tolerance = 0.01): boolean {
+  return Math.abs(value - target) <= tolerance;
 }
 
 function mostCommonModel(trades: Trade[]): string | null {

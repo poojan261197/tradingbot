@@ -12,12 +12,19 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { TopNav } from "@/components/top-nav";
+import {
+  Tooltip as UiTooltip,
+  TooltipContent as UiTooltipContent,
+  TooltipProvider as UiTooltipProvider,
+  TooltipTrigger as UiTooltipTrigger,
+} from "@/components/ui/tooltip";
 import { toast } from "@/hooks/use-toast";
 import { PerplexityAttribution } from "@/components/PerplexityAttribution";
 import {
   TrendingUp, TrendingDown, Activity, DollarSign, Target,
   Brain, Zap, BarChart3, Clock, ArrowUpRight, ArrowDownRight,
-  Minus, CircleDot, Wallet, Award, AlertTriangle, Shield, Banknote, KeyRound
+  Minus, CircleDot, Wallet, Award, AlertTriangle, Shield, Banknote, KeyRound, Info
 } from "lucide-react";
 import {
   LineChart, Line, AreaChart, Area, BarChart, Bar,
@@ -108,10 +115,11 @@ interface DashboardData {
   circuitBreaker: {
     id: number;
     date: string;
-    status: "active" | "tripped" | "cooldown";
+    status: "active" | "tripped" | "cooldown" | "warming_up";
     tripReason: "daily_loss" | "consecutive_losses" | "manual" | null;
     tripTime: string | null;
     resumeTime: string | null;
+    lastResetTime?: string | null;
     dailyStartEquity: number | null;
     currentEquity: number | null;
     dailyLossPct: number | null;
@@ -123,7 +131,25 @@ interface DashboardData {
       dailyLossPct: number;
       consecutiveLosses: number;
       cooldownMinutes: number;
+      resetCooldownMinutes: number;
       enabled: boolean;
+    };
+    warmup: {
+      active: boolean;
+      remainingSeconds: number;
+      startupSync: {
+        positionsSynced: boolean;
+        ordersSynced: boolean;
+        breakerReconciled: boolean;
+        staleTradesClosed: number;
+        untrackedBrokerPositions: number;
+        openOrderCount: number;
+      };
+    };
+    resetCooldown: {
+      active: boolean;
+      remainingSeconds: number;
+      resumeTime: string | null;
     };
   };
   mlSummary: {
@@ -164,6 +190,7 @@ interface DashboardData {
     readiness: {
       targetTrades: number;
       collectedTrades: number;
+      explorationTrades: number;
       remainingTrades: number;
       progressRatio: number;
       status: "not_ready" | "ready_to_train";
@@ -242,27 +269,39 @@ interface DashboardData {
     shadowModel: string | null;
     shadowModeEnabled: boolean;
     promotedAt: string | null;
+    resolvedTrades: {
+      total: number;
+      agreements: number;
+      disagreements: number;
+      disagreementEdge: number | null;
+      skipDecisionCount: number;
+      skipAccuracy: number | null;
+      heuristicWinRate: number | null;
+      logisticWinRate: number | null;
+      heuristicOnlyWins: number;
+      logisticOnlyWins: number;
+    };
+    signalAgreement: {
+      total: number;
+      agreementRate: number | null;
+      disagreementRate: number | null;
+    };
     totalEvaluations: number;
     resolvedEvaluations: number;
     agreementRate: number | null;
-    agreementTradeCount: number;
-    agreementResolvedCount: number;
-    agreementWinRate: number | null;
     disagreementCount: number;
     disagreementResolvedCount: number;
     disagreementWinRate: number | null;
-    heuristicTradeCount: number;
-    logisticTradeCount: number;
     heuristicRealizedWinRate: number | null;
     logisticRealizedWinRate: number | null;
     heuristicOnlyWins: number;
     logisticOnlyWins: number;
-    unresolvedLogisticOnlyCalls: number;
     promotionGate: {
-      minimumEvaluationsMet: boolean;
-      disagreementEdgeMet: boolean;
-      realizedWinRateMet: boolean;
+      sufficientResolved: boolean;
+      logisticWinsDisagreements: boolean;
+      logisticSkipAccuracyMet: boolean;
       canPromote: boolean;
+      blockerReason: string | null;
     };
   };
   signals: Array<{
@@ -273,7 +312,7 @@ interface DashboardData {
     strength: number;
     rawDirection: string;
     rawStrength: number;
-    status: "candidate" | "filtered" | "executed";
+    status: "candidate" | "filtered" | "executed" | "execution_blocked";
     reason: string;
     timestamp: string;
     mlProbability: number | null;
@@ -488,7 +527,10 @@ function formatMinutesUntil(ts: string | null): string {
 }
 
 function getCircuitBreakerTone(circuitBreaker: DashboardData["circuitBreaker"]): string {
-  if (circuitBreaker.status !== "active") return "border-red-500/40 bg-red-500/10";
+  if (circuitBreaker.status === "tripped") return "border-red-500/40 bg-red-500/10";
+  if (circuitBreaker.status === "warming_up" || circuitBreaker.status === "cooldown") {
+    return "border-amber-500/40 bg-amber-500/10";
+  }
   const dailyRatio =
     circuitBreaker.config.dailyLossPct > 0
       ? Math.abs(circuitBreaker.dailyLossPct ?? 0) / circuitBreaker.config.dailyLossPct
@@ -575,12 +617,16 @@ function getRegimeBadgeClass(
 function getSignalStatusBadgeClass(status: DashboardData["signals"][number]["status"]): string {
   if (status === "executed") return "border-green-500/30 bg-green-500/10 text-green-500";
   if (status === "filtered") return "border-red-500/30 bg-red-500/10 text-red-500";
+  if (status === "execution_blocked") {
+    return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  }
   return "border-blue-500/30 bg-blue-500/10 text-blue-500";
 }
 
 function getSignalStatusLabel(status: DashboardData["signals"][number]["status"]): string {
   if (status === "executed") return "Executed";
   if (status === "filtered") return "Filtered";
+  if (status === "execution_blocked") return "Execution Blocked";
   return "Candidate";
 }
 
@@ -652,6 +698,7 @@ export default function Dashboard() {
   const [apiSecretKey, setApiSecretKey] = useState("");
   const [activeTab, setActiveTab] = useState("positions");
   const [signalsTradesDay, setSignalsTradesDay] = useState(() => torontoTodayYmd());
+  const [signalStatusFilter, setSignalStatusFilter] = useState<"all" | "executed" | "filtered" | "candidate" | "execution_blocked">("all");
   const [attributionDays, setAttributionDays] = useState<30 | 90 | 0>(30);
   const [mlBackfillReport, setMlBackfillReport] = useState<MlBackfillReport | null>(null);
 
@@ -805,14 +852,16 @@ export default function Dashboard() {
 
   const promoteMlModel = useMutation({
     mutationFn: async () => {
-      const res = await apiRequest("POST", "/api/admin/ml/promote", {});
+      const res = await apiRequest("POST", "/api/admin/ml/promote", {
+        modelVersion: shadowSummary.shadowModel ?? undefined,
+      });
       return res.json();
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
       toast({
         title: "Model promoted",
-        description: "The logistic model is now the live filter and the heuristic stays in shadow mode.",
+        description: "The shadow logistic model is now live, with heuristic fallback in uncertain regimes.",
       });
     },
     onError: (e: Error) => {
@@ -978,7 +1027,29 @@ export default function Dashboard() {
     performance: Math.round(Number(value) * 100 + (Math.random() * 20 - 10)),
   }));
 
-  const recentSignals = signals.slice(0, 200);
+  const signalStatusCounts = {
+    all: signals.length,
+    executed: signals.filter((sig) => sig.status === "executed").length,
+    filtered: signals.filter((sig) => sig.status === "filtered").length,
+    candidate: signals.filter((sig) => sig.status === "candidate").length,
+    execution_blocked: signals.filter((sig) => sig.status === "execution_blocked").length,
+  };
+  const signalDisplayLimit =
+    signalStatusFilter === "candidate" || signalStatusFilter === "execution_blocked" ? 2000 : 200;
+  const recentSignals = (
+    signalStatusFilter === "all"
+      ? signals
+      : signals.filter((sig) => sig.status === signalStatusFilter)
+  ).slice(0, signalDisplayLimit);
+  const runtimeBypassActive =
+    shadowSummary.liveModel === "logistic-v1" &&
+    marketRegime?.regime === "uncertain";
+  const runtimeModelToneClass =
+    shadowSummary.liveModel === "logistic-v1"
+      ? runtimeBypassActive
+        ? "text-amber-500"
+        : "text-green-500"
+      : "text-muted-foreground";
   const attributionStrategies = Array.from(
     new Set((attributionReport?.buckets ?? []).map((bucket) => bucket.strategy)),
   ).sort((a, b) => {
@@ -1021,39 +1092,17 @@ export default function Dashboard() {
 
   return (
     <div className="min-h-screen bg-background">
-      {/* Header */}
-      <header className="sticky top-0 z-50 border-b border-border/50 bg-background/95 backdrop-blur-sm">
-        <div className="flex items-center justify-between px-4 py-3 max-w-[1600px] mx-auto">
-          <div className="flex items-center gap-3">
-            <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-label="TradeBot AI Logo">
-              <rect x="2" y="2" width="28" height="28" rx="6" stroke="currentColor" strokeWidth="2" className="text-primary" />
-              <path d="M8 22L12 14L18 18L24 8" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="text-primary" />
-              <circle cx="24" cy="8" r="2.5" fill="currentColor" className="text-primary" />
-            </svg>
-            <div>
-              <h1 className="text-sm font-semibold tracking-tight">TradeBot AI</h1>
-              <p className="text-[11px] text-muted-foreground">Alpaca Paper Trading</p>
-            </div>
-          </div>
-          <div className="flex items-center gap-3">
-            <Button variant="outline" size="sm" className="h-8 text-xs gap-1.5" asChild>
-              <a href="#/charts" target="_blank" rel="noopener noreferrer">
-                <BarChart3 className="h-3.5 w-3.5" />
-                Candle charts
-              </a>
-            </Button>
-            <div className="flex items-center gap-1.5">
-              <CircleDot className={`h-2.5 w-2.5 ${isMarketOpen ? "text-green-500 animate-pulse-dot" : "text-amber-500"}`} />
-              <span className="text-xs text-muted-foreground">
-                {isMarketOpen ? "Market Open" : "Market Closed"}
-              </span>
-            </div>
-            <Badge variant="outline" className="text-[10px] font-mono py-0.5 border-green-500/30 text-green-500">
-              LIVE PAPER
-            </Badge>
-          </div>
+      <TopNav title="TradeBot AI" subtitle="Alpaca Paper Trading">
+        <div className="flex items-center gap-1.5">
+          <CircleDot className={`h-2.5 w-2.5 ${isMarketOpen ? "text-green-500 animate-pulse-dot" : "text-amber-500"}`} />
+          <span className="text-xs text-muted-foreground">
+            {isMarketOpen ? "Market Open" : "Market Closed"}
+          </span>
         </div>
-      </header>
+        <Badge variant="outline" className="text-[10px] font-mono py-0.5 border-green-500/30 text-green-500">
+          LIVE PAPER
+        </Badge>
+      </TopNav>
 
       <main className="max-w-[1600px] mx-auto p-4 space-y-4">
         {/* KPI Row */}
@@ -1209,7 +1258,9 @@ export default function Dashboard() {
                 className={
                   circuitBreaker.status === "active"
                     ? "border-green-500/30 text-green-500"
-                    : "border-red-500/30 text-red-500"
+                    : circuitBreaker.status === "warming_up" || circuitBreaker.status === "cooldown"
+                      ? "border-amber-500/30 text-amber-500"
+                      : "border-red-500/30 text-red-500"
                 }
               >
                 {circuitBreaker.status.toUpperCase()}
@@ -1219,7 +1270,16 @@ export default function Dashboard() {
           <CardContent className="px-4 pb-4 pt-0">
             <div className="grid gap-3 md:grid-cols-3">
               <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
-                <p className="text-foreground">
+                {circuitBreaker.warmup.active ? (
+                  <>
+                    <p className="text-foreground">Startup safe mode active</p>
+                    <p className="mt-1 text-muted-foreground">
+                      New entries blocked for {circuitBreaker.warmup.remainingSeconds}s more.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-foreground">
                   Daily P&amp;L: {formatRatioPctCompact(circuitBreaker.dailyLossPct)}
                   {" / "}
                   -{(circuitBreaker.config.dailyLossPct * 100).toFixed(1)}% limit
@@ -1227,22 +1287,52 @@ export default function Dashboard() {
                 <p className="mt-1 text-muted-foreground">
                   Start equity {circuitBreaker.dailyStartEquity == null ? "—" : formatCurrency(circuitBreaker.dailyStartEquity)}
                 </p>
+                  </>
+                )}
               </div>
               <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
-                <p className="text-foreground">
+                {circuitBreaker.warmup.active ? (
+                  <>
+                    <p className="text-foreground">
+                      Position sync: {circuitBreaker.warmup.startupSync.positionsSynced ? "✓ complete" : "pending"}
+                    </p>
+                    <p className="mt-1 text-muted-foreground">
+                      Order sync: {circuitBreaker.warmup.startupSync.ordersSynced ? "✓ complete" : "pending"}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-foreground">
                   Consecutive losses: {circuitBreaker.consecutiveLosses} / {circuitBreaker.config.consecutiveLosses}
                 </p>
                 <p className="mt-1 text-muted-foreground">
                   Trades blocked today: {circuitBreaker.tradesBlockedToday}
                 </p>
+                  </>
+                )}
               </div>
               <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
-                <p className="text-foreground">
+                {circuitBreaker.warmup.active ? (
+                  <>
+                    <p className="text-foreground">
+                      Breaker state: {circuitBreaker.warmup.startupSync.breakerReconciled ? "✓ reconciled" : "pending"}
+                    </p>
+                    <p className="mt-1 text-muted-foreground">
+                      {circuitBreaker.warmup.startupSync.staleTradesClosed > 0
+                        ? `${circuitBreaker.warmup.startupSync.staleTradesClosed} stale DB trades closed during sync`
+                        : `${circuitBreaker.warmup.startupSync.untrackedBrokerPositions} broker positions not managed by this bot`}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-foreground">
                   Resume: {circuitBreaker.resumeTime ? formatTime(circuitBreaker.resumeTime) : "Active now"}
                 </p>
                 <p className="mt-1 text-muted-foreground">
                   {circuitBreaker.resumeTime ? `In ${formatMinutesUntil(circuitBreaker.resumeTime)}` : "No cooldown pending"}
                 </p>
+                  </>
+                )}
               </div>
             </div>
             <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -1263,7 +1353,9 @@ export default function Dashboard() {
                 {resetCircuitBreaker.isPending ? "Resetting…" : "Reset"}
               </Button>
               <span className="text-[10px] text-muted-foreground">
-                Auto-resume after {circuitBreaker.config.cooldownMinutes} minutes unless reset manually.
+                {circuitBreaker.resetCooldown.active
+                  ? `Post-reset cooldown active for ${Math.ceil(circuitBreaker.resetCooldown.remainingSeconds / 60)} more min.`
+                  : `Auto-resume after ${circuitBreaker.config.cooldownMinutes} minutes unless reset manually.`}
               </span>
             </div>
           </CardContent>
@@ -1820,7 +1912,7 @@ export default function Dashboard() {
                             : `${mlSummary.readiness.recentTradeRatePerDay.toFixed(2)}/day`}
                         </p>
                         <p className="text-[10px] text-muted-foreground">
-                          Recent closed-trade pace
+                          Recent closed-trade pace · {mlSummary.readiness.explorationTrades} exploration trades
                         </p>
                       </div>
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3">
@@ -2127,53 +2219,57 @@ export default function Dashboard() {
                     </div>
                     <div className="mt-3 grid gap-3 md:grid-cols-4">
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Agreement Rate</p>
-                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.agreementRate)}</p>
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Signal Agreement Rate</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.signalAgreement.agreementRate)}</p>
                         <p className="text-[10px] text-muted-foreground">
-                          {shadowSummary.totalEvaluations} shadow evaluations
+                          {shadowSummary.signalAgreement.total} signal evaluations
                         </p>
                       </div>
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3">
                         <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Disagreement Edge</p>
-                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.disagreementWinRate)}</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.resolvedTrades.disagreementEdge)}</p>
                         <p className="text-[10px] text-muted-foreground">
-                          Logistic right on disagreements
+                          Resolved trade disagreements only
                         </p>
                       </div>
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3">
                         <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Heuristic Win Rate</p>
-                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.heuristicRealizedWinRate)}</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.resolvedTrades.heuristicWinRate)}</p>
                         <p className="text-[10px] text-muted-foreground">
-                          {shadowSummary.heuristicTradeCount} resolved live-model trades
+                          Outcome-resolved trade pool
                         </p>
                       </div>
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Logistic Win Rate</p>
-                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.logisticRealizedWinRate)}</p>
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Skip Accuracy</p>
+                        <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(shadowSummary.resolvedTrades.skipAccuracy)}</p>
                         <p className="text-[10px] text-muted-foreground">
-                          {shadowSummary.logisticTradeCount} resolved shadow-trade votes
+                          Logistic skip calls on resolved disagreements
                         </p>
                       </div>
                     </div>
                     <div className="mt-3 grid gap-3 lg:grid-cols-2">
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
-                        <p className="text-foreground">Decision stats</p>
-                        <p className="mt-1 text-muted-foreground">Resolved evaluations: {shadowSummary.resolvedEvaluations}</p>
-                        <p className="text-muted-foreground">Agreements with outcomes: {shadowSummary.agreementResolvedCount}</p>
-                        <p className="text-muted-foreground">Agreement win rate: {formatRatioPctCompact(shadowSummary.agreementWinRate)}</p>
-                        <p className="text-muted-foreground">Resolved disagreements: {shadowSummary.disagreementResolvedCount}</p>
-                        <p className="text-muted-foreground">Unresolved logistic-only calls: {shadowSummary.unresolvedLogisticOnlyCalls}</p>
+                        <p className="text-foreground">Outcome-resolved trades</p>
+                        <p className="mt-1 text-muted-foreground">Resolved trade evaluations: {shadowSummary.resolvedTrades.total}</p>
+                        <p className="text-muted-foreground">Resolved agreements: {shadowSummary.resolvedTrades.agreements}</p>
+                        <p className="text-muted-foreground">Resolved disagreements: {shadowSummary.resolvedTrades.disagreements}</p>
+                        <p className="text-muted-foreground">Disagreement edge: {formatRatioPctCompact(shadowSummary.resolvedTrades.disagreementEdge)}</p>
+                        <p className="text-muted-foreground">Skip decisions: {shadowSummary.resolvedTrades.skipDecisionCount}</p>
+                        <p className="text-muted-foreground">Skip accuracy: {formatRatioPctCompact(shadowSummary.resolvedTrades.skipAccuracy)}</p>
+                        <p className="text-muted-foreground">
+                          Heuristic-only wins: {shadowSummary.resolvedTrades.heuristicOnlyWins} · Logistic-only wins: {shadowSummary.resolvedTrades.logisticOnlyWins}
+                        </p>
                       </div>
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3 text-[11px]">
                         <p className="text-foreground">Promotion gate</p>
-                        <p className={shadowSummary.promotionGate.minimumEvaluationsMet ? "mt-1 text-green-500" : "mt-1 text-muted-foreground"}>
-                          {shadowSummary.promotionGate.minimumEvaluationsMet ? "Passed" : "Waiting"}: 20+ evaluations
+                        <p className={shadowSummary.promotionGate.sufficientResolved ? "mt-1 text-green-500" : "mt-1 text-muted-foreground"}>
+                          {shadowSummary.promotionGate.sufficientResolved ? "Passed" : "Waiting"}: 20+ resolved disagreements
                         </p>
-                        <p className={shadowSummary.promotionGate.disagreementEdgeMet ? "text-green-500" : "text-muted-foreground"}>
-                          {shadowSummary.promotionGate.disagreementEdgeMet ? "Passed" : "Waiting"}: disagreement win rate &gt; 55%
+                        <p className={shadowSummary.promotionGate.logisticWinsDisagreements ? "text-green-500" : "text-muted-foreground"}>
+                          {shadowSummary.promotionGate.logisticWinsDisagreements ? "Passed" : "Waiting"}: disagreement win rate &gt; 55%
                         </p>
-                        <p className={shadowSummary.promotionGate.realizedWinRateMet ? "text-green-500" : "text-muted-foreground"}>
-                          {shadowSummary.promotionGate.realizedWinRateMet ? "Passed" : "Waiting"}: logistic realized win rate &ge; heuristic
+                        <p className={shadowSummary.promotionGate.logisticSkipAccuracyMet ? "text-green-500" : "text-muted-foreground"}>
+                          {shadowSummary.promotionGate.logisticSkipAccuracyMet ? "Passed" : "Waiting"}: skip accuracy &ge; 60%
                         </p>
                         <p className="mt-1 text-muted-foreground">
                           Heuristic-only wins: {shadowSummary.heuristicOnlyWins} · Logistic-only wins: {shadowSummary.logisticOnlyWins}
@@ -2185,9 +2281,45 @@ export default function Dashboard() {
                 <div className="grid grid-cols-2 gap-3 px-4 pb-4 md:grid-cols-4">
                   <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
                     <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
-                      ML Model
+                      Live Runtime Model
                     </p>
-                    <p className="mt-1 text-sm font-medium">{mlSummary.model}</p>
+                    <p className={`mt-1 text-sm font-medium ${runtimeModelToneClass}`}>
+                      {shadowSummary.liveModel}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      {runtimeBypassActive
+                        ? `Uncertain regime → ${shadowSummary.shadowModel ?? "heuristic-v1"} fallback active`
+                        : shadowSummary.liveModel === "logistic-v1"
+                          ? "logistic-v1 active"
+                          : "heuristic-v1 active"}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      {shadowSummary.promotedAt
+                        ? `Promoted ${formatShortDate(shadowSummary.promotedAt)} ${formatTime(shadowSummary.promotedAt)}`
+                        : "Using default runtime model"}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-muted-foreground">
+                      <span>ML Calibration Summary</span>
+                      <UiTooltipProvider delayDuration={100}>
+                        <UiTooltip>
+                          <UiTooltipTrigger asChild>
+                            <button
+                              type="button"
+                              className="inline-flex items-center text-muted-foreground/80 hover:text-foreground"
+                              aria-label="Historical calibration summary info"
+                            >
+                              <Info className="h-3 w-3" />
+                            </button>
+                          </UiTooltipTrigger>
+                          <UiTooltipContent className="max-w-[220px] text-[11px]">
+                            Historical calibration metrics and feature coverage. This card does not indicate the active live filter.
+                          </UiTooltipContent>
+                        </UiTooltip>
+                      </UiTooltipProvider>
+                    </div>
+                    <p className="mt-1 text-sm font-medium">{mlSummary.model} baseline</p>
                     <p className="text-[10px] text-muted-foreground">
                       Coverage {mlSummary.tradesWithFeatures}/{mlSummary.tradesWithMl} feature-rich trades
                     </p>
@@ -2204,9 +2336,7 @@ export default function Dashboard() {
                     </p>
                   </div>
                   <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
-                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
-                      Realized Win Rate
-                    </p>
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Realized Win Rate</p>
                     <p className="mt-1 text-sm font-medium">
                       {formatRatioPctCompact(mlSummary.realizedWinRate)}
                     </p>
@@ -2214,6 +2344,8 @@ export default function Dashboard() {
                       {mlSummary.enoughData ? "Enough data for calibration" : "Still warming up"}
                     </p>
                   </div>
+                </div>
+                <div className="grid grid-cols-1 gap-3 px-4 pb-4 md:grid-cols-1">
                   <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
                     <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
                       Brier Score
@@ -2246,10 +2378,38 @@ export default function Dashboard() {
                     </div>
                   </div>
                 )}
+                <div className="px-4 pb-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {([
+                      { key: "all", label: "All", count: signalStatusCounts.all },
+                      { key: "executed", label: "Executed", count: signalStatusCounts.executed },
+                      { key: "filtered", label: "Filtered", count: signalStatusCounts.filtered },
+                      { key: "execution_blocked", label: "Execution Blocked", count: signalStatusCounts.execution_blocked },
+                      { key: "candidate", label: "Candidates", count: signalStatusCounts.candidate },
+                    ] as const).map((option) => (
+                      <Button
+                        key={option.key}
+                        size="sm"
+                        variant={signalStatusFilter === option.key ? "default" : "outline"}
+                        className="h-8 text-[11px]"
+                        onClick={() => setSignalStatusFilter(option.key)}
+                      >
+                        {option.label} ({option.count})
+                      </Button>
+                    ))}
+                    <span className="text-[10px] text-muted-foreground">
+                      Showing {recentSignals.length} of {signalStatusCounts[signalStatusFilter]} rows
+                    </span>
+                  </div>
+                </div>
                 {recentSignals.length === 0 ? (
                   <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                     <Zap className="h-8 w-8 mb-2 opacity-50" />
-                    <p className="text-sm">No signals for this day</p>
+                    <p className="text-sm">
+                      {signalStatusFilter === "all"
+                        ? "No signals for this day"
+                        : `No ${signalStatusFilter.replace("_", " ")} signals for this day`}
+                    </p>
                     <p className="text-xs opacity-60 text-center max-w-sm px-4">
                       Pick another date or confirm the engine is running and SQLite is set up.
                     </p>

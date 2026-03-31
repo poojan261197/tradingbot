@@ -1,10 +1,11 @@
 import type { MlRuntimeConfigRow, ShadowEvaluationRow } from "@shared/schema";
 
 export interface ShadowPromotionGate {
-  minimumEvaluationsMet: boolean;
-  disagreementEdgeMet: boolean;
-  realizedWinRateMet: boolean;
+  sufficientResolved: boolean;
+  logisticWinsDisagreements: boolean;
+  logisticSkipAccuracyMet: boolean;
   canPromote: boolean;
+  blockerReason: string | null;
 }
 
 export interface ShadowSummary {
@@ -12,37 +13,51 @@ export interface ShadowSummary {
   shadowModel: string | null;
   shadowModeEnabled: boolean;
   promotedAt: string | null;
+  resolvedTrades: {
+    total: number;
+    agreements: number;
+    disagreements: number;
+    disagreementEdge: number | null;
+    skipDecisionCount: number;
+    skipAccuracy: number | null;
+    heuristicWinRate: number | null;
+    logisticWinRate: number | null;
+    heuristicOnlyWins: number;
+    logisticOnlyWins: number;
+  };
+  signalAgreement: {
+    total: number;
+    agreementRate: number | null;
+    disagreementRate: number | null;
+  };
   totalEvaluations: number;
   resolvedEvaluations: number;
   agreementRate: number | null;
-  agreementTradeCount: number;
-  agreementResolvedCount: number;
-  agreementWinRate: number | null;
   disagreementCount: number;
   disagreementResolvedCount: number;
   disagreementWinRate: number | null;
-  heuristicTradeCount: number;
-  logisticTradeCount: number;
   heuristicRealizedWinRate: number | null;
   logisticRealizedWinRate: number | null;
   heuristicOnlyWins: number;
   logisticOnlyWins: number;
-  unresolvedLogisticOnlyCalls: number;
   promotionGate: ShadowPromotionGate;
 }
 
-const MIN_PROMOTION_EVALUATIONS = 20;
+const MIN_RESOLVED_DISAGREEMENTS = 20;
 const MIN_DISAGREEMENT_WIN_RATE = 0.55;
+const MIN_SKIP_ACCURACY = 0.6;
 
-export function summarizeShadowEvaluations(
-  evaluations: ShadowEvaluationRow[],
+export function summarizeShadowEvaluations(params: {
+  resolvedTradeEvaluations: ShadowEvaluationRow[];
+  signalEvaluations: ShadowEvaluationRow[];
   runtimeConfig: MlRuntimeConfigRow,
-): ShadowSummary {
-  const resolved = evaluations.filter((row) => row.outcome === "win" || row.outcome === "loss");
-  const agreements = evaluations.filter((row) => row.agreedOnDecision === 1);
-  const disagreements = evaluations.filter((row) => row.agreedOnDecision !== 1);
-  const resolvedAgreements = agreements.filter((row) => row.outcome != null);
-  const resolvedDisagreements = disagreements.filter((row) => row.outcome != null);
+}): ShadowSummary {
+  const { resolvedTradeEvaluations, signalEvaluations, runtimeConfig } = params;
+  const resolved = resolvedTradeEvaluations.filter((row) => row.outcome === "win" || row.outcome === "loss");
+  const resolvedAgreements = resolved.filter((row) => row.agreedOnDecision === 1);
+  const resolvedDisagreements = resolved.filter((row) => row.agreedOnDecision !== 1);
+  const signalAgreements = signalEvaluations.filter((row) => row.agreedOnDecision === 1);
+  const signalDisagreements = signalEvaluations.filter((row) => row.agreedOnDecision !== 1);
 
   const heuristicTrades = resolved.filter((row) => row.heuristicDecision === "trade");
   const logisticTrades = resolved.filter((row) => row.logisticDecision === "trade");
@@ -60,6 +75,10 @@ export function summarizeShadowEvaluations(
     resolvedDisagreements.length > 0
       ? round(disagreementLogisticWins / resolvedDisagreements.length, 4)
       : null;
+  const logisticSkipAccuracy =
+    heuristicOnlyResolved.length > 0
+      ? round(heuristicOnlyResolved.filter((row) => row.outcome === "loss").length / heuristicOnlyResolved.length, 4)
+      : null;
 
   const heuristicRealizedWinRate =
     heuristicTrades.length > 0
@@ -71,54 +90,61 @@ export function summarizeShadowEvaluations(
       : null;
 
   const promotionGate: ShadowPromotionGate = {
-    minimumEvaluationsMet: evaluations.length >= MIN_PROMOTION_EVALUATIONS,
-    disagreementEdgeMet:
+    sufficientResolved: resolvedDisagreements.length >= MIN_RESOLVED_DISAGREEMENTS,
+    logisticWinsDisagreements:
       disagreementWinRate != null && disagreementWinRate > MIN_DISAGREEMENT_WIN_RATE,
-    realizedWinRateMet:
-      logisticRealizedWinRate != null &&
-      heuristicRealizedWinRate != null &&
-      logisticRealizedWinRate >= heuristicRealizedWinRate,
+    logisticSkipAccuracyMet:
+      logisticSkipAccuracy != null && logisticSkipAccuracy >= MIN_SKIP_ACCURACY,
     canPromote: false,
+    blockerReason: null,
   };
   promotionGate.canPromote =
-    promotionGate.minimumEvaluationsMet &&
-    promotionGate.disagreementEdgeMet &&
-    promotionGate.realizedWinRateMet;
+    promotionGate.sufficientResolved &&
+    promotionGate.logisticWinsDisagreements &&
+    promotionGate.logisticSkipAccuracyMet;
+  if (!promotionGate.sufficientResolved) {
+    promotionGate.blockerReason = `Need ${MIN_RESOLVED_DISAGREEMENTS}+ resolved disagreements`;
+  } else if (!promotionGate.logisticWinsDisagreements) {
+    promotionGate.blockerReason = "Logistic disagreement edge has not cleared 55%";
+  } else if (!promotionGate.logisticSkipAccuracyMet) {
+    promotionGate.blockerReason = "Logistic skip accuracy is still below 60%";
+  }
 
   return {
     liveModel: runtimeConfig.liveModel,
     shadowModel: runtimeConfig.shadowModel ?? null,
     shadowModeEnabled: runtimeConfig.shadowModeEnabled === 1,
     promotedAt: runtimeConfig.promotedAt ?? null,
-    totalEvaluations: evaluations.length,
+    resolvedTrades: {
+      total: resolved.length,
+      agreements: resolvedAgreements.length,
+      disagreements: resolvedDisagreements.length,
+      disagreementEdge: disagreementWinRate,
+      skipDecisionCount: heuristicOnlyResolved.length,
+      skipAccuracy: logisticSkipAccuracy,
+      heuristicWinRate: heuristicRealizedWinRate,
+      logisticWinRate: logisticRealizedWinRate,
+      heuristicOnlyWins: heuristicOnlyResolved.filter((row) => row.outcome === "win").length,
+      logisticOnlyWins: logisticOnlyResolved.filter((row) => row.outcome === "win").length,
+    },
+    signalAgreement: {
+      total: signalEvaluations.length,
+      agreementRate:
+        signalEvaluations.length > 0 ? round(signalAgreements.length / signalEvaluations.length, 4) : null,
+      disagreementRate:
+        signalEvaluations.length > 0 ? round(signalDisagreements.length / signalEvaluations.length, 4) : null,
+    },
+    totalEvaluations: signalEvaluations.length,
     resolvedEvaluations: resolved.length,
     agreementRate:
-      evaluations.length > 0 ? round(agreements.length / evaluations.length, 4) : null,
-    agreementTradeCount: agreements.filter((row) => row.liveDecision === "trade").length,
-    agreementResolvedCount: resolvedAgreements.length,
-    agreementWinRate:
-      resolvedAgreements.length > 0
-        ? round(
-            resolvedAgreements.filter((row) => row.outcome === "win").length /
-              resolvedAgreements.length,
-            4,
-          )
-        : null,
-    disagreementCount: disagreements.length,
+      signalEvaluations.length > 0 ? round(signalAgreements.length / signalEvaluations.length, 4) : null,
+    disagreementCount: signalDisagreements.length,
     disagreementResolvedCount: resolvedDisagreements.length,
     disagreementWinRate,
-    heuristicTradeCount: heuristicTrades.length,
-    logisticTradeCount: logisticTrades.length,
     heuristicRealizedWinRate,
     logisticRealizedWinRate,
     heuristicOnlyWins: heuristicOnlyResolved.filter((row) => row.outcome === "win").length,
     logisticOnlyWins: logisticOnlyResolved.filter((row) => row.outcome === "win").length,
-    unresolvedLogisticOnlyCalls: disagreements.filter(
-      (row) =>
-        row.heuristicDecision === "skip" &&
-        row.logisticDecision === "trade" &&
-        row.outcome == null,
-    ).length,
     promotionGate,
   };
 }
