@@ -85,7 +85,7 @@ trading-agent/
 - Weight recommendation tuning knobs:
   `WEIGHT_REDUCE_THRESHOLD`, `WEIGHT_BOOST_THRESHOLD`, `WEIGHT_MIN_SAMPLE`, `WEIGHT_AUTO_SAMPLE`, `WEIGHT_ADJUSTMENT_STEP`
 - ML execution/data-collection knobs:
-  `ML_EXPLORATION_RATE`, `TRADE_MIN_EFFECTIVE_CONFIDENCE`
+  `ML_EXPLORATION_RATE`, `ML_UNCERTAIN_EXPLORATION_RATE`, `TRADE_MIN_EFFECTIVE_CONFIDENCE`, `MOMENTUM_OVERRIDE_THRESHOLD`, `OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH`
 
 ---
 
@@ -114,7 +114,7 @@ Weights adjust via `updateStrategyWeights()` after each closed trade.
 
 ### Active Trading Universe
 - Expanded default stock universe includes:
-  `AAPL`, `MSFT`, `NVDA`, `AMD`, `TSLA`, `AMZN`, `GOOGL`, `META`, `NFLX`, `SPY`, `QQQ`, `IWM`, `DIA`, `SMH`, `SOXL`, `PLTR`, `COIN`, `MSTR`, `AVGO`, `UBER`
+  `AAPL`, `MSFT`, `NVDA`, `AFRM`, `AMZN`, `TSLA`, `GOOGL`, `META`, `NFLX`, `SHOP`, `CRM`, `ORCL`, `ADBE`, `SNOW`, `NOW`, `PANW`, `CRWD`, `MU`, `TSM`, `QCOM`, `AVGO`, `AMAT`, `LRCX`, `KLAC`, `MRVL`, `ANET`, `SPY`, `QQQ`, `IWM`, `DIA`, `XLK`, `XLF`, `XLE`, `XLI`, `XLV`, `XLY`, `XLP`, `SMH`, `SOXL`, `AMD`, `PLTR`, `COIN`, `MSTR`, `HOOD`, `APP`, `JPM`, `BAC`, `GS`, `WMT`, `COST`, `HD`, `LOW`, `UNH`, `LLY`, `ABBV`, `XOM`, `CVX`, `CAT`, `DE`, `GE`, `UBER`
 - Expanded default crypto universe includes:
   `BTC/USD`, `ETH/USD`, `SOL/USD`, `LTC/USD`, `BCH/USD`, `DOGE/USD`, `LINK/USD`
 - Options routing respects:
@@ -138,7 +138,7 @@ Weights adjust via `updateStrategyWeights()` after each closed trade.
 - No backtesting framework yet
 - Portfolio-level risk controls are limited
 - ML overlay is still heuristic rather than a trained model
-- Performance analytics are still basic
+- Performance analytics are much stronger now, but still need another polish pass for deeper comparison workflows and mobile density
 
 ### Phase Status
 
@@ -219,6 +219,7 @@ Current progress:
 - `server/index.ts` / `server/routes.ts` - startup flow is now safer: the trading engine only starts after the HTTP server successfully binds to port `5000`, and duplicate `npm run dev` launches now fail fast instead of half-starting Alpaca websockets
 - `server/trading-engine.ts` - when `logistic-v1` is live and regime is `uncertain`, scoring falls back to `heuristic-v1` instead of freezing trading
 - `server/trading-engine.ts` / `shared/schema.ts` / `client/src/pages/dashboard.tsx` - added `explorationTrade` tracking plus `ML_EXPLORATION_RATE` so a small slice of logistic-skipped trades can still be taken for ongoing training data
+- `server/trading-engine.ts` / `server/regime/market-regime.ts` - uncertain-regime handling now also includes a stronger momentum override, a higher uncertain-regime exploration rate, and a strength-aware options pause for major moves
 - `server/trading-engine.ts` / `client/src/pages/dashboard.tsx` - signals that pass ML but fail final execution feasibility now persist as `execution_blocked` instead of being mislabeled as ordinary candidates
 - `client/src/pages/dashboard.tsx` - dashboard separates `Live Runtime Model` from `ML Calibration Summary` so live filter state is no longer confused with historical baseline metrics
 - Current live ML runtime state: `logistic-v1` is the active trading model, `heuristic-v1` runs in shadow mode, and uncertain-regime fallback to heuristic is active whenever regime confidence is insufficient
@@ -244,6 +245,23 @@ Current progress:
 - Wait for 30+ resolved shadow disagreements before training
 - Planned feature set: `signalStrength`, `momentumBias`, `meanReversionBias`, `regimeIsKnown` (binary), and `strategyType` only if holdout confirms it adds value
 - Target: beat `logistic-v1` holdout AUC 0.6316 with fewer features and avoid another uncertain-regime trading freeze
+
+## Analytics Page
+
+- Route: `client/src/pages/analytics.tsx` at `/analytics`
+- Current direction: denser research-terminal layout with compact summary tape, tighter chart framing, and a more inspection-oriented trade log
+- Keep these backend contracts stable:
+  - `/api/analytics/performance/summary`
+  - `/api/analytics/performance/daily`
+  - `/api/analytics/performance/winrate`
+  - `/api/analytics/performance/strategies`
+  - `/api/analytics/performance/trades`
+- Trade log UI depends on the current nested payloads, not flattened placeholders:
+  - `featureSnapshot`
+  - `circuitBreaker`
+  - `shadowEvaluation`
+  - `signalStrength`
+  - `signalDirection`
 
 **Phase 4.5 - Attribution & Weight Tuning (Complete)**
 - `server/analytics/strategy-attribution.ts` - strategy × regime attribution report built from closed trades and reconstructed entry regimes

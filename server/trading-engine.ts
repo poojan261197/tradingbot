@@ -104,22 +104,63 @@ const DEFAULT_WATCHLIST = [
   "AAPL",
   "MSFT",
   "NVDA",
+  "AFRM",
   "AMZN",
   "TSLA",
   "GOOGL",
   "META",
   "NFLX",
+  "SHOP",
+  "CRM",
+  "ORCL",
+  "ADBE",
+  "SNOW",
+  "NOW",
+  "PANW",
+  "CRWD",
+  "MU",
+  "TSM",
+  "QCOM",
+  "AVGO",
+  "AMAT",
+  "LRCX",
+  "KLAC",
+  "MRVL",
+  "ANET",
   "SPY",
   "QQQ",
   "IWM",
   "DIA",
+  "XLK",
+  "XLF",
+  "XLE",
+  "XLI",
+  "XLV",
+  "XLY",
+  "XLP",
   "SMH",
   "SOXL",
   "AMD",
   "PLTR",
   "COIN",
   "MSTR",
-  "AVGO",
+  "HOOD",
+  "APP",
+  "JPM",
+  "BAC",
+  "GS",
+  "WMT",
+  "COST",
+  "HD",
+  "LOW",
+  "UNH",
+  "LLY",
+  "ABBV",
+  "XOM",
+  "CVX",
+  "CAT",
+  "DE",
+  "GE",
   "UBER",
 ];
 const _watchlistParsed = parseSymbolList(
@@ -167,6 +208,14 @@ const TRADE_MIN_EFFECTIVE_CONFIDENCE = parseEnvFloat("TRADE_MIN_EFFECTIVE_CONFID
 const ML_EXPLORATION_RATE = parseEnvFloat("ML_EXPLORATION_RATE", 0.05, {
   min: 0,
   max: 0.5,
+});
+const ML_UNCERTAIN_EXPLORATION_RATE = parseEnvFloat("ML_UNCERTAIN_EXPLORATION_RATE", 0.15, {
+  min: 0,
+  max: 0.5,
+});
+const MOMENTUM_OVERRIDE_THRESHOLD = parseEnvFloat("MOMENTUM_OVERRIDE_THRESHOLD", 0.8, {
+  min: 0,
+  max: 1,
 });
 const TRADE_MAX_ORDER_FRACTION_OF_BUYING_POWER = parseEnvFloat(
   "TRADE_MAX_ORDER_FRACTION_OF_BUYING_POWER",
@@ -722,6 +771,7 @@ export interface StrategySignal {
   mlFeatures?: MlFeatureVector | null;
   shadowEvaluationId?: number | null;
   explorationTrade?: boolean;
+  regimeOverride?: boolean;
 }
 
 interface ShadowDecisionSnapshot {
@@ -2167,6 +2217,16 @@ export async function startTradingEngine() {
         if (!symbol.includes("/")) strategySignals.push(optionsStrategy(priceData));
         const marketRegime = getSymbolMarketRegime(symbol);
         const evaluatedSignals = strategySignals.map((sig) => {
+          const runtimeNotes: string[] = [];
+          const momentumOverrideActive =
+            sig.strategy === "momentum" &&
+            marketRegime?.regime === "uncertain" &&
+            sig.strength >= MOMENTUM_OVERRIDE_THRESHOLD;
+          if (momentumOverrideActive) {
+            runtimeNotes.push(
+              `Strong momentum override (${Math.round(MOMENTUM_OVERRIDE_THRESHOLD * 100)}%+)`,
+            );
+          }
           const mlFeatures = buildFeatureVector({
             signal: sig,
             price: priceData,
@@ -2184,13 +2244,16 @@ export async function startTradingEngine() {
           );
           let livePrediction = shadowSnapshot.livePrediction;
           let explorationTrade = false;
+          const explorationRate =
+            marketRegime?.regime === "uncertain"
+              ? ML_UNCERTAIN_EXPLORATION_RATE
+              : ML_EXPLORATION_RATE;
           if (
             runtimeConfig.liveModel === "logistic-v1" &&
-            marketRegime?.regime !== "uncertain" &&
             shadowSnapshot.logisticDecision === "skip" &&
             shadowSnapshot.heuristicDecision === "trade" &&
-            ML_EXPLORATION_RATE > 0 &&
-            Math.random() < ML_EXPLORATION_RATE
+            explorationRate > 0 &&
+            Math.random() < explorationRate
           ) {
             explorationTrade = true;
             livePrediction = heuristicPrediction;
@@ -2200,19 +2263,25 @@ export async function startTradingEngine() {
               livePrediction,
               liveDecision: "trade",
               agreedOnDecision: false,
-              bypassReason: `Exploration override (${Math.round(ML_EXPLORATION_RATE * 100)}%)`,
+              bypassReason: `Exploration override (${Math.round(explorationRate * 100)}%)`,
             };
+          }
+          if (shadowSnapshot.bypassReason) {
+            runtimeNotes.push(shadowSnapshot.bypassReason);
           }
           const signalWithMl: StrategySignal = {
             ...sig,
             reason: `${sig.reason} [ML ${(livePrediction.probability * 100).toFixed(0)}%]${
-              shadowSnapshot.bypassReason ? ` [${shadowSnapshot.bypassReason}]` : ""
+              runtimeNotes.length > 0 ? ` [${runtimeNotes.join(" | ")}]` : ""
             }`,
             mlPrediction: livePrediction,
             mlFeatures,
             explorationTrade,
+            regimeOverride: momentumOverrideActive,
           };
-          const compatibility = assessStrategyCompatibility(sig.strategy, marketRegime);
+          const compatibility = momentumOverrideActive
+            ? { allowed: true, reason: null }
+            : assessStrategyCompatibility(sig.strategy, marketRegime, sig.strength);
           if (compatibility.allowed && livePrediction.decision === "allow") {
             const executionFeasibility = assessImmediateExecutionFeasibility({
               signal: signalWithMl,
