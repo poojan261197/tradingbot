@@ -21,6 +21,7 @@ export const trades = sqliteTable("trades", {
   mlThreshold: real("ml_threshold"),
   mlModel: text("ml_model"),
   mlFeaturesJson: text("ml_features_json"),
+  explorationTrade: integer("exploration_trade", { mode: "boolean" }).notNull().default(false),
   timestamp: text("timestamp").notNull(),
   closedAt: text("closed_at"),
 });

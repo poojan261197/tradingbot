@@ -84,6 +84,8 @@ trading-agent/
   `KELLY_FRACTION`, `MAX_SECTOR_EXPOSURE`, `ML_PREDICTION_THRESHOLD`
 - Weight recommendation tuning knobs:
   `WEIGHT_REDUCE_THRESHOLD`, `WEIGHT_BOOST_THRESHOLD`, `WEIGHT_MIN_SAMPLE`, `WEIGHT_AUTO_SAMPLE`, `WEIGHT_ADJUSTMENT_STEP`
+- ML execution/data-collection knobs:
+  `ML_EXPLORATION_RATE`, `TRADE_MIN_EFFECTIVE_CONFIDENCE`
 
 ---
 
@@ -215,8 +217,11 @@ Current progress:
 - `server/ml/shadow-evaluation.ts` / `server/routes.ts` / `client/src/pages/dashboard.tsx` - dashboard now shows agreement rate, disagreement edge, shadow win-rate comparisons, and a gated `Promote To Live` action
 - Promotion gate for filter-style logistic models now requires: 20+ resolved disagreements, logistic disagreement edge > 55%, and logistic skip accuracy >= 60%
 - `server/index.ts` / `server/routes.ts` - startup flow is now safer: the trading engine only starts after the HTTP server successfully binds to port `5000`, and duplicate `npm run dev` launches now fail fast instead of half-starting Alpaca websockets
-- Current live ML runtime state: `heuristic-v1` is still the active trading model, `logistic-v1` runs in shadow mode, and promotion remains blocked until live disagreement/outcome metrics satisfy the gate
-- After the first post-shadow rollout engine cycle on 2026-03-26, shadow logging was confirmed live with 21 evaluations recorded; models were fully aligned at that moment, so agreement rate was 100% and disagreement metrics were still warming up
+- `server/trading-engine.ts` - when `logistic-v1` is live and regime is `uncertain`, scoring falls back to `heuristic-v1` instead of freezing trading
+- `server/trading-engine.ts` / `shared/schema.ts` / `client/src/pages/dashboard.tsx` - added `explorationTrade` tracking plus `ML_EXPLORATION_RATE` so a small slice of logistic-skipped trades can still be taken for ongoing training data
+- `server/trading-engine.ts` / `client/src/pages/dashboard.tsx` - signals that pass ML but fail final execution feasibility now persist as `execution_blocked` instead of being mislabeled as ordinary candidates
+- `client/src/pages/dashboard.tsx` - dashboard separates `Live Runtime Model` from `ML Calibration Summary` so live filter state is no longer confused with historical baseline metrics
+- Current live ML runtime state: `logistic-v1` is the active trading model, `heuristic-v1` runs in shadow mode, and uncertain-regime fallback to heuristic is active whenever regime confidence is insufficient
 - Pending: shadow mode promotion decision once 20+ resolved disagreements accumulate
 - Pending: rolling retrain scaffold so the next candidate can enter shadow mode automatically
 
@@ -225,8 +230,9 @@ Current progress:
 ### logistic-v1
 - Trained: 2026-03-26, 134 samples, 5 features
 - Holdout: AUC 0.6316, Brier 0.2466
-- Status: shadow mode as of 2026-03-30 after brief live promotion
+- Status: promoted live on 2026-03-31 with uncertain-regime heuristic bypass
 - Known issue: `regimeConfidence` dominates when regime is `uncertain`, collapsing live scores into a tight 38-44% band and freezing trading when the market stays in low-confidence regime conditions
+- Live mitigation: if regime is `uncertain`, runtime scoring falls back to `heuristic-v1`; a small `ML_EXPLORATION_RATE` can also allow some skipped trades through for fresh labels
 
 ### logistic-v2
 - Trained: 2026-03-30, 154 samples, 11 features
@@ -277,6 +283,16 @@ See `.env.example` — `WEIGHT_REDUCE_THRESHOLD`, `WEIGHT_BOOST_THRESHOLD`, `WEI
 - Backtesting framework
 - Dynamic exits and partial profits
 - Deeper analytics and reporting
+
+## Signal Semantics
+
+- `candidate`: passed ML/regime and remains eligible for execution
+- `execution_blocked`: passed ML/regime but failed a final execution feasibility check
+  Typical reasons: bearish crypto on Alpaca paper (long-only) or effective confidence below `TRADE_MIN_EFFECTIVE_CONFIDENCE`
+- `filtered`: blocked before execution feasibility by ML, regime compatibility, sentiment, circuit breaker, or other pre-trade guards
+- `executed`: real order submitted
+
+This distinction matters when debugging "why no trades?" because a high candidate count no longer hides non-executable setups.
 
 ---
 

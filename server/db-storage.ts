@@ -177,6 +177,7 @@ export class DbStorage implements IStorage {
         mlThreshold: t.mlThreshold ?? null,
         mlModel: t.mlModel ?? null,
         mlFeaturesJson: t.mlFeaturesJson ?? null,
+        explorationTrade: t.explorationTrade ?? false,
         timestamp: t.timestamp,
         closedAt: t.closedAt ?? null,
       })

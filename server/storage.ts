@@ -117,6 +117,7 @@ export class MemStorage implements IStorage {
       mlThreshold: trade.mlThreshold ?? null,
       mlModel: trade.mlModel ?? null,
       mlFeaturesJson: trade.mlFeaturesJson ?? null,
+      explorationTrade: trade.explorationTrade ?? false,
     };
     this.trades.set(id, newTrade);
     return newTrade;

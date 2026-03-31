@@ -111,12 +111,17 @@ export class CircuitBreaker {
     profitLoss: number;
     isWin: boolean;
     currentEquity: number;
+    explorationTrade?: boolean;
   }): Promise<void> {
     if (!this.config.enabled) return;
     const state = await this.getOrCreateTodayState(outcome.currentEquity);
     if (this.trippingDates.has(state.date)) return;
     const dailyStartEquity = state.dailyStartEquity ?? outcome.currentEquity;
-    const consecutiveLosses = outcome.isWin ? 0 : (state.consecutiveLosses ?? 0) + 1;
+    const consecutiveLosses = outcome.explorationTrade
+      ? (state.consecutiveLosses ?? 0)
+      : outcome.isWin
+        ? 0
+        : (state.consecutiveLosses ?? 0) + 1;
     const dailyLossPct = computeDailyLossPct(dailyStartEquity, outcome.currentEquity);
 
     const updated = await storage.upsertCircuitBreakerState({

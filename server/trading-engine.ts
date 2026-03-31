@@ -160,9 +160,13 @@ const TRADE_BUDGET_CONFIDENCE_MULTIPLIER = parseEnvFloat(
   2,
   { min: 0.01, max: 100 },
 );
-const TRADE_MIN_EFFECTIVE_CONFIDENCE = parseEnvFloat("TRADE_MIN_EFFECTIVE_CONFIDENCE", 0.15, {
+const TRADE_MIN_EFFECTIVE_CONFIDENCE = parseEnvFloat("TRADE_MIN_EFFECTIVE_CONFIDENCE", 0.08, {
   min: 0,
   max: 1,
+});
+const ML_EXPLORATION_RATE = parseEnvFloat("ML_EXPLORATION_RATE", 0.05, {
+  min: 0,
+  max: 0.5,
 });
 const TRADE_MAX_ORDER_FRACTION_OF_BUYING_POWER = parseEnvFloat(
   "TRADE_MAX_ORDER_FRACTION_OF_BUYING_POWER",
@@ -717,6 +721,7 @@ export interface StrategySignal {
   mlPrediction?: MlPrediction | null;
   mlFeatures?: MlFeatureVector | null;
   shadowEvaluationId?: number | null;
+  explorationTrade?: boolean;
 }
 
 interface ShadowDecisionSnapshot {
@@ -728,6 +733,7 @@ interface ShadowDecisionSnapshot {
   heuristicDecision: "trade" | "skip";
   logisticDecision: "trade" | "skip" | "unknown";
   agreedOnDecision: boolean;
+  bypassReason?: string;
 }
 
 function buildMlTelemetryFields(prediction?: MlPrediction | null) {
@@ -749,9 +755,14 @@ function chooseLiveMlPrediction(
   activeModel: string,
   heuristicPrediction: MlPrediction,
   logisticPrediction: MlPrediction | null,
+  marketRegime: MarketRegimeSnapshot | null,
 ): ShadowDecisionSnapshot {
+  const bypassLogisticForUncertainRegime =
+    activeModel === "logistic-v1" && marketRegime?.regime === "uncertain";
   const livePrediction =
-    activeModel.startsWith("logistic-") && logisticPrediction != null
+    activeModel.startsWith("logistic-") &&
+    logisticPrediction != null &&
+    !bypassLogisticForUncertainRegime
       ? logisticPrediction
       : heuristicPrediction;
   const heuristicDecision = toTradeDecision(heuristicPrediction);
@@ -769,6 +780,9 @@ function chooseLiveMlPrediction(
       logisticDecision !== "unknown" && heuristicDecision !== "unknown"
         ? heuristicDecision === logisticDecision
         : false,
+    bypassReason: bypassLogisticForUncertainRegime
+      ? "Uncertain regime fallback to heuristic-v1"
+      : undefined,
   };
 }
 
@@ -789,7 +803,7 @@ function serializeMlFeatures(features?: MlFeatureVector | null): string | null {
 
 function buildSignalSnapshotFields(
   signal: Pick<StrategySignal, "direction" | "strength" | "mlPrediction">,
-  status: "candidate" | "filtered" | "executed",
+  status: "candidate" | "filtered" | "executed" | "execution_blocked",
 ) {
   const isFiltered = status === "filtered";
   return {
@@ -800,6 +814,34 @@ function buildSignalSnapshotFields(
     status,
     ...buildMlTelemetryFields(signal.mlPrediction),
   };
+}
+
+function assessImmediateExecutionFeasibility(params: {
+  signal: StrategySignal;
+  marketRegime: MarketRegimeSnapshot | null;
+  strategyWeights: Record<string, number>;
+}): { allowed: boolean; reason?: string; effectiveConfidence: number } {
+  const strategyWeight = getRegimeAdjustedWeight(
+    params.strategyWeights[params.signal.strategy] || 0.25,
+    params.signal.strategy,
+    params.marketRegime,
+  );
+  const effectiveConfidence = params.signal.strength * strategyWeight;
+  if (effectiveConfidence < TRADE_MIN_EFFECTIVE_CONFIDENCE) {
+    return {
+      allowed: false,
+      reason: `Effective confidence ${(effectiveConfidence * 100).toFixed(1)}% below ${(TRADE_MIN_EFFECTIVE_CONFIDENCE * 100).toFixed(1)}% gate`,
+      effectiveConfidence,
+    };
+  }
+  if (params.signal.symbol.includes("/") && params.signal.direction === "bearish") {
+    return {
+      allowed: false,
+      reason: "Bearish crypto not executable on Alpaca paper",
+      effectiveConfidence,
+    };
+  }
+  return { allowed: true, effectiveConfidence };
 }
 
 export function momentumStrategy(data: PriceData): StrategySignal {
@@ -1271,6 +1313,14 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       entryUnitPrice = filledAvgPrice;
     }
 
+    const tradeFeatures =
+      signal.mlFeatures == null
+        ? null
+        : {
+            ...signal.mlFeatures,
+            explorationTrade: signal.explorationTrade ? 1 : 0,
+          };
+
     const trade: InsertTrade = {
       symbol: orderSymbol,
       side: orderSide,
@@ -1284,7 +1334,8 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       signal: `${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}`,
       confidence: effectiveConfidence,
       ...mlTelemetry,
-      mlFeaturesJson: serializeMlFeatures(signal.mlFeatures),
+      mlFeaturesJson: serializeMlFeatures(tradeFeatures),
+      explorationTrade: signal.explorationTrade ?? false,
       timestamp: new Date().toISOString(),
       closedAt: null,
     };
@@ -1465,6 +1516,7 @@ async function liquidateBotTrade(
         profitLoss: round2(totalPnl),
         isWin: totalPnl > 0,
         currentEquity: parseFloat(account.equity),
+        explorationTrade: trade.explorationTrade ?? false,
       });
     } catch (error) {
       console.error("[CIRCUIT BREAKER] Failed to record trade outcome:", error);
@@ -2090,6 +2142,8 @@ export async function startTradingEngine() {
       const latestMlModel = configuredLogisticModelVersion
         ? await storage.getMlModel(configuredLogisticModelVersion)
         : undefined;
+      const agentState = await storage.getAgentReward();
+      const strategyWeights = agentState ? JSON.parse(agentState.strategyWeights) : {};
 
       const symbols: string[] = [
         ...(isOpen ? WATCHLIST_STOCKS : []),
@@ -2122,23 +2176,68 @@ export async function startTradingEngine() {
           const logisticPrediction = latestMlModel
             ? predictSignalProbabilityFromModel(mlFeatures, latestMlModel)
             : null;
-          const shadowSnapshot = chooseLiveMlPrediction(
+          let shadowSnapshot = chooseLiveMlPrediction(
             runtimeConfig.liveModel,
             heuristicPrediction,
             logisticPrediction,
+            marketRegime,
           );
-          const livePrediction = shadowSnapshot.livePrediction;
+          let livePrediction = shadowSnapshot.livePrediction;
+          let explorationTrade = false;
+          if (
+            runtimeConfig.liveModel === "logistic-v1" &&
+            marketRegime?.regime !== "uncertain" &&
+            shadowSnapshot.logisticDecision === "skip" &&
+            shadowSnapshot.heuristicDecision === "trade" &&
+            ML_EXPLORATION_RATE > 0 &&
+            Math.random() < ML_EXPLORATION_RATE
+          ) {
+            explorationTrade = true;
+            livePrediction = heuristicPrediction;
+            shadowSnapshot = {
+              ...shadowSnapshot,
+              liveModel: heuristicPrediction.model,
+              livePrediction,
+              liveDecision: "trade",
+              agreedOnDecision: false,
+              bypassReason: `Exploration override (${Math.round(ML_EXPLORATION_RATE * 100)}%)`,
+            };
+          }
           const signalWithMl: StrategySignal = {
             ...sig,
-            reason: `${sig.reason} [ML ${(livePrediction.probability * 100).toFixed(0)}%]`,
+            reason: `${sig.reason} [ML ${(livePrediction.probability * 100).toFixed(0)}%]${
+              shadowSnapshot.bypassReason ? ` [${shadowSnapshot.bypassReason}]` : ""
+            }`,
             mlPrediction: livePrediction,
             mlFeatures,
+            explorationTrade,
           };
           const compatibility = assessStrategyCompatibility(sig.strategy, marketRegime);
           if (compatibility.allowed && livePrediction.decision === "allow") {
+            const executionFeasibility = assessImmediateExecutionFeasibility({
+              signal: signalWithMl,
+              marketRegime,
+              strategyWeights,
+            });
+            if (!executionFeasibility.allowed) {
+              return {
+                signal: signalWithMl,
+                allowed: false,
+                status: "execution_blocked" as const,
+                direction: signalWithMl.direction,
+                strength: signalWithMl.strength,
+                mlProbability: livePrediction.probability,
+                reason: appendRegimeContext(
+                  `EXECUTION BLOCKED: ${executionFeasibility.reason}. ${signalWithMl.reason}`,
+                  marketRegime,
+                ),
+                shadowSnapshot,
+              };
+            }
             return {
               signal: signalWithMl,
               allowed: true,
+              status: "candidate" as const,
               direction: signalWithMl.direction,
               strength: signalWithMl.strength,
               mlProbability: livePrediction.probability,
@@ -2153,6 +2252,7 @@ export async function startTradingEngine() {
           return {
             signal: signalWithMl,
             allowed: false,
+            status: "filtered" as const,
             direction: "neutral" as const,
             strength: 0,
             mlProbability: livePrediction.probability,
@@ -2195,10 +2295,7 @@ export async function startTradingEngine() {
               symbol: evaluated.signal.symbol,
               strategy: evaluated.signal.strategy,
               reason: evaluated.reason,
-              ...buildSignalSnapshotFields(
-                evaluated.signal,
-                evaluated.allowed ? "candidate" : "filtered",
-              ),
+              ...buildSignalSnapshotFields(evaluated.signal, evaluated.status),
               timestamp: entryTime,
             });
           } catch (e) {
@@ -2207,8 +2304,6 @@ export async function startTradingEngine() {
         }
 
         // Pick best signal weighted by strategy weights
-        const agentState = await storage.getAgentReward();
-        const weights = agentState ? JSON.parse(agentState.strategyWeights) : {};
         let bestSignal: StrategySignal | null = null;
         let bestScore = 0;
 
@@ -2216,7 +2311,7 @@ export async function startTradingEngine() {
           if (!evaluated.allowed) continue;
           const sig = evaluated.signal;
           const weight = getRegimeAdjustedWeight(
-            weights[sig.strategy] || 0.25,
+            strategyWeights[sig.strategy] || 0.25,
             sig.strategy,
             marketRegime,
           );

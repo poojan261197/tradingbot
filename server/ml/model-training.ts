@@ -39,6 +39,7 @@ export interface MlFeatureInsight {
 export interface MlReadinessSummary {
   targetTrades: number;
   collectedTrades: number;
+  explorationTrades: number;
   remainingTrades: number;
   progressRatio: number;
   status: "not_ready" | "ready_to_train";
@@ -624,11 +625,13 @@ function summarizeReadiness(
   generatedAt: string,
 ): MlReadinessSummary {
   const collectedTrades = featureTrades.length;
+  const explorationTrades = closedTrades.filter((trade) => trade.explorationTrade).length;
   const remainingTrades = Math.max(0, ML_READY_TRADE_TARGET - collectedTrades);
   const recentTradeRatePerDay = computeRecentTradeRate(closedTrades, generatedAt);
   return {
     targetTrades: ML_READY_TRADE_TARGET,
     collectedTrades,
+    explorationTrades,
     remainingTrades,
     progressRatio: ML_READY_TRADE_TARGET > 0 ? collectedTrades / ML_READY_TRADE_TARGET : 0,
     status: collectedTrades >= ML_READY_TRADE_TARGET ? "ready_to_train" : "not_ready",

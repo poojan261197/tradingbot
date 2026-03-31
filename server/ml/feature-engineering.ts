@@ -25,6 +25,7 @@ export interface MlFeatureVector {
   symbol: string;
   strategy: string;
   direction: "bullish" | "bearish" | "neutral";
+  explorationTrade: number;
   signalStrength: number;
   trendBias: number;
   momentumBias: number;
@@ -47,6 +48,7 @@ export function buildFeatureVector(params: {
   signal: MlSignalContext;
   price: MlPriceSnapshot;
   marketRegime: MarketRegimeSnapshot | null;
+  explorationTrade?: boolean;
 }): MlFeatureVector {
   const { signal, price, marketRegime } = params;
   const directionSign =
@@ -80,6 +82,7 @@ export function buildFeatureVector(params: {
     symbol: signal.symbol,
     strategy: signal.strategy,
     direction: signal.direction,
+    explorationTrade: params.explorationTrade ? 1 : 0,
     signalStrength: clamp(signal.strength, 0, 1),
     trendBias: clamp(trendBiasRaw * directionSign, -1, 1),
     momentumBias: clamp(momentumBiasRaw * directionSign, -1, 1),

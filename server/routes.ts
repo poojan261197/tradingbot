@@ -101,9 +101,10 @@ function normalizeMlDecision(value: string | null | undefined): "allow" | "block
 function normalizeSignalStatus(
   value: string | null | undefined,
   reason?: string | null,
-): "candidate" | "filtered" | "executed" {
-  if (value === "filtered" || value === "executed") return value;
+): "candidate" | "filtered" | "executed" | "execution_blocked" {
+  if (value === "filtered" || value === "executed" || value === "execution_blocked") return value;
   if (reason?.startsWith("EXECUTED:")) return "executed";
+  if (reason?.startsWith("EXECUTION BLOCKED:")) return "execution_blocked";
   if (reason?.startsWith("FILTERED:")) return "filtered";
   return "candidate";
 }
@@ -336,13 +337,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
-      const [shadowSummary, runtimeConfig, latestModel] = await Promise.all([
+      const [shadowSummary, runtimeConfig] = await Promise.all([
         buildShadowSummaryPayload(),
         storage.getMlRuntimeConfig(),
-        storage.getLatestMlModel(),
       ]);
-      const targetModel = parsed.data.modelVersion || latestModel?.version || "logistic-v1";
-      if (!latestModel || latestModel.version !== targetModel) {
+      const targetModel =
+        parsed.data.modelVersion ||
+        runtimeConfig.shadowModel ||
+        "logistic-v1";
+      const trainedModel = await storage.getMlModel(targetModel);
+      if (!trainedModel) {
         return res.status(400).json({
           error: "Promotion failed",
           message: `No trained ${targetModel} model is available to promote.`,
@@ -862,7 +866,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       storage.getPortfolio(),
       storage.getAgentReward(),
       storage.getOpenTrades(),
-      storage.getSignalsForTorontoDay(calendarDay, 500),
+      storage.getSignalsForTorontoDay(calendarDay, 2000),
       storage.getEquityCurve(),
       storage.getClosedTrades(),
       storage.getLatestMlModel(),
@@ -1122,7 +1126,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Signals — optional ?day=YYYY-MM-DD (Toronto calendar day, default today)
   app.get("/api/signals", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
-    const signals = await storage.getSignalsForTorontoDay(calendarDay, 500);
+    const signals = await storage.getSignalsForTorontoDay(calendarDay, 2000);
     res.json(signals);
   });
 

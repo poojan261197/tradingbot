@@ -103,7 +103,12 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | `CIRCUIT_BREAKER_DAILY_LOSS_PCT` | Daily drawdown trip threshold |
 | `CIRCUIT_BREAKER_CONSECUTIVE_LOSSES` | Consecutive-loss trip threshold |
 | `CIRCUIT_BREAKER_COOLDOWN_MINUTES` | Auto-resume cooldown |
+| `BREAKER_RESET_COOLDOWN_MINUTES` | Entry cooldown after a manual breaker reset |
+| `STARTUP_WARMUP_SECONDS` | Startup safe-mode delay before new entries |
+| `RESTART_ENTRY_BLOCK_MINUTES` | Extra restart entry block window |
 | `ML_PREDICTION_THRESHOLD` | Minimum ML probability to allow a trade |
+| `ML_EXPLORATION_RATE` | Fraction of logistic-skipped trades allowed through for data collection |
+| `TRADE_MIN_EFFECTIVE_CONFIDENCE` | Final post-weight execution gate after ML/regime approval |
 | `ML_TRAINING_TARGET_TRADES` | Feature-rich trades needed before ML is train-ready |
 | `ML_LOGISTIC_EPOCHS` / `ML_LOGISTIC_LEARNING_RATE` / `ML_LOGISTIC_L2_PENALTY` | Logistic training knobs |
 | `WEIGHT_REDUCE_THRESHOLD` / `WEIGHT_BOOST_THRESHOLD` | Weight recommendation thresholds |
@@ -132,6 +137,9 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 - Drawdown circuit breaker with cooldown protection
 - Deferred liquidation sweep at next market open for after-hours option flatten cases
 - ML telemetry, feature snapshots, heuristic + logistic models, and shadow mode
+- Logistic live runtime model card separated from historical calibration summary
+- `Execution Blocked` signal state for ML passes that still fail final broker/execution constraints
+- Exploration trades for ongoing ML data collection when logistic is live
 - Strategy x regime attribution analytics
 - Weight recommendation engine with Apply, Dismiss, and Apply All Eligible flows
 - Dashboard with portfolio, positions, signals, Agent Brain analytics, and admin controls
@@ -181,6 +189,19 @@ Admin routes are unauthenticated and intended only for local or otherwise truste
 
 ---
 
+## Signal Statuses
+
+The Signals tab now separates signal lifecycle stages more clearly:
+
+- `Executed`: a real order was submitted
+- `Filtered`: blocked by ML, regime compatibility, sentiment, breaker, or other pre-trade filters
+- `Execution Blocked`: passed ML/regime but failed a downstream execution gate such as bearish crypto long-only routing or minimum effective confidence
+- `Candidate`: passed ML/regime and remains eligible for execution
+
+This distinction matters because `candidate` no longer implies "guaranteed to place an order on the next loop".
+
+---
+
 ## Troubleshooting
 
 - `Alpaca API credentials are not configured`
@@ -194,6 +215,12 @@ Admin routes are unauthenticated and intended only for local or otherwise truste
 
 - `406 connection limit exceeded` or `405 symbol limit exceeded`
   Do not run multiple app instances with the same Alpaca credentials. This app already uses the stock + crypto stream pair.
+
+- Lots of candidates but no trades
+  Check whether the Signals tab shows `Execution Blocked` rows. Common reasons are bearish crypto in Alpaca paper long-only mode or a post-weight effective confidence below `TRADE_MIN_EFFECTIVE_CONFIDENCE`.
+
+- Logistic model is live but the dashboard still shows `heuristic-v1`
+  The `Live Runtime Model` card shows the active filter. The `ML Calibration Summary` card is historical baseline/calibration data and may still show `heuristic-v1 baseline`.
 
 - First run / empty DB
   Run `npm run db:push`.

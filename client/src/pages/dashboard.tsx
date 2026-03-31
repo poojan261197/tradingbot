@@ -13,12 +13,18 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TopNav } from "@/components/top-nav";
+import {
+  Tooltip as UiTooltip,
+  TooltipContent as UiTooltipContent,
+  TooltipProvider as UiTooltipProvider,
+  TooltipTrigger as UiTooltipTrigger,
+} from "@/components/ui/tooltip";
 import { toast } from "@/hooks/use-toast";
 import { PerplexityAttribution } from "@/components/PerplexityAttribution";
 import {
   TrendingUp, TrendingDown, Activity, DollarSign, Target,
   Brain, Zap, BarChart3, Clock, ArrowUpRight, ArrowDownRight,
-  Minus, CircleDot, Wallet, Award, AlertTriangle, Shield, Banknote, KeyRound
+  Minus, CircleDot, Wallet, Award, AlertTriangle, Shield, Banknote, KeyRound, Info
 } from "lucide-react";
 import {
   LineChart, Line, AreaChart, Area, BarChart, Bar,
@@ -184,6 +190,7 @@ interface DashboardData {
     readiness: {
       targetTrades: number;
       collectedTrades: number;
+      explorationTrades: number;
       remainingTrades: number;
       progressRatio: number;
       status: "not_ready" | "ready_to_train";
@@ -305,7 +312,7 @@ interface DashboardData {
     strength: number;
     rawDirection: string;
     rawStrength: number;
-    status: "candidate" | "filtered" | "executed";
+    status: "candidate" | "filtered" | "executed" | "execution_blocked";
     reason: string;
     timestamp: string;
     mlProbability: number | null;
@@ -610,12 +617,16 @@ function getRegimeBadgeClass(
 function getSignalStatusBadgeClass(status: DashboardData["signals"][number]["status"]): string {
   if (status === "executed") return "border-green-500/30 bg-green-500/10 text-green-500";
   if (status === "filtered") return "border-red-500/30 bg-red-500/10 text-red-500";
+  if (status === "execution_blocked") {
+    return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  }
   return "border-blue-500/30 bg-blue-500/10 text-blue-500";
 }
 
 function getSignalStatusLabel(status: DashboardData["signals"][number]["status"]): string {
   if (status === "executed") return "Executed";
   if (status === "filtered") return "Filtered";
+  if (status === "execution_blocked") return "Execution Blocked";
   return "Candidate";
 }
 
@@ -687,7 +698,7 @@ export default function Dashboard() {
   const [apiSecretKey, setApiSecretKey] = useState("");
   const [activeTab, setActiveTab] = useState("positions");
   const [signalsTradesDay, setSignalsTradesDay] = useState(() => torontoTodayYmd());
-  const [signalStatusFilter, setSignalStatusFilter] = useState<"all" | "executed" | "filtered" | "candidate">("all");
+  const [signalStatusFilter, setSignalStatusFilter] = useState<"all" | "executed" | "filtered" | "candidate" | "execution_blocked">("all");
   const [attributionDays, setAttributionDays] = useState<30 | 90 | 0>(30);
   const [mlBackfillReport, setMlBackfillReport] = useState<MlBackfillReport | null>(null);
 
@@ -841,14 +852,16 @@ export default function Dashboard() {
 
   const promoteMlModel = useMutation({
     mutationFn: async () => {
-      const res = await apiRequest("POST", "/api/admin/ml/promote", {});
+      const res = await apiRequest("POST", "/api/admin/ml/promote", {
+        modelVersion: shadowSummary.shadowModel ?? undefined,
+      });
       return res.json();
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
       toast({
         title: "Model promoted",
-        description: "The logistic model is now the live filter and the heuristic stays in shadow mode.",
+        description: "The shadow logistic model is now live, with heuristic fallback in uncertain regimes.",
       });
     },
     onError: (e: Error) => {
@@ -1019,12 +1032,24 @@ export default function Dashboard() {
     executed: signals.filter((sig) => sig.status === "executed").length,
     filtered: signals.filter((sig) => sig.status === "filtered").length,
     candidate: signals.filter((sig) => sig.status === "candidate").length,
+    execution_blocked: signals.filter((sig) => sig.status === "execution_blocked").length,
   };
+  const signalDisplayLimit =
+    signalStatusFilter === "candidate" || signalStatusFilter === "execution_blocked" ? 2000 : 200;
   const recentSignals = (
     signalStatusFilter === "all"
       ? signals
       : signals.filter((sig) => sig.status === signalStatusFilter)
-  ).slice(0, 200);
+  ).slice(0, signalDisplayLimit);
+  const runtimeBypassActive =
+    shadowSummary.liveModel === "logistic-v1" &&
+    marketRegime?.regime === "uncertain";
+  const runtimeModelToneClass =
+    shadowSummary.liveModel === "logistic-v1"
+      ? runtimeBypassActive
+        ? "text-amber-500"
+        : "text-green-500"
+      : "text-muted-foreground";
   const attributionStrategies = Array.from(
     new Set((attributionReport?.buckets ?? []).map((bucket) => bucket.strategy)),
   ).sort((a, b) => {
@@ -1887,7 +1912,7 @@ export default function Dashboard() {
                             : `${mlSummary.readiness.recentTradeRatePerDay.toFixed(2)}/day`}
                         </p>
                         <p className="text-[10px] text-muted-foreground">
-                          Recent closed-trade pace
+                          Recent closed-trade pace · {mlSummary.readiness.explorationTrades} exploration trades
                         </p>
                       </div>
                       <div className="rounded-lg border border-border/50 bg-background/40 p-3">
@@ -2256,9 +2281,45 @@ export default function Dashboard() {
                 <div className="grid grid-cols-2 gap-3 px-4 pb-4 md:grid-cols-4">
                   <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
                     <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
-                      ML Model
+                      Live Runtime Model
                     </p>
-                    <p className="mt-1 text-sm font-medium">{mlSummary.model}</p>
+                    <p className={`mt-1 text-sm font-medium ${runtimeModelToneClass}`}>
+                      {shadowSummary.liveModel}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      {runtimeBypassActive
+                        ? `Uncertain regime → ${shadowSummary.shadowModel ?? "heuristic-v1"} fallback active`
+                        : shadowSummary.liveModel === "logistic-v1"
+                          ? "logistic-v1 active"
+                          : "heuristic-v1 active"}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      {shadowSummary.promotedAt
+                        ? `Promoted ${formatShortDate(shadowSummary.promotedAt)} ${formatTime(shadowSummary.promotedAt)}`
+                        : "Using default runtime model"}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-muted-foreground">
+                      <span>ML Calibration Summary</span>
+                      <UiTooltipProvider delayDuration={100}>
+                        <UiTooltip>
+                          <UiTooltipTrigger asChild>
+                            <button
+                              type="button"
+                              className="inline-flex items-center text-muted-foreground/80 hover:text-foreground"
+                              aria-label="Historical calibration summary info"
+                            >
+                              <Info className="h-3 w-3" />
+                            </button>
+                          </UiTooltipTrigger>
+                          <UiTooltipContent className="max-w-[220px] text-[11px]">
+                            Historical calibration metrics and feature coverage. This card does not indicate the active live filter.
+                          </UiTooltipContent>
+                        </UiTooltip>
+                      </UiTooltipProvider>
+                    </div>
+                    <p className="mt-1 text-sm font-medium">{mlSummary.model} baseline</p>
                     <p className="text-[10px] text-muted-foreground">
                       Coverage {mlSummary.tradesWithFeatures}/{mlSummary.tradesWithMl} feature-rich trades
                     </p>
@@ -2275,9 +2336,7 @@ export default function Dashboard() {
                     </p>
                   </div>
                   <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
-                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
-                      Realized Win Rate
-                    </p>
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Realized Win Rate</p>
                     <p className="mt-1 text-sm font-medium">
                       {formatRatioPctCompact(mlSummary.realizedWinRate)}
                     </p>
@@ -2285,6 +2344,8 @@ export default function Dashboard() {
                       {mlSummary.enoughData ? "Enough data for calibration" : "Still warming up"}
                     </p>
                   </div>
+                </div>
+                <div className="grid grid-cols-1 gap-3 px-4 pb-4 md:grid-cols-1">
                   <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
                     <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
                       Brier Score
@@ -2323,6 +2384,7 @@ export default function Dashboard() {
                       { key: "all", label: "All", count: signalStatusCounts.all },
                       { key: "executed", label: "Executed", count: signalStatusCounts.executed },
                       { key: "filtered", label: "Filtered", count: signalStatusCounts.filtered },
+                      { key: "execution_blocked", label: "Execution Blocked", count: signalStatusCounts.execution_blocked },
                       { key: "candidate", label: "Candidates", count: signalStatusCounts.candidate },
                     ] as const).map((option) => (
                       <Button
@@ -2344,7 +2406,9 @@ export default function Dashboard() {
                   <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                     <Zap className="h-8 w-8 mb-2 opacity-50" />
                     <p className="text-sm">
-                      {signalStatusFilter === "all" ? "No signals for this day" : `No ${signalStatusFilter} signals for this day`}
+                      {signalStatusFilter === "all"
+                        ? "No signals for this day"
+                        : `No ${signalStatusFilter.replace("_", " ")} signals for this day`}
                     </p>
                     <p className="text-xs opacity-60 text-center max-w-sm px-4">
                       Pick another date or confirm the engine is running and SQLite is set up.
