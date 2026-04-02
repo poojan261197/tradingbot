@@ -213,6 +213,32 @@ export class DbStorage implements IStorage {
     this.db.update(users).set({ lastLoginAt: timestamp }).where(eq(users.id, userId)).run();
   }
 
+  async deleteUser(userId: number): Promise<boolean> {
+    await this.init();
+    const user = await this.getUserById(userId);
+    if (!user) return false;
+
+    const run = (): void => {
+      this.db.delete(sessions).where(eq(sessions.userId, userId)).run();
+      this.db.delete(weightRecommendationLog).where(eq(weightRecommendationLog.userId, userId)).run();
+      this.db.delete(deferredLiquidations).where(eq(deferredLiquidations.userId, userId)).run();
+      this.db.delete(circuitBreakerState).where(eq(circuitBreakerState.userId, userId)).run();
+      this.db.delete(mlRuntimeConfig).where(eq(mlRuntimeConfig.userId, userId)).run();
+      this.db.delete(shadowEvaluations).where(eq(shadowEvaluations.userId, userId)).run();
+      this.db.delete(mlModels).where(eq(mlModels.userId, userId)).run();
+      this.db.delete(newsSentiment).where(eq(newsSentiment.userId, userId)).run();
+      this.db.delete(equityCurve).where(eq(equityCurve.userId, userId)).run();
+      this.db.delete(portfolio).where(eq(portfolio.userId, userId)).run();
+      this.db.delete(agentRewards).where(eq(agentRewards.userId, userId)).run();
+      this.db.delete(signals).where(eq(signals.userId, userId)).run();
+      this.db.delete(trades).where(eq(trades.userId, userId)).run();
+      this.db.delete(users).where(eq(users.id, userId)).run();
+    };
+
+    this.sqlite.transaction(run)();
+    return true;
+  }
+
   async createSession(session: InsertSession): Promise<SessionRow> {
     await this.init();
     return this.db.insert(sessions).values({

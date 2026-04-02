@@ -151,6 +151,41 @@ export class MemStorage implements IStorage {
     this.users.set(userId, { ...existing, lastLoginAt: timestamp });
   }
 
+  async deleteUser(userId: number): Promise<boolean> {
+    if (!this.users.has(userId)) return false;
+
+    for (const [id, session] of Array.from(this.sessions.entries())) {
+      if (session.userId === userId) this.sessions.delete(id);
+    }
+    for (const [id, trade] of Array.from(this.trades.entries())) {
+      if (trade.userId === userId) this.trades.delete(id);
+    }
+    for (const [id, signal] of Array.from(this.signals.entries())) {
+      if (signal.userId === userId) this.signals.delete(id);
+    }
+    for (const [id, row] of Array.from(this.shadowEvaluations.entries())) {
+      if (row.userId === userId) this.shadowEvaluations.delete(id);
+    }
+    this.weightRecommendationLog = this.weightRecommendationLog.filter((r) => r.userId !== userId);
+    for (const key of Array.from(this.deferredLiquidations.keys())) {
+      if (key.startsWith(`${userId}:`)) this.deferredLiquidations.delete(key);
+    }
+    for (const key of Array.from(this.circuitBreakerByDate.keys())) {
+      if (key.startsWith(`${userId}:`)) this.circuitBreakerByDate.delete(key);
+    }
+    for (const key of Array.from(this.sentimentCache.keys())) {
+      if (key.startsWith(`${userId}:`)) this.sentimentCache.delete(key);
+    }
+
+    this.portfolioByUser.delete(userId);
+    this.equityCurveByUser.delete(userId);
+    this.agentRewards.delete(userId);
+    this.latestMlModelByUser.delete(userId);
+    this.mlRuntimeConfigByUser.delete(userId);
+    this.users.delete(userId);
+    return true;
+  }
+
   async createSession(session: InsertSession): Promise<SessionRow> {
     const row: SessionRow = { ...session, ipAddress: session.ipAddress ?? null };
     this.sessions.set(row.id, row);

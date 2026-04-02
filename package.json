@@ -11,7 +11,8 @@
     "db:push": "drizzle-kit push",
     "script:list-users": "tsx server/scripts/list-users.ts",
     "script:create-user": "tsx server/scripts/create-user.ts",
-    "script:deactivate-user": "tsx server/scripts/deactivate-user.ts"
+    "script:deactivate-user": "tsx server/scripts/deactivate-user.ts",
+    "script:delete-user": "tsx server/scripts/delete-user.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.10.0",

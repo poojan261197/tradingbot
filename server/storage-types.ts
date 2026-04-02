@@ -36,6 +36,8 @@ export interface IStorage {
   createUser(user: InsertUser): Promise<UserRow>;
   updateUser(id: number, updates: Partial<UserRow>): Promise<UserRow | undefined>;
   touchUserLastLogin(userId: number, timestamp: string): Promise<void>;
+  /** Removes the user and all rows scoped by user_id. Returns false if no such user. */
+  deleteUser(userId: number): Promise<boolean>;
 
   createSession(session: InsertSession): Promise<SessionRow>;
   getSession(sessionId: string): Promise<SessionRow | undefined>;
