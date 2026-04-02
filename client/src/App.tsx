@@ -6,8 +6,10 @@ import { Toaster } from "@/components/ui/toaster";
 import Dashboard from "@/pages/dashboard";
 import AnalyticsPage from "@/pages/analytics";
 import ChartsPage from "@/pages/charts";
+import LoginPage from "@/pages/login";
 import NotFound from "@/pages/not-found";
 import { useEffect, useState } from "react";
+import { AuthProvider, useAuth } from "./lib/auth";
 
 function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [, setTheme] = useState<"dark" | "light">("dark");
@@ -22,6 +24,16 @@ function ThemeProvider({ children }: { children: React.ReactNode }) {
 }
 
 function AppRouter() {
+  const { user, isLoading } = useAuth();
+
+  if (isLoading) {
+    return <div className="min-h-screen bg-background" />;
+  }
+
+  if (!user) {
+    return <LoginPage />;
+  }
+
   return (
     <Switch>
       <Route path="/" component={Dashboard} />
@@ -35,12 +47,14 @@ function AppRouter() {
 function App() {
   return (
     <QueryClientProvider client={queryClient}>
-      <ThemeProvider>
-        <Router hook={useHashLocation}>
-          <AppRouter />
-        </Router>
-        <Toaster />
-      </ThemeProvider>
+      <AuthProvider>
+        <ThemeProvider>
+          <Router hook={useHashLocation}>
+            <AppRouter />
+          </Router>
+          <Toaster />
+        </ThemeProvider>
+      </AuthProvider>
     </QueryClientProvider>
   );
 }

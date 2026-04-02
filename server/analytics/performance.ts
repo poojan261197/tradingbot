@@ -1,5 +1,6 @@
 import type {
   CircuitBreakerStateRow,
+  Signal,
   ShadowEvaluationRow,
   Trade,
 } from "@shared/schema";
@@ -92,6 +93,35 @@ export interface PerformanceSummary {
   bestTrade: { symbol: string; pnl: number };
   worstTrade: { symbol: string; pnl: number };
   currentStreak: { type: "win" | "loss"; count: number };
+}
+
+export interface StrategyDaySummary {
+  strategy: string;
+  tradeCount: number;
+  winCount: number;
+  lossCount: number;
+  winRate: number;
+  totalPnL: number;
+  avgPnL: number;
+}
+
+export interface DailyReport {
+  date: string;
+  totalPnL: number;
+  tradeCount: number;
+  winCount: number;
+  lossCount: number;
+  breakevenCount: number;
+  winRate: number;
+  bestTrade: { symbol: string; pnl: number; strategy: string } | null;
+  worstTrade: { symbol: string; pnl: number; strategy: string } | null;
+  byStrategy: StrategyDaySummary[];
+  signalFlow: { filtered: number; blocked: number; candidates: number; executed: number };
+  topBlockers: { reason: string; count: number }[];
+  mlRuntime: { liveModel: string; explorationTrades: number; fallbackTrades: number };
+  regimeSummary: { dominant: string; switchCount: number };
+  circuitBreaker: { tripped: boolean; finalStatus: string; dailyLossPct: number | null };
+  equityChange: { open: number | null; close: number | null; changePct: number | null };
 }
 
 export interface TradeLogFilters {
@@ -367,6 +397,79 @@ export function collectTradeDateKeys(trades: Trade[]): string[] {
   ).sort();
 }
 
+export function buildDailyReport(params: {
+  date: string;
+  trades: Trade[];
+  signals: Signal[];
+  circuitBreakerState?: CircuitBreakerStateRow | null;
+  liveModel: string;
+}): DailyReport {
+  const orderedTrades = sortTradesAscending(params.trades);
+  const totalPnL = round(sum(orderedTrades.map(resolveProfitLoss)), 2);
+  const winCount = orderedTrades.filter((trade) => resolveOutcome(trade) === "win").length;
+  const lossCount = orderedTrades.filter((trade) => resolveOutcome(trade) === "loss").length;
+  const breakevenCount = orderedTrades.filter((trade) => resolveOutcome(trade) === "breakeven").length;
+  const tradeCount = orderedTrades.length;
+  const executedSignalCount = params.signals.filter((signal) => signal.status === "executed").length;
+  const byStrategy = buildStrategyDaySummary(orderedTrades);
+  const signalFlow = {
+    filtered: params.signals.filter((signal) => signal.status === "filtered").length,
+    blocked: params.signals.filter((signal) => signal.status === "execution_blocked").length,
+    candidates: params.signals.filter((signal) => signal.status === "candidate").length,
+    executed: Math.max(executedSignalCount, tradeCount),
+  };
+  const topBlockers = buildTopBlockers(params.signals);
+  const regimeSummary = summarizeDayRegime(params.trades, params.signals);
+  const bestTrade = selectTradeExtrema(orderedTrades, "best");
+  const worstTrade = selectTradeExtrema(orderedTrades, "worst");
+  const dailyStartEquity = params.circuitBreakerState?.dailyStartEquity ?? null;
+  const currentEquity = params.circuitBreakerState?.currentEquity ?? null;
+  const equityChangePct =
+    dailyStartEquity != null && currentEquity != null && dailyStartEquity !== 0
+      ? round(((currentEquity - dailyStartEquity) / dailyStartEquity) * 100, 2)
+      : null;
+
+  return {
+    date: params.date,
+    totalPnL,
+    tradeCount,
+    winCount,
+    lossCount,
+    breakevenCount,
+    winRate: tradeCount > 0 ? round(winCount / tradeCount, 4) : 0,
+    bestTrade,
+    worstTrade,
+    byStrategy,
+    signalFlow,
+    topBlockers,
+    mlRuntime: {
+      liveModel: params.liveModel,
+      explorationTrades: orderedTrades.filter((trade) => trade.explorationTrade).length,
+      fallbackTrades: orderedTrades.filter((trade) =>
+        trade.signal.includes("Uncertain regime fallback to heuristic-v1"),
+      ).length,
+    },
+    regimeSummary,
+    circuitBreaker: {
+      tripped: Boolean(
+        params.circuitBreakerState?.tripTime ||
+          params.circuitBreakerState?.tripReason ||
+          params.circuitBreakerState?.lastResetTime,
+      ),
+      finalStatus: params.circuitBreakerState?.status ?? "unknown",
+      dailyLossPct:
+        params.circuitBreakerState?.dailyLossPct == null
+          ? null
+          : round(params.circuitBreakerState.dailyLossPct, 4),
+    },
+    equityChange: {
+      open: dailyStartEquity == null ? null : round(dailyStartEquity, 2),
+      close: currentEquity == null ? null : round(currentEquity, 2),
+      changePct: equityChangePct,
+    },
+  };
+}
+
 function toTradeLogEntry(
   trade: Trade,
   circuitBreakerState?: CircuitBreakerStateRow | null,
@@ -506,6 +609,150 @@ function compareTradeLog(
   }
   if (delta !== 0) return delta * direction;
   return (a.id - b.id) * direction;
+}
+
+function buildStrategyDaySummary(trades: Trade[]): StrategyDaySummary[] {
+  const groups = new Map<string, Trade[]>();
+  for (const trade of trades) {
+    const group = groups.get(trade.strategy) ?? [];
+    group.push(trade);
+    groups.set(trade.strategy, group);
+  }
+  return Array.from(groups.entries())
+    .map(([strategy, strategyTrades]) => {
+      const pnlSeries = strategyTrades.map(resolveProfitLoss);
+      const winCount = strategyTrades.filter((trade) => resolveOutcome(trade) === "win").length;
+      const lossCount = strategyTrades.filter((trade) => resolveOutcome(trade) === "loss").length;
+      return {
+        strategy,
+        tradeCount: strategyTrades.length,
+        winCount,
+        lossCount,
+        winRate: strategyTrades.length > 0 ? round(winCount / strategyTrades.length, 4) : 0,
+        totalPnL: round(sum(pnlSeries), 2),
+        avgPnL: strategyTrades.length > 0 ? round(sum(pnlSeries) / strategyTrades.length, 2) : 0,
+      };
+    })
+    .sort((a, b) => b.tradeCount - a.tradeCount || b.totalPnL - a.totalPnL);
+}
+
+function buildTopBlockers(signals: Signal[]): { reason: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const signal of signals) {
+    if (signal.status !== "filtered" && signal.status !== "execution_blocked") continue;
+    const key = normalizeSignalReason(signal.reason);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([reason, count]) => ({ reason, count }))
+    .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason))
+    .slice(0, 8);
+}
+
+function normalizeSignalReason(reason: string): string {
+  if (/Options entries paused while regime confidence is low/i.test(reason)) {
+    return "Options entries paused while regime confidence is low";
+  }
+  if (/ML confidence too low/i.test(reason)) {
+    return "ML confidence too low";
+  }
+  if (/Effective confidence .* below .* gate/i.test(reason)) {
+    return "Effective confidence below execution gate";
+  }
+  if (/Bearish crypto not executable on Alpaca paper/i.test(reason)) {
+    return "Bearish crypto not executable on Alpaca paper";
+  }
+  if (/Mean reversion blocked in uncertain regime/i.test(reason)) {
+    return "Mean reversion blocked in uncertain regime";
+  }
+  if (/Entry guard active/i.test(reason)) {
+    return "Entry guard active";
+  }
+  if (/Sentiment mismatch/i.test(reason)) {
+    return "Sentiment mismatch";
+  }
+  return reason
+    .replace(/^FILTERED:\s*/i, "")
+    .replace(/^EXECUTION BLOCKED:\s*/i, "")
+    .replace(/\[[^\]]+\]/g, "")
+    .split(/[.;]/)[0]
+    .trim();
+}
+
+function summarizeDayRegime(
+  trades: Trade[],
+  signals: Signal[],
+): { dominant: string; switchCount: number } {
+  const orderedSignals = [...signals].sort(
+    (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
+  );
+  const labels = orderedSignals
+    .map((signal) => inferRegimeLabel(signal.reason))
+    .filter((label): label is string => label !== null);
+
+  if (labels.length === 0) {
+    const tradeLabels = trades
+      .map(extractRegimeFromTrade)
+      .filter((label) => label !== "unknown");
+    return {
+      dominant: mostCommonLabel(tradeLabels) ?? "unknown",
+      switchCount: countLabelSwitches(tradeLabels),
+    };
+  }
+
+  return {
+    dominant: mostCommonLabel(labels) ?? "unknown",
+    switchCount: countLabelSwitches(labels),
+  };
+}
+
+function inferRegimeLabel(reason: string): string | null {
+  if (/insufficient data|uncertain/i.test(reason)) return "uncertain";
+  if (/volatile/i.test(reason)) return "volatile";
+  if (/ranging/i.test(reason)) return "ranging";
+  if (/trending/i.test(reason)) return "trending";
+  return null;
+}
+
+function mostCommonLabel(labels: string[]): string | null {
+  if (labels.length === 0) return null;
+  const counts = new Map<string, number>();
+  for (const label of labels) {
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return Array.from(counts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+}
+
+function countLabelSwitches(labels: string[]): number {
+  if (labels.length <= 1) return 0;
+  let switches = 0;
+  for (let index = 1; index < labels.length; index += 1) {
+    if (labels[index] !== labels[index - 1]) switches += 1;
+  }
+  return switches;
+}
+
+function selectTradeExtrema(
+  trades: Trade[],
+  mode: "best" | "worst",
+): { symbol: string; pnl: number; strategy: string } | null {
+  if (trades.length === 0) return null;
+  const selected = trades.reduce((current, trade) => {
+    const currentPnl = resolveProfitLoss(current);
+    const nextPnl = resolveProfitLoss(trade);
+    return mode === "best"
+      ? nextPnl > currentPnl
+        ? trade
+        : current
+      : nextPnl < currentPnl
+        ? trade
+        : current;
+  });
+  return {
+    symbol: selected.symbol,
+    pnl: round(resolveProfitLoss(selected), 2),
+    strategy: selected.strategy,
+  };
 }
 
 function computeDrawdown(pnlSeries: number[]): { maxDrawdown: number; maxDrawdownPct: number } {

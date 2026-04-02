@@ -30,6 +30,15 @@ function addDays(d: Date, days: number): Date {
   return x;
 }
 
+function startOfUtcDay(d: Date): Date {
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+}
+
+function diffUtcCalendarDays(later: Date, earlier: Date): number {
+  const msPerDay = 24 * 60 * 60 * 1000;
+  return Math.round((startOfUtcDay(later).getTime() - startOfUtcDay(earlier).getTime()) / msPerDay);
+}
+
 export interface PickedOption {
   occSymbol: string;
   premium: number;
@@ -49,6 +58,7 @@ export async function pickClosestAtmOption(
   if (spot <= 0) return null;
 
   const maxDte = parseInt(process.env.OPTIONS_MAX_DTE || "60", 10);
+  const minDte = Math.max(0, parseInt(process.env.OPTIONS_MIN_DTE || "1", 10));
   const today = new Date();
   const todayStr = utcYmd(today);
   const maxStr = utcYmd(addDays(today, maxDte));
@@ -76,6 +86,8 @@ export async function pickClosestAtmOption(
     if (!parsed) continue;
     const wantCp = right === "call" ? "C" : "P";
     if (parsed.callPut !== wantCp) continue;
+    const dte = diffUtcCalendarDays(parsed.expDate, today);
+    if (dte < minDte) continue;
     const premium = alpaca.optionMidPrice(snapshots[occSymbol]);
     if (premium == null || premium <= 0) continue;
     candidates.push({

@@ -43,6 +43,10 @@ const OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH = clampFloat(
   0.3,
   1,
 );
+const BLOCK_MEAN_REVERSION_IN_UNCERTAIN = (() => {
+  const raw = (process.env.BLOCK_MEAN_REVERSION_IN_UNCERTAIN ?? "true").trim().toLowerCase();
+  return raw !== "false" && raw !== "0" && raw !== "no";
+})();
 
 function clampFloat(
   raw: string | undefined,
@@ -305,6 +309,13 @@ export function assessStrategyCompatibility(
 ): StrategyCompatibility {
   if (!regime) {
     return { allowed: true, reason: null };
+  }
+
+  if (BLOCK_MEAN_REVERSION_IN_UNCERTAIN && strategy === "mean_reversion" && regime.regime === "uncertain") {
+    return {
+      allowed: false,
+      reason: "Mean reversion blocked in uncertain regime",
+    };
   }
 
   if (strategy === "mean_reversion" && (regime.regime === "trending" || regime.volatility === "high")) {

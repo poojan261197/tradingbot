@@ -250,6 +250,7 @@ export async function submitOrder(params: {
   time_in_force: "day" | "gtc" | "ioc" | "fok";
   limit_price?: number;
   stop_price?: number;
+  position_intent?: "buy_to_open" | "buy_to_close" | "sell_to_open" | "sell_to_close";
 }): Promise<AlpacaOrder> {
   const body: Record<string, string | number | boolean> = {
     symbol: params.symbol,
@@ -260,6 +261,7 @@ export async function submitOrder(params: {
   };
   if (params.limit_price !== undefined) body.limit_price = String(params.limit_price);
   if (params.stop_price !== undefined) body.stop_price = String(params.stop_price);
+  if (params.position_intent !== undefined) body.position_intent = params.position_intent;
   return alpacaFetch(`${BASE_URL}/orders`, {
     method: "POST",
     body: JSON.stringify(body),
@@ -270,6 +272,12 @@ export async function cancelOrder(orderId: string): Promise<void> {
   await fetch(`${BASE_URL}/orders/${orderId}`, {
     method: "DELETE",
     headers: authHeaders(),
+  });
+}
+
+export async function closePosition(symbol: string): Promise<void> {
+  await alpacaFetch(`${BASE_URL}/positions/${encodeURIComponent(symbol)}`, {
+    method: "DELETE",
   });
 }
 

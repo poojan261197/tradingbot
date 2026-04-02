@@ -1,4 +1,4 @@
-import type { Express } from "express";
+import type { Express, Request } from "express";
 import { type Server } from "http";
 import { z } from "zod";
 import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
@@ -21,6 +21,7 @@ import {
 import { summarizeShadowEvaluations } from "./ml/shadow-evaluation";
 import { buildAttributionReport } from "./analytics/strategy-attribution";
 import {
+  buildDailyReport,
   buildDailyPnLSeries,
   buildPerformanceSummary,
   buildRollingWinRateSeries,
@@ -44,6 +45,19 @@ import {
 import * as alpaca from "./alpaca-client";
 import { getBatchSentiment, isSentimentAligned, type SentimentResult } from "./sentiment/sentiment-scorer";
 import { isNewsApiConfigured, getNewsApiKeyHint } from "./sentiment/news-aggregator";
+import {
+  clearSessionCookie,
+  createSessionExpiry,
+  generateSessionToken,
+  requireAuth,
+  setSessionCookie,
+  verifyPassword,
+} from "./auth/auth";
+
+const loginBodySchema = z.object({
+  username: z.string().trim().min(1),
+  password: z.string().min(8),
+});
 
 const alpacaCredsBodySchema = z.object({
   apiKeyId: z.string().trim().min(8, "API key ID is too short"),
@@ -80,6 +94,10 @@ const weightDismissBodySchema = z.object({
   recommendationId: z.string().trim().min(1),
   days: z.number().int().positive().max(365).optional(),
 });
+
+const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_RATE_LIMIT = 5;
+const loginAttemptsByIp = new Map<string, number[]>();
 
 function resolveQueryCalendarDay(queryDay: unknown): string {
   if (typeof queryDay === "string" && isValidCalendarDayParam(queryDay)) {
@@ -152,11 +170,11 @@ function parseStrategyWeights(raw: string | null | undefined): Record<string, nu
   }
 }
 
-async function buildShadowSummaryPayload() {
+async function buildShadowSummaryPayload(userId = 1) {
   const [resolvedTradeEvaluations, signalEvaluations, runtimeConfig] = await Promise.all([
-    storage.getResolvedShadowEvaluations(200),
-    storage.getRecentShadowEvaluations(500),
-    storage.getMlRuntimeConfig(),
+    storage.getResolvedShadowEvaluations(200, userId),
+    storage.getRecentShadowEvaluations(500, userId),
+    storage.getMlRuntimeConfig(userId),
   ]);
   return summarizeShadowEvaluations({
     resolvedTradeEvaluations,
@@ -165,7 +183,7 @@ async function buildShadowSummaryPayload() {
   });
 }
 
-async function buildCircuitBreakerPayload() {
+async function buildCircuitBreakerPayload(_userId = 1) {
   const [status, entryGuard] = await Promise.all([
     getCircuitBreakerStatus(),
     getEntryGuardStatus(),
@@ -205,10 +223,95 @@ async function buildCircuitBreakerPayload() {
   };
 }
 
+function pruneLoginAttempts(ip: string, nowMs: number): number[] {
+  const kept = (loginAttemptsByIp.get(ip) ?? []).filter((ts) => nowMs - ts < LOGIN_RATE_WINDOW_MS);
+  loginAttemptsByIp.set(ip, kept);
+  return kept;
+}
+
+function getRequestUserId(req: Request): number {
+  return req.userId ?? 1;
+}
+
 export async function registerRoutes(httpServer: Server, app: Express): Promise<void> {
   attachChartWebSocket(httpServer);
 
   const chartTimeframeSchema = z.enum(["1Min", "5Min", "15Min", "30Min", "1Hour"]);
+
+  app.post("/api/auth/login", async (req, res) => {
+    const parsed = loginBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid credentials" });
+    }
+
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const nowMs = Date.now();
+    const attempts = pruneLoginAttempts(ip, nowMs);
+    if (attempts.length >= LOGIN_RATE_LIMIT) {
+      return res.status(429).json({ error: "Too many login attempts" });
+    }
+
+    const user = await storage.getUserByUsername(parsed.data.username);
+    const valid =
+      !!user &&
+      user.isActive &&
+      (await verifyPassword(parsed.data.password, user.passwordHash));
+    if (!valid) {
+      attempts.push(nowMs);
+      loginAttemptsByIp.set(ip, attempts);
+      return res.status(401).json({ error: "Invalid credentials" });
+    }
+
+    const token = generateSessionToken();
+    const nowIso = new Date().toISOString();
+    const expiresAt = createSessionExpiry();
+    await storage.createSession({
+      id: token,
+      userId: user.id,
+      createdAt: nowIso,
+      expiresAt,
+      ipAddress: ip,
+    });
+    await storage.touchUserLastLogin(user.id, nowIso);
+    setSessionCookie(res, token, expiresAt);
+    loginAttemptsByIp.delete(ip);
+    return res.json({
+      user: {
+        id: user.id,
+        username: user.username,
+      },
+    });
+  });
+
+  app.post("/api/auth/logout", requireAuth, async (req, res) => {
+    const cookieHeader = req.headers.cookie ?? "";
+    const token = cookieHeader
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("tradebot_session="))
+      ?.slice("tradebot_session=".length);
+    if (token) {
+      await storage.deleteSession(decodeURIComponent(token));
+    }
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  });
+
+  app.get("/api/auth/me", requireAuth, async (req, res) => {
+    res.json({
+      user: {
+        id: req.user!.id,
+        username: req.user!.username,
+      },
+    });
+  });
+
+  app.use("/api", (req, res, next) => {
+    if (req.path.startsWith("/auth/")) {
+      return next();
+    }
+    return requireAuth(req, res, next);
+  });
 
   app.get("/api/charts/bars", async (req, res) => {
     try {
@@ -225,25 +328,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
 
   app.get("/api/admin/alpaca-credentials", async (_req, res) => {
-    const row = await storage.getAlpacaCredentials();
-    const dbKey = row?.apiKeyId?.trim();
-    const dbSecret = row?.apiSecretKey?.trim();
-    if (dbKey && dbSecret) {
+    const user = await storage.getUserById(getRequestUserId(_req));
+    const dbKey = user?.alpacaKeyId?.trim();
+    const dbSecret = user?.alpacaSecretKey?.trim();
+    if (user && dbKey && dbSecret) {
       return res.json({
         configured: true,
-        source: "database" as const,
+        source: "user" as const,
         keyIdPreview: maskKeyIdPreview(dbKey),
-        updatedAt: row!.updatedAt,
-      });
-    }
-    const envK = process.env.APCA_API_KEY_ID?.trim();
-    const envS = process.env.APCA_API_SECRET_KEY?.trim();
-    if (envK && envS) {
-      return res.json({
-        configured: true,
-        source: "environment" as const,
-        keyIdPreview: maskKeyIdPreview(envK),
-        updatedAt: null,
+        updatedAt: user.lastLoginAt,
       });
     }
     res.json({
@@ -262,26 +355,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         details: parsed.error.flatten(),
       });
     }
-    await storage.saveAlpacaCredentials(parsed.data);
-    await alpaca.refreshAlpacaCredentials();
-    restartAlpacaMarketDataStreams();
-    try {
-      await syncAlpacaState();
-    } catch (e) {
-      console.warn("[admin] Alpaca sync after saving credentials failed:", e);
-    }
+    await storage.updateUser(getRequestUserId(req), {
+      alpacaKeyId: parsed.data.apiKeyId.trim(),
+      alpacaSecretKey: parsed.data.apiSecretKey.trim(),
+    });
     res.json({ ok: true });
   });
 
-  app.delete("/api/admin/alpaca-credentials", async (_req, res) => {
-    await storage.clearAlpacaCredentials();
-    await alpaca.refreshAlpacaCredentials();
-    restartAlpacaMarketDataStreams();
-    try {
-      await syncAlpacaState();
-    } catch (e) {
-      console.warn("[admin] Alpaca sync after clearing credentials failed:", e);
-    }
+  app.delete("/api/admin/alpaca-credentials", async (req, res) => {
+    await storage.updateUser(getRequestUserId(req), {
+      alpacaKeyId: "",
+      alpacaSecretKey: "",
+    });
     res.json({ ok: true });
   });
 
@@ -338,14 +423,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     try {
       const [shadowSummary, runtimeConfig] = await Promise.all([
-        buildShadowSummaryPayload(),
-        storage.getMlRuntimeConfig(),
+        buildShadowSummaryPayload(getRequestUserId(req)),
+        storage.getMlRuntimeConfig(getRequestUserId(req)),
       ]);
       const targetModel =
         parsed.data.modelVersion ||
         runtimeConfig.shadowModel ||
         "logistic-v1";
-      const trainedModel = await storage.getMlModel(targetModel);
+      const trainedModel = await storage.getMlModel(targetModel, getRequestUserId(req));
       if (!trainedModel) {
         return res.status(400).json({
           error: "Promotion failed",
@@ -364,7 +449,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         shadowModel: runtimeConfig.liveModel,
         shadowModeEnabled: 1,
         promotedAt: new Date().toISOString(),
-      });
+      }, getRequestUserId(req));
       res.json({ ok: true, runtimeConfig: updated, shadowSummary });
     } catch (err) {
       console.error("[admin/ml/promote]", err);
@@ -428,7 +513,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           ? req.query.strategy.trim()
           : null;
       const minTrades = parsePositiveIntQuery(req.query.minTrades, 1) ?? 1;
-      const allClosedTrades = await storage.getClosedTrades();
+      const allClosedTrades = await storage.getClosedTrades(getRequestUserId(req));
       const nowMs = Date.now();
       const filteredTrades = allClosedTrades.filter((trade) => {
         if (strategyFilter && trade.strategy !== strategyFilter) return false;
@@ -459,7 +544,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get("/api/analytics/shadow-evaluation", async (_req, res) => {
     try {
-      res.json(await buildShadowSummaryPayload());
+      res.json(await buildShadowSummaryPayload(getRequestUserId(_req)));
     } catch (err) {
       console.error("[analytics/shadow-evaluation]", err);
       res.status(500).json({
@@ -473,9 +558,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       const days = parsePositiveIntQuery(req.query.days, 90) ?? 90;
       const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
-        storage.getClosedTrades(),
-        storage.getAgentReward(),
-        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+        storage.getClosedTrades(getRequestUserId(req)),
+        storage.getAgentReward(getRequestUserId(req)),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(), getRequestUserId(req)),
       ]);
       const filteredTrades = closedTrades.filter((trade) => {
         const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
@@ -509,7 +594,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get("/api/analytics/performance/summary", async (_req, res) => {
     try {
-      const closedTrades = await storage.getClosedTrades();
+      const closedTrades = await storage.getClosedTrades(getRequestUserId(_req));
       const summary = buildPerformanceSummary(closedTrades);
       res.json(summary);
     } catch (err) {
@@ -524,7 +609,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/analytics/performance/daily", async (req, res) => {
     try {
       const days = parseDaysQuery(req.query.days);
-      const closedTrades = await storage.getClosedTrades();
+      const closedTrades = await storage.getClosedTrades(getRequestUserId(req));
       const daily = buildDailyPnLSeries(closedTrades, days);
       res.json(daily);
     } catch (err) {
@@ -539,7 +624,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/analytics/performance/winrate", async (req, res) => {
     try {
       const window = parsePositiveIntQuery(req.query.window, 10) ?? 10;
-      const closedTrades = await storage.getClosedTrades();
+      const closedTrades = await storage.getClosedTrades(getRequestUserId(req));
       const series = buildRollingWinRateSeries(closedTrades, window);
       res.json(series);
     } catch (err) {
@@ -554,7 +639,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/analytics/performance/strategies", async (req, res) => {
     try {
       const days = parseDaysQuery(req.query.days);
-      const closedTrades = await storage.getClosedTrades();
+      const closedTrades = await storage.getClosedTrades(getRequestUserId(req));
       const rows = buildStrategyBreakdown(closedTrades, days);
       res.json(rows);
     } catch (err) {
@@ -594,8 +679,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const sortDir = parseSortDirection(req.query.sortDir);
 
       const [closedTrades, shadowRows] = await Promise.all([
-        storage.getClosedTrades(),
-        storage.getRecentShadowEvaluations(2000),
+        storage.getClosedTrades(getRequestUserId(req)),
+        storage.getRecentShadowEvaluations(2000, getRequestUserId(req)),
       ]);
       const shadowByTradeId = new Map(
         shadowRows
@@ -604,7 +689,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       );
       const circuitDates = collectTradeDateKeys(closedTrades);
       const circuitStates = await Promise.all(
-        circuitDates.map(async (date) => [date, await storage.getCircuitBreakerState(date)] as const),
+        circuitDates.map(async (date) => [date, await storage.getCircuitBreakerState(date, getRequestUserId(req))] as const),
       );
       const circuitBreakerByDate = new Map(circuitStates);
 
@@ -635,6 +720,33 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  app.get("/api/analytics/daily-report", async (req, res) => {
+    try {
+      const calendarDay = resolveQueryCalendarDay(req.query.date ?? req.query.day);
+      const [trades, signals, circuitBreakerState, runtimeConfig] = await Promise.all([
+        storage.getTradesForTorontoDay(calendarDay, getRequestUserId(req)),
+        storage.getSignalsForTorontoDay(calendarDay, 100000, getRequestUserId(req)),
+        storage.getCircuitBreakerState(calendarDay, getRequestUserId(req)),
+        storage.getMlRuntimeConfig(getRequestUserId(req)),
+      ]);
+      res.json(
+        buildDailyReport({
+          date: calendarDay,
+          trades,
+          signals,
+          circuitBreakerState,
+          liveModel: runtimeConfig.liveModel,
+        }),
+      );
+    } catch (err) {
+      console.error("[analytics/daily-report]", err);
+      res.status(500).json({
+        error: "Failed to build daily report",
+        message: (err as Error).message,
+      });
+    }
+  });
+
   app.post("/api/admin/weights/apply", async (req, res) => {
     const parsed = weightApplyBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -647,9 +759,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       const days = parsed.data.days ?? 90;
       const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
-        storage.getClosedTrades(),
-        storage.getAgentReward(),
-        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+        storage.getClosedTrades(getRequestUserId(req)),
+        storage.getAgentReward(getRequestUserId(req)),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(), getRequestUserId(req)),
       ]);
       const filteredTrades = closedTrades.filter((trade) => {
         const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
@@ -689,7 +801,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       await storage.updateAgentReward({
         strategyWeights: JSON.stringify(nextWeights),
-      });
+      }, getRequestUserId(req));
       await storage.logWeightRecommendationAction({
         generatedAt: recommendationSet.generatedAt,
         strategy: recommendation.strategy,
@@ -701,7 +813,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         confidence: recommendation.confidence,
         sampleSize: recommendation.sampleSize,
         winRateInRegime: recommendation.winRateInRegime,
-      });
+      }, getRequestUserId(req));
 
       res.json({
         ok: true,
@@ -729,9 +841,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       const days = parsed.data.days ?? 90;
       const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
-        storage.getClosedTrades(),
-        storage.getAgentReward(),
-        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+        storage.getClosedTrades(getRequestUserId(req)),
+        storage.getAgentReward(getRequestUserId(req)),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(), getRequestUserId(req)),
       ]);
       const filteredTrades = closedTrades.filter((trade) => {
         const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
@@ -771,7 +883,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         confidence: recommendation.confidence,
         sampleSize: recommendation.sampleSize,
         winRateInRegime: recommendation.winRateInRegime,
-      });
+      }, getRequestUserId(req));
 
       res.json({ ok: true, recommendation });
     } catch (err) {
@@ -787,9 +899,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       const days = parsePositiveIntQuery(req.body?.days, 90) ?? 90;
       const [closedTrades, agentReward, dismissedLogs] = await Promise.all([
-        storage.getClosedTrades(),
-        storage.getAgentReward(),
-        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()),
+        storage.getClosedTrades(getRequestUserId(req)),
+        storage.getAgentReward(getRequestUserId(req)),
+        storage.getWeightRecommendationLogSince(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(), getRequestUserId(req)),
       ]);
       const filteredTrades = closedTrades.filter((trade) => {
         const closedTime = new Date(trade.closedAt ?? trade.timestamp).getTime();
@@ -828,7 +940,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       await storage.updateAgentReward({
         strategyWeights: JSON.stringify(nextWeights),
-      });
+      }, getRequestUserId(req));
       const actionAt = new Date().toISOString();
       for (const recommendation of eligible) {
         await storage.logWeightRecommendationAction({
@@ -842,7 +954,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           confidence: recommendation.confidence,
           sampleSize: recommendation.sampleSize,
           winRateInRegime: recommendation.winRateInRegime,
-        });
+        }, getRequestUserId(req));
       }
 
       res.json({
@@ -863,15 +975,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/dashboard", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
     const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowSummary, circuitBreakerStatus] = await Promise.all([
-      storage.getPortfolio(),
-      storage.getAgentReward(),
-      storage.getOpenTrades(),
-      storage.getSignalsForTorontoDay(calendarDay, 2000),
-      storage.getEquityCurve(),
-      storage.getClosedTrades(),
-      storage.getLatestMlModel(),
-      buildShadowSummaryPayload(),
-      buildCircuitBreakerPayload(),
+      storage.getPortfolio(getRequestUserId(req)),
+      storage.getAgentReward(getRequestUserId(req)),
+      storage.getOpenTrades(getRequestUserId(req)),
+      storage.getSignalsForTorontoDay(calendarDay, 2000, getRequestUserId(req)),
+      storage.getEquityCurve(getRequestUserId(req)),
+      storage.getClosedTrades(getRequestUserId(req)),
+      storage.getLatestMlModel(getRequestUserId(req)),
+      buildShadowSummaryPayload(getRequestUserId(req)),
+      buildCircuitBreakerPayload(getRequestUserId(req)),
     ]);
 
     const marketData = getMarketData();
@@ -1079,13 +1191,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // All trades (bot) — optional ?day=YYYY-MM-DD (Toronto calendar day, default today)
   app.get("/api/trades", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
-    const trades = await storage.getTradesForTorontoDay(calendarDay);
+    const trades = await storage.getTradesForTorontoDay(calendarDay, getRequestUserId(req));
     res.json(trades);
   });
 
   // Closed trades (bot)
   app.get("/api/trades/closed", async (_req, res) => {
-    const trades = await storage.getClosedTrades();
+    const trades = await storage.getClosedTrades(getRequestUserId(_req));
     res.json(trades);
   });
 
@@ -1101,13 +1213,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   // Portfolio
   app.get("/api/portfolio", async (_req, res) => {
-    const portfolio = await storage.getPortfolio();
+    const portfolio = await storage.getPortfolio(getRequestUserId(_req));
     res.json(portfolio);
   });
 
   // Agent reward/performance
   app.get("/api/agent", async (_req, res) => {
-    const reward = await storage.getAgentReward();
+    const reward = await storage.getAgentReward(getRequestUserId(_req));
     res.json(reward);
   });
 
@@ -1119,14 +1231,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   // Equity curve
   app.get("/api/equity", async (_req, res) => {
-    const curve = await storage.getEquityCurve();
+    const curve = await storage.getEquityCurve(getRequestUserId(_req));
     res.json(curve);
   });
 
   // Signals — optional ?day=YYYY-MM-DD (Toronto calendar day, default today)
   app.get("/api/signals", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
-    const signals = await storage.getSignalsForTorontoDay(calendarDay, 2000);
+    const signals = await storage.getSignalsForTorontoDay(calendarDay, 2000, getRequestUserId(req));
     res.json(signals);
   });
 
