@@ -207,6 +207,7 @@ interface HistoricalTradeGroupRange {
 }
 
 interface BackfillCacheContext {
+  userId: number;
   groupedRanges: Map<string, HistoricalTradeGroupRange>;
   dailyBars: Map<string, alpaca.StockBar[]>;
   intradayBars: Map<string, alpaca.StockBar[]>;
@@ -417,10 +418,10 @@ export function buildCalibrationReport(
   };
 }
 
-export async function trainLogisticModel(opts?: {
+export async function trainLogisticModel(userId: number, opts?: {
   persist?: boolean;
 }): Promise<MlTrainingReport> {
-  const trades = await storage.getClosedTrades();
+  const trades = await storage.getClosedTrades(userId);
   const dataset = prepareTrainingDataset(trades);
   if (!dataset) {
     throw new Error(`Need at least ${ML_READY_TRADE_TARGET} feature-rich closed trades before training.`);
@@ -503,20 +504,20 @@ export async function trainLogisticModel(opts?: {
       }),
       reportJson: JSON.stringify(report),
       trainedAt,
-    });
+    }, userId);
   }
 
   logCalibrationReport(report, trainAuc, trainBrier);
   return report;
 }
 
-export async function backfillTradeFeatures(opts: {
+export async function backfillTradeFeatures(userId: number, opts: {
   dryRun: boolean;
   limit?: number;
   strategyFilter?: string;
 }): Promise<BackfillReport> {
-  await alpaca.refreshAlpacaCredentials();
-  const closedTrades = await storage.getClosedTrades();
+  await alpaca.refreshAlpacaCredentials(userId);
+  const closedTrades = await storage.getClosedTrades(userId);
   const strategyFilter = opts.strategyFilter?.trim();
   let eligible = closedTrades.filter(
     (trade) => trade.status === "closed" && (!trade.mlFeaturesJson || trade.mlFeaturesJson.trim() === ""),
@@ -528,7 +529,7 @@ export async function backfillTradeFeatures(opts: {
     eligible = eligible.slice(0, opts.limit);
   }
 
-  const backfillCache = buildBackfillCacheContext(eligible);
+  const backfillCache = buildBackfillCacheContext(eligible, userId);
 
   const results: BackfillResult[] = [];
   const qualityBreakdown = { high: 0, medium: 0, low: 0 };
@@ -550,7 +551,7 @@ export async function backfillTradeFeatures(opts: {
           mlDecision: prediction.decision,
           mlThreshold: prediction.threshold,
           mlModel: prediction.model,
-        });
+        }, userId);
       }
     } else if (result.report.failureReason) {
       failureReasons[result.report.failureReason] = (failureReasons[result.report.failureReason] ?? 0) + 1;
@@ -1076,7 +1077,7 @@ function resolveUnderlyingSymbolForTrade(trade: Trade): string | null {
   return trade.symbol?.trim() || null;
 }
 
-function buildBackfillCacheContext(trades: Trade[]): BackfillCacheContext {
+function buildBackfillCacheContext(trades: Trade[], userId: number): BackfillCacheContext {
   const groupedRanges = new Map<string, HistoricalTradeGroupRange>();
 
   for (const trade of trades) {
@@ -1102,6 +1103,7 @@ function buildBackfillCacheContext(trades: Trade[]): BackfillCacheContext {
   }
 
   return {
+    userId,
     groupedRanges,
     dailyBars: new Map(),
     intradayBars: new Map(),
@@ -1161,8 +1163,8 @@ async function getHistoricalSeriesForTrade(
     };
     const [fullDaily, fullIntraday] =
       normalizedAssetType === "crypto"
-        ? await fetchCryptoGroupedBars(groupedRange)
-        : await fetchStockGroupedBars(groupedRange);
+        ? await fetchCryptoGroupedBars(groupedRange, cache.userId)
+        : await fetchStockGroupedBars(groupedRange, cache.userId);
     cache.dailyBars.set(key, fullDaily);
     cache.intradayBars.set(key, fullIntraday);
   }
@@ -1179,18 +1181,21 @@ async function getHistoricalSeriesForTrade(
 
 async function fetchStockGroupedBars(
   groupedRange: HistoricalTradeGroupRange,
+  userId: number,
 ): Promise<[alpaca.StockBar[], alpaca.StockBar[]]> {
   const dailyBars = await alpaca.getStockBarsRange(
     [groupedRange.symbol],
     "1Day",
     groupedRange.dailyStart,
     groupedRange.end,
+    userId,
   );
   const intradayBars = await alpaca.getStockBarsRange(
     [groupedRange.symbol],
     "5Min",
     groupedRange.intradayStart,
     groupedRange.end,
+    userId,
   );
   return [
     dailyBars.get(groupedRange.symbol) ?? [],
@@ -1200,18 +1205,21 @@ async function fetchStockGroupedBars(
 
 async function fetchCryptoGroupedBars(
   groupedRange: HistoricalTradeGroupRange,
+  userId: number,
 ): Promise<[alpaca.StockBar[], alpaca.StockBar[]]> {
   const dailyBars = await alpaca.getCryptoBarsRange(
     [groupedRange.symbol],
     "1Day",
     groupedRange.dailyStart,
     groupedRange.end,
+    userId,
   );
   const intradayBars = await alpaca.getCryptoBarsRange(
     [groupedRange.symbol],
     "5Min",
     groupedRange.intradayStart,
     groupedRange.end,
+    userId,
   );
   return [
     dailyBars.get(groupedRange.symbol) ?? [],

@@ -40,12 +40,14 @@ export class CircuitBreaker {
   constructor(
     private readonly config: CircuitBreakerConfig,
     private readonly flattenAllPositionsOnManualTrip: (reason: string) => Promise<void>,
+    private readonly resolveUserId: () => number = () => 1,
   ) {}
 
   async initializeDay(equity: number): Promise<void> {
     if (!this.config.enabled) return;
+    const userId = this.resolveUserId();
     const date = torontoTodayYmd();
-    const existing = await storage.getCircuitBreakerState(date);
+    const existing = await storage.getCircuitBreakerState(date, userId);
     if (existing) {
       await storage.upsertCircuitBreakerState({
         date,
@@ -53,7 +55,7 @@ export class CircuitBreaker {
         dailyStartEquity: existing.dailyStartEquity ?? equity,
         dailyLossPct: computeDailyLossPct(existing.dailyStartEquity ?? equity, equity),
         updatedAt: new Date().toISOString(),
-      });
+      }, userId);
       return;
     }
 
@@ -69,7 +71,7 @@ export class CircuitBreaker {
       consecutiveLosses: 0,
       tradesBlockedToday: 0,
       updatedAt: new Date().toISOString(),
-    });
+    }, userId);
   }
 
   async checkBeforeTrade(): Promise<CircuitBreakerCheck> {
@@ -137,7 +139,7 @@ export class CircuitBreaker {
       consecutiveLosses,
       tradesBlockedToday: state.tradesBlockedToday,
       updatedAt: new Date().toISOString(),
-    });
+    }, this.resolveUserId());
 
     if (updated.status !== "active") return;
 
@@ -152,7 +154,8 @@ export class CircuitBreaker {
 
   async checkCooldownExpiry(): Promise<void> {
     if (!this.config.enabled) return;
-    const state = await storage.getCircuitBreakerState(torontoTodayYmd());
+    const userId = this.resolveUserId();
+    const state = await storage.getCircuitBreakerState(torontoTodayYmd(), userId);
     if (!state || state.status === "active" || !state.resumeTime) return;
     const resumeMs = new Date(state.resumeTime).getTime();
     if (!Number.isFinite(resumeMs) || Date.now() < resumeMs) return;
@@ -170,7 +173,7 @@ export class CircuitBreaker {
       consecutiveLosses: 0,
       tradesBlockedToday: state.tradesBlockedToday,
       updatedAt: new Date().toISOString(),
-    });
+    }, userId);
   }
 
   async tripManually(_reason: string): Promise<void> {
@@ -195,7 +198,7 @@ export class CircuitBreaker {
       consecutiveLosses: 0,
       tradesBlockedToday: state.tradesBlockedToday,
       updatedAt: new Date().toISOString(),
-    });
+    }, this.resolveUserId());
     console.log(
       `[CIRCUIT BREAKER] Manual reset. Entry cooldown: ${this.config.resetCooldownMinutes}min`,
     );
@@ -207,8 +210,9 @@ export class CircuitBreaker {
   }
 
   private async getOrCreateTodayState(equity?: number): Promise<CircuitBreakerStateRow> {
+    const userId = this.resolveUserId();
     const date = torontoTodayYmd();
-    const existing = await storage.getCircuitBreakerState(date);
+    const existing = await storage.getCircuitBreakerState(date, userId);
     if (existing) return existing;
     const now = new Date().toISOString();
     return storage.upsertCircuitBreakerState({
@@ -224,7 +228,7 @@ export class CircuitBreaker {
       consecutiveLosses: 0,
       tradesBlockedToday: 0,
       updatedAt: now,
-    });
+    }, userId);
   }
 
   private async trip(reason: TripReason, state: CircuitBreakerStateRow): Promise<void> {
@@ -248,7 +252,7 @@ export class CircuitBreaker {
         consecutiveLosses: state.consecutiveLosses,
         tradesBlockedToday: state.tradesBlockedToday,
         updatedAt: now.toISOString(),
-      });
+      }, this.resolveUserId());
       if (reason === "manual") {
         console.log(
           `[CIRCUIT BREAKER] Tripped: ${reason}. Portfolio flatten submitted. Resume at ${resumeTime.toISOString()}`,

@@ -6,12 +6,13 @@ import { isValidCalendarDayParam, torontoTodayYmd } from "@shared/toronto-time";
 import { storage } from "./storage";
 import { attachChartWebSocket } from "./chart-ws";
 import {
-  startTradingEngine, stopTradingEngine, getMarketData, getSymbolPrice,
-  getAlpacaPositions, getAlpacaAccount, getAlpacaClock, syncAlpacaState,
-  restartAlpacaMarketDataStreams, getPrimaryMarketRegime,
+  getMarketData, getSymbolPrice,
+  getPrimaryMarketRegime,
   getDynamicExitSnapshot, getHistoricalPriceSeries, getWatchlistConfig, getSymbolMarketRegime,
   getCircuitBreakerStatus, getEntryGuardStatus, resetCircuitBreakerManually, tripCircuitBreakerManually,
+  getActiveTradingEngineUserId,
 } from "./trading-engine";
+import { restartUserEngine, startUserEngine, stopUserEngine } from "./engine-manager";
 import {
   backfillTradeFeatures,
   buildCalibrationReport,
@@ -184,6 +185,35 @@ async function buildShadowSummaryPayload(userId = 1) {
 }
 
 async function buildCircuitBreakerPayload(_userId = 1) {
+  if (getActiveTradingEngineUserId() !== _userId) {
+    const config = getCircuitBreakerConfig();
+    return {
+      status: "inactive",
+      tripReason: null,
+      tripTime: null,
+      resumeTime: null,
+      lastResetTime: null,
+      dailyStartEquity: null,
+      currentEquity: null,
+      dailyLossPct: 0,
+      consecutiveLosses: 0,
+      tradesBlockedToday: 0,
+      updatedAt: new Date().toISOString(),
+      displayReason: "Trading engine is not active for this user.",
+      config,
+      warmup: {
+        active: false,
+        remainingSeconds: 0,
+        startupSync: null,
+      },
+      resetCooldown: {
+        active: false,
+        remainingSeconds: 0,
+        resumeTime: null,
+      },
+    };
+  }
+
   const [status, entryGuard] = await Promise.all([
     getCircuitBreakerStatus(),
     getEntryGuardStatus(),
@@ -319,7 +349,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const tfParsed = chartTimeframeSchema.safeParse(tfRaw);
       const timeframe = tfParsed.success ? tfParsed.data : "15Min";
       const limit = Math.min(500, Math.max(30, parseInt(String(req.query.limit ?? "200"), 10) || 200));
-      const bars = await alpaca.getStockBars([...CHART_PAGE_SYMBOLS], timeframe, limit);
+      const bars = await alpaca.getStockBars(
+        [...CHART_PAGE_SYMBOLS],
+        timeframe,
+        limit,
+        getRequestUserId(req),
+      );
       res.json({ timeframe, symbols: [...CHART_PAGE_SYMBOLS], bars });
     } catch (err) {
       console.error("[charts/bars]", err);
@@ -355,18 +390,28 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         details: parsed.error.flatten(),
       });
     }
-    await storage.updateUser(getRequestUserId(req), {
+    const userId = getRequestUserId(req);
+    await storage.updateUser(userId, {
       alpacaKeyId: parsed.data.apiKeyId.trim(),
       alpacaSecretKey: parsed.data.apiSecretKey.trim(),
     });
+    await alpaca.refreshAlpacaCredentials(userId);
+    if (getActiveTradingEngineUserId() === userId) {
+      await restartUserEngine(userId);
+    }
     res.json({ ok: true });
   });
 
   app.delete("/api/admin/alpaca-credentials", async (req, res) => {
-    await storage.updateUser(getRequestUserId(req), {
+    const userId = getRequestUserId(req);
+    await storage.updateUser(userId, {
       alpacaKeyId: "",
       alpacaSecretKey: "",
     });
+    await alpaca.refreshAlpacaCredentials(userId);
+    if (getActiveTradingEngineUserId() === userId) {
+      stopUserEngine(userId);
+    }
     res.json({ ok: true });
   });
 
@@ -380,7 +425,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
-      const report = await backfillTradeFeatures(parsed.data);
+      const report = await backfillTradeFeatures(getRequestUserId(req), parsed.data);
       res.json(report);
     } catch (err) {
       console.error("[admin/ml/backfill]", err);
@@ -401,7 +446,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
-      const report = await trainLogisticModel({ persist: parsed.data.persist !== false });
+      const report = await trainLogisticModel(getRequestUserId(req), {
+        persist: parsed.data.persist !== false,
+      });
       res.json(report);
     } catch (err) {
       console.error("[admin/ml/train]", err);
@@ -974,7 +1021,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Dashboard summary — merges real Alpaca data + bot signals
   app.get("/api/dashboard", async (req, res) => {
     const calendarDay = resolveQueryCalendarDay(req.query.day);
-    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowSummary, circuitBreakerStatus] = await Promise.all([
+    const userId = getRequestUserId(req);
+    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowSummary, circuitBreakerStatus, alpacaPositions, alpacaAccount, clock] = await Promise.all([
       storage.getPortfolio(getRequestUserId(req)),
       storage.getAgentReward(getRequestUserId(req)),
       storage.getOpenTrades(getRequestUserId(req)),
@@ -984,12 +1032,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       storage.getLatestMlModel(getRequestUserId(req)),
       buildShadowSummaryPayload(getRequestUserId(req)),
       buildCircuitBreakerPayload(getRequestUserId(req)),
+      alpaca.getPositions(userId).catch(() => []),
+      alpaca.getAccount(userId).catch(() => null),
+      alpaca.getMarketClock(userId).catch(() => null),
     ]);
 
     const marketData = getMarketData();
-    const alpacaPositions = getAlpacaPositions();
-    const alpacaAccount = getAlpacaAccount();
-    const clock = getAlpacaClock();
     const marketRegime = getPrimaryMarketRegime();
     const watchlistConfig = getWatchlistConfig();
     const mlSummary = summarizeHistoricalMlPerformance(closedTrades.slice(0, 500));
@@ -997,33 +1045,50 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const openBotBySymbol = new Map(
       botOpenTrades.map((t) => [t.symbol, t] as const),
     );
+    const recentBotHistoryBySymbol = new Map<string, (typeof closedTrades)[number]>();
+    for (const trade of closedTrades) {
+      if (!recentBotHistoryBySymbol.has(trade.symbol)) {
+        recentBotHistoryBySymbol.set(trade.symbol, trade);
+      }
+    }
     const alpacaSymbols = new Set(alpacaPositions.map((p) => p.symbol));
 
     // One row per Alpaca position; overlay open bot trade metadata when this app opened it.
     const positions = alpacaPositions.map((pos) => {
       const bot = openBotBySymbol.get(pos.symbol);
+      const priorBot = recentBotHistoryBySymbol.get(pos.symbol);
       const isBotLeg = bot != null;
+      const source = isBotLeg
+        ? (bot.signal.startsWith("Recovered broker position") ? "recovered" : "bot")
+        : priorBot
+          ? "recovered"
+          : "external";
       const dynamicExit = getDynamicExitSnapshot(pos.symbol);
       const sector = resolveSectorForSymbol(pos.symbol);
       return {
         id: isBotLeg ? bot.id : 0,
         symbol: pos.symbol,
         sector,
+        source,
         side: pos.side,
         type: pos.asset_class === "us_option" ? "option" : pos.asset_class === "crypto" ? "crypto" : "stock",
-        strategy: isBotLeg ? bot.strategy : "existing",
+        strategy: isBotLeg ? bot.strategy : priorBot?.strategy ?? "existing",
         quantity: parseFloat(pos.qty),
         entryPrice: parseFloat(pos.avg_entry_price),
         currentPrice: parseFloat(pos.current_price),
         unrealizedPnl: parseFloat(pos.unrealized_pl),
         unrealizedPnlPct: parseFloat(pos.unrealized_plpc) * 100,
-        confidence: isBotLeg ? bot.confidence : 0,
-        mlProbability: isBotLeg ? bot.mlProbability : null,
-        mlConfidence: isBotLeg ? bot.mlConfidence : null,
-        mlDecision: isBotLeg ? normalizeMlDecision(bot.mlDecision) : "unknown",
-        mlModel: isBotLeg ? bot.mlModel : null,
-        timestamp: isBotLeg ? bot.timestamp : "",
-        signal: isBotLeg ? bot.signal : "Opened outside this bot (Alpaca position)",
+        confidence: isBotLeg ? bot.confidence : priorBot?.confidence ?? 0,
+        mlProbability: isBotLeg ? bot.mlProbability : priorBot?.mlProbability ?? null,
+        mlConfidence: isBotLeg ? bot.mlConfidence : priorBot?.mlConfidence ?? null,
+        mlDecision: isBotLeg ? normalizeMlDecision(bot.mlDecision) : priorBot ? normalizeMlDecision(priorBot.mlDecision) : "unknown",
+        mlModel: isBotLeg ? bot.mlModel : priorBot?.mlModel ?? null,
+        timestamp: isBotLeg ? bot.timestamp : priorBot?.timestamp ?? "",
+        signal: isBotLeg
+          ? bot.signal
+          : priorBot
+            ? `Recovered broker position. Prior bot trade history exists for ${pos.symbol}.`
+            : "Opened outside this bot (Alpaca position)",
         marketValue: parseFloat(pos.market_value),
         costBasis: parseFloat(pos.cost_basis),
         dynamicStopLossPct: dynamicExit?.stopLossPct ?? null,
@@ -1046,6 +1111,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         id: trade.id,
         symbol: trade.symbol,
         sector,
+        source: "bot",
         side: trade.side,
         type: trade.type,
         strategy: trade.strategy,
@@ -1202,9 +1268,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
 
   // Real Alpaca orders
-  app.get("/api/orders", async (_req, res) => {
+  app.get("/api/orders", async (req, res) => {
     try {
-      const orders = await alpaca.getOrders("all", 30);
+      const orders = await alpaca.getOrders("all", 30, getRequestUserId(req));
       res.json(orders);
     } catch (err) {
       res.status(500).json({ error: "Failed to fetch orders" });
@@ -1243,9 +1309,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
 
   // Real Alpaca account
-  app.get("/api/account", async (_req, res) => {
+  app.get("/api/account", async (req, res) => {
     try {
-      const account = await alpaca.getAccount();
+      const account = await alpaca.getAccount(getRequestUserId(req));
       res.json(account);
     } catch (err) {
       res.status(500).json({ error: "Failed to fetch account" });
@@ -1253,9 +1319,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
 
   // Portfolio history from Alpaca
-  app.get("/api/portfolio-history", async (_req, res) => {
+  app.get("/api/portfolio-history", async (req, res) => {
     try {
-      const history = await alpaca.getPortfolioHistory("1W", "1H");
+      const history = await alpaca.getPortfolioHistory("1W", "1H", getRequestUserId(req));
       res.json(history);
     } catch (err) {
       res.status(500).json({ error: "Failed to fetch portfolio history" });
@@ -1263,14 +1329,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
 
   // Engine control
-  app.post("/api/engine/start", async (_req, res) => {
-    startTradingEngine();
-    res.json({ status: "started" });
+  app.post("/api/engine/start", async (req, res) => {
+    await startUserEngine(getRequestUserId(req));
+    res.json({ status: "started", userId: getRequestUserId(req) });
   });
 
-  app.post("/api/engine/stop", async (_req, res) => {
-    stopTradingEngine();
-    res.json({ status: "stopped" });
+  app.post("/api/engine/stop", async (req, res) => {
+    stopUserEngine(getRequestUserId(req));
+    res.json({ status: "stopped", userId: getRequestUserId(req) });
   });
 
   // ============================================================

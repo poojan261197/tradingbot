@@ -27,6 +27,9 @@ const DATA_STREAM_HOST =
 
 /** `iex` is widely available on free/paper; `sip` / `delayed_sip` need matching subscription. */
 const STOCK_FEED = process.env.ALPACA_STOCK_STREAM_FEED?.trim() || "iex";
+const STOCK_STREAM_INCLUDE_TRADES =
+  process.env.ALPACA_STOCK_STREAM_INCLUDE_TRADES === "true" ||
+  process.env.ALPACA_STOCK_STREAM_INCLUDE_TRADES === "1";
 
 const stockTicks: Record<string, StreamTick> = {};
 const cryptoTicks: Record<string, StreamTick> = {};
@@ -155,13 +158,14 @@ function handleCryptoMessages(raw: WebSocket.RawData) {
 function subscribeStocks() {
   if (!stockWs || stockWs.readyState !== WebSocket.OPEN || stockSymbols.length === 0) return;
   stockSubscribed = true;
-  stockWs.send(
-    JSON.stringify({
-      action: "subscribe",
-      trades: stockSymbols,
-      quotes: stockSymbols,
-    }),
-  );
+  const payload: Record<string, unknown> = {
+    action: "subscribe",
+    quotes: stockSymbols,
+  };
+  if (STOCK_STREAM_INCLUDE_TRADES) {
+    payload.trades = stockSymbols;
+  }
+  stockWs.send(JSON.stringify(payload));
 }
 
 function subscribeCrypto() {

@@ -22,23 +22,41 @@ function appendOptionsFeed(params: URLSearchParams): void {
   params.set("feed", optionsFeed());
 }
 
-/** Loaded from DB on startup / after Admin save; when null, env vars are used. */
-let credsCache: { key: string; secret: string } | null = null;
+/** Legacy/global credentials for the singleton runtime while per-user engine isolation is still in progress. */
+let legacyCredsCache: { key: string; secret: string } | null = null;
+const userCredsCache = new Map<number, { key: string; secret: string }>();
 
-export async function refreshAlpacaCredentials(): Promise<void> {
+export async function refreshAlpacaCredentials(userId?: number): Promise<void> {
+  if (userId != null) {
+    const user = await storage.getUserById(userId);
+    const key = user?.alpacaKeyId?.trim();
+    const secret = user?.alpacaSecretKey?.trim();
+    if (key && secret) {
+      const creds = { key, secret };
+      userCredsCache.set(userId, creds);
+      // The runtime still has one active market-data websocket layer; keep its legacy auth cache
+      // aligned to the currently active engine user until full multi-engine isolation lands.
+      legacyCredsCache = creds;
+    } else {
+      userCredsCache.delete(userId);
+      legacyCredsCache = null;
+    }
+    return;
+  }
+
   const row = await storage.getAlpacaCredentials();
   if (row?.apiKeyId?.trim() && row?.apiSecretKey?.trim()) {
-    credsCache = {
+    legacyCredsCache = {
       key: row.apiKeyId.trim(),
       secret: row.apiSecretKey.trim(),
     };
   } else {
-    credsCache = null;
+    legacyCredsCache = null;
   }
 }
 
 function getCreds(): { key: string; secret: string } {
-  if (credsCache) return credsCache;
+  if (legacyCredsCache) return legacyCredsCache;
   const key = process.env.APCA_API_KEY_ID?.trim();
   const secret = process.env.APCA_API_SECRET_KEY?.trim();
   if (!key || !secret) {
@@ -54,8 +72,34 @@ export function getAlpacaCredentialsOrThrow(): { key: string; secret: string } {
   return getCreds();
 }
 
-function authHeaders(): Record<string, string> {
-  const { key, secret } = getCreds();
+async function getUserCreds(userId?: number): Promise<{ key: string; secret: string }> {
+  if (userId == null) {
+    return getCreds();
+  }
+  const cached = userCredsCache.get(userId);
+  if (cached) return cached;
+
+  const user = await storage.getUserById(userId);
+  const key = user?.alpacaKeyId?.trim();
+  const secret = user?.alpacaSecretKey?.trim();
+  if (!key || !secret) {
+    throw new Error(
+      "Alpaca API credentials are not configured for this user. Add them in the Admin tab.",
+    );
+  }
+  const creds = { key, secret };
+  userCredsCache.set(userId, creds);
+  return creds;
+}
+
+export async function getAlpacaCredentialsForUserOrThrow(
+  userId: number,
+): Promise<{ key: string; secret: string }> {
+  return getUserCreds(userId);
+}
+
+async function authHeaders(userId?: number): Promise<Record<string, string>> {
+  const { key, secret } = await getUserCreds(userId);
   return {
     "APCA-API-KEY-ID": key,
     "APCA-API-SECRET-KEY": secret,
@@ -67,13 +111,14 @@ const ALPACA_RETRY_MAX_ATTEMPTS = clampInt(process.env.ALPACA_RETRY_MAX_ATTEMPTS
 const ALPACA_RETRY_BASE_MS = clampInt(process.env.ALPACA_RETRY_BASE_MS, 1000, 100, 60_000);
 const ALPACA_RETRY_MAX_MS = clampInt(process.env.ALPACA_RETRY_MAX_MS, 10_000, 500, 120_000);
 
-async function alpacaFetch(url: string, options: RequestInit = {}): Promise<any> {
+async function alpacaFetch(url: string, options: RequestInit = {}, userId?: number): Promise<any> {
   let attempt = 0;
 
   while (true) {
+    const resolvedAuthHeaders = await authHeaders(userId);
     const res = await fetch(url, {
       ...options,
-      headers: { ...authHeaders(), ...((options.headers as Record<string, string>) || {}) },
+      headers: { ...resolvedAuthHeaders, ...((options.headers as Record<string, string>) || {}) },
     });
 
     if (res.ok) {
@@ -139,8 +184,8 @@ export interface AlpacaAccount {
   trading_blocked: boolean;
 }
 
-export async function getAccount(): Promise<AlpacaAccount> {
-  return alpacaFetch(`${BASE_URL}/account`);
+export async function getAccount(userId?: number): Promise<AlpacaAccount> {
+  return alpacaFetch(`${BASE_URL}/account`, {}, userId);
 }
 
 // ============================================================
@@ -153,8 +198,8 @@ export interface MarketClock {
   timestamp: string;
 }
 
-export async function getMarketClock(): Promise<MarketClock> {
-  return alpacaFetch(`${BASE_URL}/clock`);
+export async function getMarketClock(userId?: number): Promise<MarketClock> {
+  return alpacaFetch(`${BASE_URL}/clock`, {}, userId);
 }
 
 // ============================================================
@@ -177,8 +222,8 @@ export interface AlpacaPosition {
   change_today: string;
 }
 
-export async function getPositions(): Promise<AlpacaPosition[]> {
-  return alpacaFetch(`${BASE_URL}/positions`);
+export async function getPositions(userId?: number): Promise<AlpacaPosition[]> {
+  return alpacaFetch(`${BASE_URL}/positions`, {}, userId);
 }
 
 // ============================================================
@@ -201,14 +246,24 @@ export interface AlpacaOrder {
   asset_class: string;
 }
 
-export async function getOrders(status: string = "all", limit: number = 20): Promise<AlpacaOrder[]> {
-  return alpacaFetch(`${BASE_URL}/orders?status=${status}&limit=${limit}&direction=desc`);
+export async function getOrders(
+  status: string = "all",
+  limit: number = 20,
+  userId?: number,
+): Promise<AlpacaOrder[]> {
+  return alpacaFetch(`${BASE_URL}/orders?status=${status}&limit=${limit}&direction=desc`, {}, userId);
 }
 
 /** Open (working) orders for a symbol — used to clear wash-trade conflicts. */
-export async function getOpenOrdersForSymbol(symbol: string, limit = 100): Promise<AlpacaOrder[]> {
+export async function getOpenOrdersForSymbol(
+  symbol: string,
+  limit = 100,
+  userId?: number,
+): Promise<AlpacaOrder[]> {
   const data = await alpacaFetch(
     `${BASE_URL}/orders?status=open&symbols=${encodeURIComponent(symbol)}&limit=${limit}&direction=desc`,
+    {},
+    userId,
   );
   return Array.isArray(data) ? data : [];
 }
@@ -220,11 +275,12 @@ export async function getOpenOrdersForSymbol(symbol: string, limit = 100): Promi
 export async function cancelOppositeSideOpenOrders(
   symbol: string,
   incomingSide: "buy" | "sell",
+  userId?: number,
 ): Promise<void> {
   const opposite: "buy" | "sell" = incomingSide === "buy" ? "sell" : "buy";
   let orders: AlpacaOrder[];
   try {
-    orders = await getOpenOrdersForSymbol(symbol);
+    orders = await getOpenOrdersForSymbol(symbol, 100, userId);
   } catch (e) {
     console.warn(`[alpaca] could not list open orders for ${symbol}:`, e);
     return;
@@ -232,7 +288,7 @@ export async function cancelOppositeSideOpenOrders(
   for (const o of orders) {
     if (o.symbol !== symbol || o.side !== opposite) continue;
     try {
-      await cancelOrder(o.id);
+      await cancelOrder(o.id, userId);
       console.log(
         `[alpaca] canceled open ${o.side} order ${o.id} on ${symbol} before ${incomingSide}`,
       );
@@ -251,7 +307,7 @@ export async function submitOrder(params: {
   limit_price?: number;
   stop_price?: number;
   position_intent?: "buy_to_open" | "buy_to_close" | "sell_to_open" | "sell_to_close";
-}): Promise<AlpacaOrder> {
+}, userId?: number): Promise<AlpacaOrder> {
   const body: Record<string, string | number | boolean> = {
     symbol: params.symbol,
     qty: String(params.qty),
@@ -265,20 +321,21 @@ export async function submitOrder(params: {
   return alpacaFetch(`${BASE_URL}/orders`, {
     method: "POST",
     body: JSON.stringify(body),
-  });
+  }, userId);
 }
 
-export async function cancelOrder(orderId: string): Promise<void> {
+export async function cancelOrder(orderId: string, userId?: number): Promise<void> {
+  const headers = await authHeaders(userId);
   await fetch(`${BASE_URL}/orders/${orderId}`, {
     method: "DELETE",
-    headers: authHeaders(),
+    headers,
   });
 }
 
-export async function closePosition(symbol: string): Promise<void> {
+export async function closePosition(symbol: string, userId?: number): Promise<void> {
   await alpacaFetch(`${BASE_URL}/positions/${encodeURIComponent(symbol)}`, {
     method: "DELETE",
-  });
+  }, userId);
 }
 
 // ============================================================
@@ -292,8 +349,11 @@ export interface StockSnapshot {
   prevDailyBar: { o: number; h: number; l: number; c: number; v: number; t: string };
 }
 
-export async function getStockSnapshots(symbols: string[]): Promise<Record<string, StockSnapshot>> {
-  return alpacaFetch(`${DATA_URL}/stocks/snapshots?symbols=${symbols.join(",")}`);
+export async function getStockSnapshots(
+  symbols: string[],
+  userId?: number,
+): Promise<Record<string, StockSnapshot>> {
+  return alpacaFetch(`${DATA_URL}/stocks/snapshots?symbols=${symbols.join(",")}`, {}, userId);
 }
 
 export interface StockBar {
@@ -310,11 +370,14 @@ export interface StockBar {
 export async function getStockBars(
   symbols: string[],
   timeframe: string = "1Day",
-  limit: number = 50
+  limit: number = 50,
+  userId?: number,
 ): Promise<Record<string, StockBar[]>> {
   const feed = process.env.ALPACA_STOCK_STREAM_FEED?.trim() || "iex";
   const data = await alpacaFetch(
-    `${DATA_URL}/stocks/bars?symbols=${symbols.join(",")}&timeframe=${timeframe}&limit=${limit}&feed=${encodeURIComponent(feed)}`
+    `${DATA_URL}/stocks/bars?symbols=${symbols.join(",")}&timeframe=${timeframe}&limit=${limit}&feed=${encodeURIComponent(feed)}`,
+    {},
+    userId,
   );
   return data.bars || {};
 }
@@ -324,6 +387,7 @@ export async function getStockBarsRange(
   timeframe: string,
   start: string,
   end: string,
+  userId?: number,
 ): Promise<Map<string, StockBar[]>> {
   const feed = process.env.ALPACA_STOCK_STREAM_FEED?.trim() || "iex";
   const merged = new Map<string, StockBar[]>();
@@ -339,7 +403,7 @@ export async function getStockBarsRange(
       feed,
     });
     if (pageToken) params.set("page_token", pageToken);
-    const data = await alpacaFetch(`${DATA_URL}/stocks/bars?${params.toString()}`);
+    const data = await alpacaFetch(`${DATA_URL}/stocks/bars?${params.toString()}`, {}, userId);
     mergeBarPayload(merged, data.bars || {});
     pageToken = data.next_page_token || undefined;
   } while (pageToken);
@@ -358,18 +422,24 @@ export interface CryptoSnapshot {
   dailyBar: { o: number; h: number; l: number; c: number; v: number; t: string };
 }
 
-export async function getCryptoSnapshots(symbols: string[]): Promise<Record<string, CryptoSnapshot>> {
-  const data = await alpacaFetch(`${CRYPTO_DATA_URL}/snapshots?symbols=${symbols.join(",")}`);
+export async function getCryptoSnapshots(
+  symbols: string[],
+  userId?: number,
+): Promise<Record<string, CryptoSnapshot>> {
+  const data = await alpacaFetch(`${CRYPTO_DATA_URL}/snapshots?symbols=${symbols.join(",")}`, {}, userId);
   return data.snapshots || {};
 }
 
 export async function getCryptoBars(
   symbols: string[],
   timeframe: string = "1Day",
-  limit: number = 50
+  limit: number = 50,
+  userId?: number,
 ): Promise<Record<string, StockBar[]>> {
   const data = await alpacaFetch(
-    `${CRYPTO_DATA_URL}/bars?symbols=${symbols.join(",")}&timeframe=${timeframe}&limit=${limit}`
+    `${CRYPTO_DATA_URL}/bars?symbols=${symbols.join(",")}&timeframe=${timeframe}&limit=${limit}`,
+    {},
+    userId,
   );
   return data.bars || {};
 }
@@ -379,6 +449,7 @@ export async function getCryptoBarsRange(
   timeframe: string,
   start: string,
   end: string,
+  userId?: number,
 ): Promise<Map<string, StockBar[]>> {
   const merged = new Map<string, StockBar[]>();
   let pageToken: string | undefined;
@@ -392,7 +463,7 @@ export async function getCryptoBarsRange(
       limit: "10000",
     });
     if (pageToken) params.set("page_token", pageToken);
-    const data = await alpacaFetch(`${CRYPTO_DATA_URL}/bars?${params.toString()}`);
+    const data = await alpacaFetch(`${CRYPTO_DATA_URL}/bars?${params.toString()}`, {}, userId);
     mergeBarPayload(merged, data.bars || {});
     pageToken = data.next_page_token || undefined;
   } while (pageToken);
@@ -428,8 +499,12 @@ export interface PortfolioHistory {
   timeframe: string;
 }
 
-export async function getPortfolioHistory(period: string = "1D", timeframe: string = "5Min"): Promise<PortfolioHistory> {
-  return alpacaFetch(`${BASE_URL}/account/portfolio/history?period=${period}&timeframe=${timeframe}`);
+export async function getPortfolioHistory(
+  period: string = "1D",
+  timeframe: string = "5Min",
+  userId?: number,
+): Promise<PortfolioHistory> {
+  return alpacaFetch(`${BASE_URL}/account/portfolio/history?period=${period}&timeframe=${timeframe}`, {}, userId);
 }
 
 // ============================================================
@@ -459,6 +534,7 @@ function isNotFoundError(e: unknown): boolean {
 async function fetchOptionChainViaUnderlyingPath(
   underlying: string,
   query: Record<string, string | number | undefined>,
+  userId?: number,
 ): Promise<Record<string, OptionSnapshot>> {
   const merged: Record<string, OptionSnapshot> = {};
   let pageToken: string | undefined;
@@ -471,7 +547,7 @@ async function fetchOptionChainViaUnderlyingPath(
     appendOptionsFeed(params);
     if (pageToken) params.set("page_token", pageToken);
     const url = `${OPTIONS_SNAPSHOTS_URL}/${encodeURIComponent(underlying)}?${params}`;
-    const data = await alpacaFetch(url);
+    const data = await alpacaFetch(url, {}, userId);
     Object.assign(merged, data.snapshots || {});
     pageToken = data.next_page_token || undefined;
   } while (pageToken);
@@ -485,6 +561,7 @@ async function fetchOptionChainViaUnderlyingPath(
 async function listTradableOptionSymbols(
   underlying: string,
   query: Record<string, string | number | undefined>,
+  userId?: number,
 ): Promise<string[]> {
   const out: string[] = [];
   let pageToken: string | undefined;
@@ -505,7 +582,7 @@ async function listTradableOptionSymbols(
       if (v !== undefined && v !== "") params.set(key, String(v));
     }
     if (pageToken) params.set("page_token", pageToken);
-    const data = await alpacaFetch(`${BASE_URL}/options/contracts?${params}`);
+    const data = await alpacaFetch(`${BASE_URL}/options/contracts?${params}`, {}, userId);
     for (const c of data.option_contracts ?? []) {
       if (c.symbol) out.push(c.symbol);
     }
@@ -517,6 +594,7 @@ async function listTradableOptionSymbols(
 /** GET /v1beta1/options/snapshots?symbols= (up to 100 per request, paginated). */
 export async function fetchOptionSnapshotsForSymbols(
   symbols: string[],
+  userId?: number,
 ): Promise<Record<string, OptionSnapshot>> {
   const merged: Record<string, OptionSnapshot> = {};
   const uniq = Array.from(new Set(symbols)).filter(Boolean);
@@ -528,7 +606,7 @@ export async function fetchOptionSnapshotsForSymbols(
       appendOptionsFeed(params);
       params.set("limit", "1000");
       if (pageToken) params.set("page_token", pageToken);
-      const data = await alpacaFetch(`${OPTIONS_SNAPSHOTS_URL}?${params}`);
+      const data = await alpacaFetch(`${OPTIONS_SNAPSHOTS_URL}?${params}`, {}, userId);
       Object.assign(merged, data.snapshots || {});
       pageToken = data.next_page_token || undefined;
     } while (pageToken);
@@ -539,23 +617,25 @@ export async function fetchOptionSnapshotsForSymbols(
 export async function fetchOptionChain(
   underlying: string,
   query: Record<string, string | number | undefined> = {},
+  userId?: number,
 ): Promise<Record<string, OptionSnapshot>> {
   try {
-    return await fetchOptionChainViaUnderlyingPath(underlying, query);
+    return await fetchOptionChainViaUnderlyingPath(underlying, query, userId);
   } catch (e) {
     if (!isNotFoundError(e)) throw e;
     console.warn(
       `[alpaca] option chain ${OPTIONS_SNAPSHOTS_URL}/${encodeURIComponent(underlying)} returned 404 — using /v2/options/contracts + snapshots batch`,
     );
-    const syms = await listTradableOptionSymbols(underlying, query);
+    const syms = await listTradableOptionSymbols(underlying, query, userId);
     if (syms.length === 0) return {};
-    return fetchOptionSnapshotsForSymbols(syms);
+    return fetchOptionSnapshotsForSymbols(syms, userId);
   }
 }
 
 /** Up to 100 OCC symbols per request — batched, with optional pagination per batch. */
 export async function getOptionContractSnapshots(
   symbols: string[],
+  userId?: number,
 ): Promise<Record<string, OptionSnapshot>> {
-  return fetchOptionSnapshotsForSymbols(symbols);
+  return fetchOptionSnapshotsForSymbols(symbols, userId);
 }

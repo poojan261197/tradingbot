@@ -66,6 +66,7 @@ interface DashboardData {
     id: number;
     symbol: string;
     sector: string;
+    source: string;
     side: string;
     type: string;
     strategy: string;
@@ -579,6 +580,18 @@ const STRATEGY_LABELS: Record<string, string> = {
   mean_reversion: "Mean Rev.",
   options: "Options",
   existing: "Not from bot",
+};
+
+const POSITION_SOURCE_COLORS: Record<string, string> = {
+  bot: "#22c55e",
+  recovered: "#f59e0b",
+  external: "#6b7280",
+};
+
+const POSITION_SOURCE_LABELS: Record<string, string> = {
+  bot: "Bot tracked",
+  recovered: "Recovered",
+  external: "External",
 };
 
 const SECTOR_BADGE_STYLES: Record<string, string> = {
@@ -1521,8 +1534,12 @@ export default function Dashboard() {
                               </Badge>
                             </td>
                             <td className="p-3">
-                              <Badge variant="secondary" className="text-[10px]" style={{ color: STRATEGY_COLORS[pos.strategy] || "#6b7280" }}>
-                                {STRATEGY_LABELS[pos.strategy] || pos.strategy}
+                              <Badge
+                                variant="secondary"
+                                className="text-[10px]"
+                                style={{ color: POSITION_SOURCE_COLORS[pos.source] || "#6b7280" }}
+                              >
+                                {POSITION_SOURCE_LABELS[pos.source] || pos.source || "Unknown"}
                               </Badge>
                             </td>
                             <td className="p-3 text-right tabular-nums">{pos.quantity}</td>
