@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   formatTorontoDateTime,
@@ -24,7 +24,7 @@ import { PerplexityAttribution } from "@/components/PerplexityAttribution";
 import {
   TrendingUp, TrendingDown, Activity, DollarSign, Target,
   Brain, Zap, BarChart3, Clock, ArrowUpRight, ArrowDownRight,
-  Minus, CircleDot, Wallet, Award, AlertTriangle, Shield, Banknote, KeyRound, Info
+  Minus, CircleDot, Wallet, Award, AlertTriangle, Shield, Banknote, KeyRound, Info, SlidersHorizontal
 } from "lucide-react";
 import {
   LineChart, Line, AreaChart, Area, BarChart, Bar,
@@ -372,9 +372,195 @@ interface DashboardData {
 
 interface AlpacaAdminStatus {
   configured: boolean;
-  source: "database" | "environment" | "none";
+  source: "user" | "environment" | "none";
   keyIdPreview: string | null;
   updatedAt: string | null;
+}
+
+interface UserTuningSettings {
+  tradeWatchlistStocks: string;
+  tradeCryptoSymbols: string;
+  alpacaStockStreamMaxSymbols: number;
+  tradeMaxPositionFraction: number;
+  tradeStopLossPct: number;
+  tradeTakeProfitPct: number;
+  tradeMaxOpenTrades: number;
+  tradeBudgetConfidenceMultiplier: number;
+  tradeMinSignalStrength: number;
+  tradeEntryProbability: number;
+  tradeMinEffectiveConfidence: number;
+  tradeCorrelationLookback: number;
+  tradeMaxOrderFractionOfBuyingPower: number;
+  tradeCorrelationReduceAt: number;
+  tradeMaxCorrelation: number;
+  tradeAtrStopMultiplier: number;
+  tradeTakeProfitRr: number;
+  mlPredictionThreshold: number;
+  mlExplorationRate: number;
+  mlUncertainExplorationRate: number;
+  momentumOverrideThreshold: number;
+  symbolCooldownMinutes: number;
+  optionsTradingEnabled: boolean;
+  preferListedOptions: boolean;
+  optionsMaxContracts: number;
+  optionsMinDte: number;
+  optionsMaxDte: number;
+  regimeLookbackDays: number;
+  volatilityThreshold: number;
+  optionsUncertainMinSignalStrength: number;
+  blockMeanReversionInUncertain: boolean;
+  circuitBreakerEnabled: boolean;
+  circuitBreakerDailyLossPct: number;
+  circuitBreakerConsecutiveLosses: number;
+  circuitBreakerCooldownMinutes: number;
+  breakerResetCooldownMinutes: number;
+  startupWarmupSeconds: number;
+  restartEntryBlockMinutes: number;
+  kellyFraction: number;
+  maxSectorExposure: number;
+}
+
+interface TuningConfigResponse {
+  settings: UserTuningSettings;
+  defaults: UserTuningSettings;
+  updatedAt: string | null;
+  source: "user" | "environment";
+  engine: {
+    userId: number;
+    running: boolean;
+    active: boolean;
+    pid: number | null;
+    lastSnapshotAt: string | null;
+  };
+}
+
+type TuningFieldKey = keyof UserTuningSettings;
+type TuningFieldKind = "number" | "integer" | "boolean" | "text";
+type TuningFormState = Record<TuningFieldKey, string | boolean>;
+
+interface TuningFieldDefinition {
+  key: TuningFieldKey;
+  label: string;
+  description: string;
+  kind: TuningFieldKind;
+  step?: string;
+  min?: number;
+  max?: number;
+}
+
+const TUNING_SECTIONS: Array<{
+  title: string;
+  description: string;
+  fields: TuningFieldDefinition[];
+}> = [
+  {
+    title: "Universe & Streams",
+    description: "Per-user watchlists and stream sizing for this engine worker.",
+    fields: [
+      { key: "tradeWatchlistStocks", label: "Stock watchlist", description: "Comma-separated stock and ETF symbols.", kind: "text" },
+      { key: "tradeCryptoSymbols", label: "Crypto watchlist", description: "Comma-separated crypto pairs like BTC/USD.", kind: "text" },
+      { key: "alpacaStockStreamMaxSymbols", label: "Max streamed stock symbols", description: "Caps live stock stream subscriptions for this user.", kind: "integer", step: "1", min: 1, max: 500 },
+    ],
+  },
+  {
+    title: "Entry & Sizing",
+    description: "Position sizing, entry gates, and correlation limits for this user's engine.",
+    fields: [
+      { key: "tradeMaxPositionFraction", label: "Max position fraction", description: "Max portfolio fraction per trade.", kind: "number", step: "0.005", min: 0.0001, max: 1 },
+      { key: "tradeMaxOpenTrades", label: "Max open trades", description: "Hard cap on simultaneous open trades.", kind: "integer", step: "1", min: 1, max: 500 },
+      { key: "tradeBudgetConfidenceMultiplier", label: "Budget confidence multiplier", description: "Scales notional allocation by confidence.", kind: "number", step: "0.05", min: 0.01, max: 100 },
+      { key: "tradeMinSignalStrength", label: "Min signal strength", description: "Base signal-strength gate before execution.", kind: "number", step: "0.01", min: 0, max: 1 },
+      { key: "tradeEntryProbability", label: "Entry probability", description: "Randomized entry throttle after all checks pass.", kind: "number", step: "0.01", min: 0, max: 1 },
+      { key: "tradeMinEffectiveConfidence", label: "Min effective confidence", description: "Final effective-confidence gate.", kind: "number", step: "0.005", min: 0, max: 1 },
+      { key: "tradeCorrelationLookback", label: "Correlation lookback", description: "Historical bars used for correlation checks.", kind: "integer", step: "1", min: 10, max: 60 },
+      { key: "tradeMaxOrderFractionOfBuyingPower", label: "Max order / buying power", description: "Cap order notional as a fraction of buying power.", kind: "number", step: "0.01", min: 0.01, max: 1 },
+      { key: "tradeCorrelationReduceAt", label: "Reduce-at correlation", description: "Begin scaling down size above this pair correlation.", kind: "number", step: "0.01", min: 0.1, max: 0.99 },
+      { key: "tradeMaxCorrelation", label: "Max correlation", description: "Block new trades above this pair correlation.", kind: "number", step: "0.01", min: 0.2, max: 0.99 },
+      { key: "kellyFraction", label: "Kelly fraction", description: "Fraction of Kelly sizing allowed in live sizing.", kind: "number", step: "0.01", min: 0, max: 1 },
+      { key: "maxSectorExposure", label: "Max sector exposure", description: "Max portfolio weight per sector.", kind: "number", step: "0.01", min: 0.05, max: 1 },
+    ],
+  },
+  {
+    title: "Exits & Cooldowns",
+    description: "Stop/target shaping and symbol re-entry behavior.",
+    fields: [
+      { key: "tradeStopLossPct", label: "Stop loss %", description: "Base stop loss percentage.", kind: "number", step: "0.005", min: 0.0001, max: 0.99 },
+      { key: "tradeTakeProfitPct", label: "Take profit %", description: "Base take-profit percentage.", kind: "number", step: "0.005", min: 0.0001, max: 0.99 },
+      { key: "tradeAtrStopMultiplier", label: "ATR stop multiplier", description: "ATR-driven stop width multiplier.", kind: "number", step: "0.05", min: 0.25, max: 5 },
+      { key: "tradeTakeProfitRr", label: "Take-profit R/R", description: "Reward-to-risk ratio target.", kind: "number", step: "0.1", min: 0.5, max: 5 },
+      { key: "symbolCooldownMinutes", label: "Symbol cooldown (min)", description: "Minutes before re-entering the same underlying.", kind: "integer", step: "1", min: 0, max: 1440 },
+    ],
+  },
+  {
+    title: "ML & Exploration",
+    description: "Model thresholds and exploration behavior for this user's live engine.",
+    fields: [
+      { key: "mlPredictionThreshold", label: "ML prediction threshold", description: "Allow/block threshold used by ML predictor.", kind: "number", step: "0.01", min: 0, max: 1 },
+      { key: "mlExplorationRate", label: "ML exploration rate", description: "Normal-regime exploration fraction.", kind: "number", step: "0.01", min: 0, max: 0.5 },
+      { key: "mlUncertainExplorationRate", label: "Uncertain exploration rate", description: "Exploration fraction while regime is uncertain.", kind: "number", step: "0.01", min: 0, max: 0.5 },
+      { key: "momentumOverrideThreshold", label: "Momentum override threshold", description: "Strong momentum override in uncertain regime.", kind: "number", step: "0.01", min: 0, max: 1 },
+    ],
+  },
+  {
+    title: "Options & Regime",
+    description: "Options enablement and uncertain-regime behavior.",
+    fields: [
+      { key: "optionsTradingEnabled", label: "Enable options trading", description: "Allow this user's engine to enter options trades.", kind: "boolean" },
+      { key: "preferListedOptions", label: "Prefer listed options", description: "Prefer listed options over stock orders when available.", kind: "boolean" },
+      { key: "optionsMaxContracts", label: "Max option contracts", description: "Per-trade cap on option contracts.", kind: "integer", step: "1", min: 1, max: 10 },
+      { key: "optionsMinDte", label: "Min option DTE", description: "Minimum days-to-expiry for new option entries.", kind: "integer", step: "1", min: 0, max: 30 },
+      { key: "optionsMaxDte", label: "Max option DTE", description: "Maximum days-to-expiry for new option entries.", kind: "integer", step: "1", min: 1, max: 365 },
+      { key: "regimeLookbackDays", label: "Regime lookback days", description: "Bars used when classifying market regime.", kind: "integer", step: "1", min: 10, max: 50 },
+      { key: "volatilityThreshold", label: "Volatility threshold", description: "ATR percent threshold for high-vol regime handling.", kind: "number", step: "0.001", min: 0.005, max: 0.2 },
+      { key: "optionsUncertainMinSignalStrength", label: "Options min strength in uncertain regime", description: "Minimum strength required for options in uncertain regime.", kind: "number", step: "0.01", min: 0.3, max: 1 },
+      { key: "blockMeanReversionInUncertain", label: "Block mean reversion in uncertain regime", description: "Disable mean reversion when market regime is uncertain.", kind: "boolean" },
+    ],
+  },
+  {
+    title: "Circuit Breaker",
+    description: "Per-user live risk controls and cooldown behavior.",
+    fields: [
+      { key: "circuitBreakerEnabled", label: "Enable circuit breaker", description: "Allow automatic breaker trips for this user's engine.", kind: "boolean" },
+      { key: "circuitBreakerDailyLossPct", label: "Daily loss %", description: "Trip the breaker when daily loss exceeds this percentage.", kind: "number", step: "0.001", min: 0.001, max: 0.25 },
+      { key: "circuitBreakerConsecutiveLosses", label: "Consecutive losses", description: "Trip after this many consecutive non-exploration losses.", kind: "integer", step: "1", min: 1, max: 20 },
+      { key: "circuitBreakerCooldownMinutes", label: "Breaker cooldown (min)", description: "Minutes to wait after a breaker trip.", kind: "integer", step: "1", min: 1, max: 1440 },
+      { key: "breakerResetCooldownMinutes", label: "Manual reset cooldown (min)", description: "Post-reset entry pause after a manual breaker reset.", kind: "integer", step: "1", min: 0, max: 240 },
+      { key: "startupWarmupSeconds", label: "Startup warmup (sec)", description: "Delay new entries after worker start or restart.", kind: "integer", step: "1", min: 0, max: 1800 },
+      { key: "restartEntryBlockMinutes", label: "Restart entry block (min)", description: "Longer entry block after a restart for sync safety.", kind: "integer", step: "1", min: 0, max: 240 },
+    ],
+  },
+];
+
+const TUNING_FIELDS = TUNING_SECTIONS.flatMap((section) => section.fields);
+
+function tuningSettingsToFormState(settings: UserTuningSettings): TuningFormState {
+  return Object.fromEntries(
+    TUNING_FIELDS.map((field) => [
+      field.key,
+      field.kind === "boolean" ? settings[field.key] : String(settings[field.key]),
+    ]),
+  ) as TuningFormState;
+}
+
+function tuningFormStateToSettings(form: TuningFormState): UserTuningSettings {
+  const next: Partial<UserTuningSettings> = {};
+  for (const field of TUNING_FIELDS) {
+    const raw = form[field.key];
+    if (field.kind === "boolean") {
+      next[field.key] = Boolean(raw) as never;
+      continue;
+    }
+    if (field.kind === "text") {
+      next[field.key] = String(raw).trim() as never;
+      continue;
+    }
+    const parsed = field.kind === "integer" ? parseInt(String(raw), 10) : Number(raw);
+    if (!Number.isFinite(parsed)) {
+      throw new Error(`${field.label} must be a valid number.`);
+    }
+    next[field.key] = parsed as never;
+  }
+  return next as UserTuningSettings;
 }
 
 interface MlBackfillReport {
@@ -566,6 +752,21 @@ function formatShortDate(ts: string): string {
   }).format(date);
 }
 
+function formatTuningValuePreview(
+  field: TuningFieldDefinition,
+  settings: UserTuningSettings,
+): string {
+  const value = settings[field.key];
+  if (field.kind === "boolean") {
+    return value ? "On" : "Off";
+  }
+  if (field.kind === "text") {
+    const text = String(value);
+    return text.length > 72 ? `${text.slice(0, 72)}...` : text;
+  }
+  return String(value);
+}
+
 const STRATEGY_COLORS: Record<string, string> = {
   momentum: "#3b82f6",
   sentiment: "#8b5cf6",
@@ -709,6 +910,7 @@ export default function Dashboard() {
   const queryClient = useQueryClient();
   const [apiKeyId, setApiKeyId] = useState("");
   const [apiSecretKey, setApiSecretKey] = useState("");
+  const [tuningForm, setTuningForm] = useState<TuningFormState | null>(null);
   const [activeTab, setActiveTab] = useState("positions");
   const [signalsTradesDay, setSignalsTradesDay] = useState(() => torontoTodayYmd());
   const [signalStatusFilter, setSignalStatusFilter] = useState<"all" | "executed" | "filtered" | "candidate" | "execution_blocked">("all");
@@ -743,6 +945,20 @@ export default function Dashboard() {
       return res.json();
     },
   });
+
+  const { data: tuningConfig, isLoading: tuningLoading } = useQuery<TuningConfigResponse>({
+    queryKey: ["/api/admin/tuning-config"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/admin/tuning-config");
+      return res.json();
+    },
+    enabled: activeTab === "admin",
+  });
+
+  useEffect(() => {
+    if (!tuningConfig?.settings) return;
+    setTuningForm(tuningSettingsToFormState(tuningConfig.settings));
+  }, [tuningConfig]);
 
   const { data: attributionReport, isFetching: attributionLoading } = useQuery<AttributionReport>({
     queryKey: ["/api/analytics/attribution", attributionDays],
@@ -809,6 +1025,62 @@ export default function Dashboard() {
     onError: (e: Error) => {
       toast({
         title: "Clear failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const saveTuningConfig = useMutation({
+    mutationFn: async () => {
+      if (!tuningForm) {
+        throw new Error("Tuning settings are not loaded yet.");
+      }
+      const payload = tuningFormStateToSettings(tuningForm);
+      const res = await apiRequest("PUT", "/api/admin/tuning-config", payload);
+      return res.json() as Promise<TuningConfigResponse & { ok: true; restarted: boolean }>;
+    },
+    onSuccess: async (result) => {
+      setTuningForm(tuningSettingsToFormState(result.settings));
+      await queryClient.invalidateQueries({ queryKey: ["/api/admin/tuning-config"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/circuit-breaker"] });
+      toast({
+        title: "Tuning saved",
+        description: result.restarted
+          ? "Per-user tuning saved and your engine worker restarted."
+          : "Per-user tuning saved. It will apply the next time your engine starts.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Save failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const resetTuningConfig = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("DELETE", "/api/admin/tuning-config");
+      return res.json() as Promise<TuningConfigResponse & { ok: true; restarted: boolean }>;
+    },
+    onSuccess: async (result) => {
+      setTuningForm(tuningSettingsToFormState(result.settings));
+      await queryClient.invalidateQueries({ queryKey: ["/api/admin/tuning-config"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/circuit-breaker"] });
+      toast({
+        title: "Defaults restored",
+        description: result.restarted
+          ? "Environment defaults restored and your engine worker restarted."
+          : "Environment defaults restored for this user.",
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Reset failed",
         description: e.message,
         variant: "destructive",
       });
@@ -991,6 +1263,16 @@ export default function Dashboard() {
       });
     },
   });
+
+  const setTuningField = (key: TuningFieldKey, value: string | boolean) => {
+    setTuningForm((current) => {
+      if (!current) return current;
+      return {
+        ...current,
+        [key]: value,
+      };
+    });
+  };
 
   if (isLoading || !data) {
     return (
@@ -2892,17 +3174,18 @@ export default function Dashboard() {
           </TabsContent>
 
           <TabsContent value="admin" className="mt-3">
-            <Card className="border-border/50 max-w-xl">
+            <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,28rem)_minmax(0,1fr)]">
+            <Card className="border-border/50">
               <CardHeader className="py-3 px-4">
                 <div className="flex items-center gap-2">
                   <KeyRound className="h-4 w-4 text-primary" />
                   <CardTitle className="text-sm font-medium">Alpaca API keys</CardTitle>
                 </div>
                 <p className="text-[11px] text-muted-foreground font-normal pt-1">
-                  Paper trading keys are stored in your local SQLite database. If nothing is saved here, the server uses{" "}
+                  Paper trading keys are stored per user in SQLite. If nothing is saved here, the engine uses{" "}
                   <code className="text-[10px] bg-muted px-1 rounded">APCA_API_KEY_ID</code> /{" "}
                   <code className="text-[10px] bg-muted px-1 rounded">APCA_API_SECRET_KEY</code> from the environment.
-                  Database values take priority when present.
+                  User-level values take priority when present.
                 </p>
               </CardHeader>
               <CardContent className="px-4 pb-4 space-y-4">
@@ -2920,8 +3203,8 @@ export default function Dashboard() {
                   {alpacaAdmin?.configured && (
                     <p>
                       <span className="text-muted-foreground">Source:</span>{" "}
-                      {alpacaAdmin.source === "database" ? "Database" : "Environment"}
-                      {alpacaAdmin.source === "database" && alpacaAdmin.updatedAt && (
+                      {alpacaAdmin.source === "user" ? "User profile" : "Environment"}
+                      {alpacaAdmin.source === "user" && alpacaAdmin.updatedAt && (
                         <span className="text-muted-foreground">
                           {" "}
                           · updated {formatTorontoDateTime(alpacaAdmin.updatedAt)}
@@ -2972,17 +3255,148 @@ export default function Dashboard() {
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={clearAlpacaCreds.isPending || alpacaAdmin?.source !== "database"}
+                    disabled={clearAlpacaCreds.isPending || alpacaAdmin?.source !== "user"}
                     onClick={() => clearAlpacaCreds.mutate()}
                   >
                     {clearAlpacaCreds.isPending ? "Clearing…" : "Remove from database"}
                   </Button>
                 </div>
                 <p className="text-[10px] text-muted-foreground">
-                  This UI is not authenticated; only run the app on trusted networks. Secrets are stored in plaintext in SQLite.
+                  This page is authenticated, but secrets are still stored in plaintext in SQLite on this host.
                 </p>
               </CardContent>
             </Card>
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <div className="flex items-center gap-2">
+                    <SlidersHorizontal className="h-4 w-4 text-primary" />
+                    <CardTitle className="text-sm font-medium">Trading tuning</CardTitle>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground font-normal pt-1">
+                    These thresholds are stored per user. Saving restarts only this user's engine worker so the new
+                    settings apply immediately without changing shared server defaults.
+                  </p>
+                </CardHeader>
+                <CardContent className="px-4 pb-4 space-y-4">
+                  <div className="grid gap-3 rounded-lg border border-border/50 bg-muted/20 p-3 text-xs md:grid-cols-2">
+                    <div>
+                      <span className="text-muted-foreground">Source:</span>{" "}
+                      {tuningConfig?.source === "user" ? "User profile" : "Environment defaults"}
+                    </div>
+                    <div>
+                      <span className="text-muted-foreground">Engine:</span>{" "}
+                      {tuningConfig?.engine.running ? "Running" : "Stopped"}
+                      {tuningConfig?.engine.pid ? (
+                        <span className="text-muted-foreground"> · pid {tuningConfig.engine.pid}</span>
+                      ) : null}
+                    </div>
+                    <div>
+                      <span className="text-muted-foreground">Last saved:</span>{" "}
+                      {tuningConfig?.updatedAt ? formatTorontoDateTime(tuningConfig.updatedAt) : "Using defaults"}
+                    </div>
+                    <div>
+                      <span className="text-muted-foreground">Last worker snapshot:</span>{" "}
+                      {tuningConfig?.engine.lastSnapshotAt ? formatTorontoDateTime(tuningConfig.engine.lastSnapshotAt) : "Waiting"}
+                    </div>
+                  </div>
+
+                  {tuningLoading || !tuningConfig || !tuningForm ? (
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-6 text-sm text-muted-foreground">
+                      Loading per-user tuning...
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      {TUNING_SECTIONS.map((section) => (
+                        <div key={section.title} className="rounded-lg border border-border/50 bg-background/40 p-4">
+                          <div className="mb-3">
+                            <h4 className="text-sm font-medium">{section.title}</h4>
+                            <p className="mt-1 text-[11px] text-muted-foreground">{section.description}</p>
+                          </div>
+                          <div className="grid gap-4 md:grid-cols-2">
+                            {section.fields.map((field) => (
+                              <div key={field.key} className="space-y-2">
+                                {field.kind === "boolean" ? (
+                                  <label className="flex items-start gap-3 rounded-lg border border-border/50 bg-muted/10 px-3 py-3">
+                                    <input
+                                      type="checkbox"
+                                      className="mt-0.5 h-4 w-4 rounded border-border"
+                                      checked={Boolean(tuningForm[field.key])}
+                                      onChange={(e) => setTuningField(field.key, e.target.checked)}
+                                    />
+                                    <div className="space-y-1">
+                                      <div className="text-xs font-medium">{field.label}</div>
+                                      <p className="text-[11px] text-muted-foreground">{field.description}</p>
+                                      <p className="text-[10px] text-muted-foreground">
+                                        Default: {formatTuningValuePreview(field, tuningConfig.defaults)}
+                                      </p>
+                                    </div>
+                                  </label>
+                                ) : field.kind === "text" ? (
+                                  <>
+                                    <Label htmlFor={`tuning-${field.key}`}>{field.label}</Label>
+                                    <Input
+                                      id={`tuning-${field.key}`}
+                                      type="text"
+                                      value={String(tuningForm[field.key])}
+                                      onChange={(e) => setTuningField(field.key, e.target.value)}
+                                      placeholder={field.key === "tradeWatchlistStocks" ? "AAPL,MSFT,NVDA,SPY" : "BTC/USD,ETH/USD,SOL/USD"}
+                                    />
+                                    <p className="text-[11px] text-muted-foreground">{field.description}</p>
+                                    <p className="text-[10px] text-muted-foreground">
+                                      Default: {formatTuningValuePreview(field, tuningConfig.defaults)}
+                                    </p>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Label htmlFor={`tuning-${field.key}`}>{field.label}</Label>
+                                    <Input
+                                      id={`tuning-${field.key}`}
+                                      type="number"
+                                      inputMode="decimal"
+                                      min={field.min}
+                                      max={field.max}
+                                      step={field.step}
+                                      value={String(tuningForm[field.key])}
+                                      onChange={(e) => setTuningField(field.key, e.target.value)}
+                                    />
+                                    <p className="text-[11px] text-muted-foreground">{field.description}</p>
+                                    <p className="text-[10px] text-muted-foreground">
+                                      Default: {formatTuningValuePreview(field, tuningConfig.defaults)}
+                                    </p>
+                                  </>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <Button
+                          size="sm"
+                          disabled={saveTuningConfig.isPending || !tuningForm}
+                          onClick={() => saveTuningConfig.mutate()}
+                        >
+                          {saveTuningConfig.isPending ? "Saving..." : "Save tuning"}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={resetTuningConfig.isPending}
+                          onClick={() => resetTuningConfig.mutate()}
+                        >
+                          {resetTuningConfig.isPending ? "Resetting..." : "Reset to defaults"}
+                        </Button>
+                      </div>
+                      <p className="text-[10px] text-muted-foreground">
+                        Reset removes the per-user profile and falls back to environment defaults for future worker
+                        starts.
+                      </p>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            </div>
           </TabsContent>
         </Tabs>
       </main>

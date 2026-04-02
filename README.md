@@ -43,9 +43,10 @@ User management scripts:
 - `npx tsx server/scripts/deactivate-user.ts <username>`
 
 Important current runtime note:
-- user accounts, sessions, and many API/broker calls are user-scoped
-- however, the live trading runtime still supports only one active engine loop at a time
-- if multiple active users exist, startup currently starts the first active user and logs a warning
+- user accounts, sessions, runtime state, and broker/admin routes are user-scoped
+- live trading now runs as one engine worker process per active user
+- each worker loads that user's Alpaca credentials and per-user tuning profile before booting the trading engine
+- this is designed for a small controlled deployment, not a large horizontally scaled multi-tenant platform
 
 ---
 
@@ -75,6 +76,15 @@ Copy `.env.example` to `.env` and adjust as needed.
 | `HOST` | Bind address, default `127.0.0.1` |
 
 The preferred credential path is now per-user Alpaca keys stored on the authenticated user record. The `.env` Alpaca vars remain as a fallback for older runtime paths and local development.
+
+### Per-user tuning
+
+Most live trading knobs can now be overridden per user from the Admin tab. These overrides are stored in SQLite and applied only to that user's engine worker at startup/restart.
+
+Environment variables still matter because they provide:
+- global defaults for users who have no saved override
+- infrastructure/runtime settings that are still intentionally shared
+- safe local development bootstrapping
 
 ### Trading universe
 
@@ -167,6 +177,9 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 - Username/password login with SQLite-backed server sessions
 - Per-user dashboard access and user-scoped broker/admin routes
 - CLI-managed users only; no public signup flow
+- One live engine worker per active user for concurrent small-scale multi-user trading
+- Per-user Alpaca credentials stored on the user record
+- Per-user trading tuning from the Admin page, persisted in SQLite
 - Alpaca paper trading for stocks, crypto, and options-aware workflows
 - Multiple strategies: momentum, sentiment, mean reversion, options
 - Real news sentiment via Finnhub
@@ -227,6 +240,9 @@ trading-agent/
 | GET | `/api/admin/alpaca-credentials` | Masked Alpaca credential status |
 | PUT | `/api/admin/alpaca-credentials` | Save Alpaca credentials to SQLite |
 | DELETE | `/api/admin/alpaca-credentials` | Remove Alpaca credentials from SQLite |
+| GET | `/api/admin/tuning-config` | Get the current user's effective tuning profile |
+| PUT | `/api/admin/tuning-config` | Save a per-user tuning profile and restart that user's engine worker |
+| DELETE | `/api/admin/tuning-config` | Remove a per-user tuning profile and fall back to env defaults |
 | POST | `/api/admin/ml/backfill` | Reconstruct historical feature snapshots |
 | POST | `/api/admin/ml/train` | Train logistic candidate model |
 | POST | `/api/admin/ml/promote` | Promote live ML model if gates pass |
@@ -260,6 +276,9 @@ This distinction matters because `candidate` no longer implies "guaranteed to pl
 
 - Login screen appears but no account works
   Create the first user with `npx tsx server/scripts/create-user.ts`.
+
+- Login works locally but not after deployment
+  In production, the session cookie is `Secure`. Put the app behind HTTPS (Nginx/Caddy/ALB) so browser login sessions persist.
 
 - No real sentiment data
   Set `FINNHUB_API_KEY`. Without it, sentiment behavior is much more limited.
@@ -304,7 +323,10 @@ This distinction matters because `candidate` no longer implies "guaranteed to pl
 - Not financial advice
 - `.env` and SQLite files are gitignored for safety
 - If you save secrets in SQLite via the dashboard, protect the local machine and filesystem accordingly
-- Multi-user runtime isolation is in progress; authenticated data access is in place, but the live engine loop is still single-active-user at runtime
+- This is now suitable for a small controlled multi-user deployment: each active user gets a dedicated engine worker process
+- Per-user tuning overrides are stored in SQLite and applied only to that user's worker
+- Active users auto-start their engine workers on server boot
+- This is still a lightweight single-host architecture using SQLite and worker processes, not a high-scale SaaS control plane
 
 ---
 
