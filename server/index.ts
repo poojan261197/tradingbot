@@ -3,11 +3,10 @@ import "./file-logger";
 import { formatTorontoLogTimestamp } from "@shared/toronto-time";
 import express, { type Request, Response, NextFunction } from "express";
 import { initStorage } from "./storage";
-import { refreshAlpacaCredentials } from "./alpaca-client";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
 import { createServer } from "http";
-import { startTradingEngine } from "./trading-engine";
+import { startAllActiveUserEnginesOnBoot } from "./engine-manager";
 
 const app = express();
 const httpServer = createServer(app);
@@ -68,7 +67,6 @@ app.use((req, res, next) => {
 
 (async () => {
   await initStorage();
-  await refreshAlpacaCredentials();
   await registerRoutes(httpServer, app);
 
   app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
@@ -116,7 +114,7 @@ app.use((req, res, next) => {
   httpServer.listen(port, host, async () => {
     log(`serving on http://${host}:${port}`);
     try {
-      await startTradingEngine();
+      await startAllActiveUserEnginesOnBoot();
     } catch (error) {
       console.error("Trading engine failed to start after HTTP listen:", error);
     }
