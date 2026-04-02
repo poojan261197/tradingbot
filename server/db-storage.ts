@@ -96,10 +96,23 @@ export class DbStorage implements IStorage {
   private seedIfEmpty(): void {
     const now = new Date().toISOString();
 
+    const firstUser = this.db
+      .select({ id: users.id })
+      .from(users)
+      .orderBy(asc(users.id))
+      .limit(1)
+      .get();
+    // Portfolio / agent_rewards reference users.id — skip until at least one user exists
+    // (avoids FOREIGN KEY constraint failed on fresh DB before create-user).
+    if (!firstUser) {
+      return;
+    }
+    const seedUserId = firstUser.id;
+
     const pRows = this.db.select().from(portfolio).orderBy(asc(portfolio.id)).limit(1).all();
     if (pRows.length === 0) {
       this.db.insert(portfolio).values({
-        userId: 1,
+        userId: seedUserId,
         cash: 25000,
         totalValue: 25000,
         dailyPnl: 0,
@@ -107,7 +120,7 @@ export class DbStorage implements IStorage {
         updatedAt: now,
       }).run();
       this.db.insert(equityCurve).values({
-        userId: 1,
+        userId: seedUserId,
         timestamp: now,
         value: 25000,
       }).run();
@@ -116,7 +129,7 @@ export class DbStorage implements IStorage {
     const aRows = this.db.select().from(agentRewards).orderBy(asc(agentRewards.id)).limit(1).all();
     if (aRows.length === 0) {
       this.db.insert(agentRewards).values({
-        userId: 1,
+        userId: seedUserId,
         totalReward: 0,
         winRate: 0,
         totalTrades: 0,
