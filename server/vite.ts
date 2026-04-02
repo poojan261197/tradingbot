@@ -1,5 +1,9 @@
 import { type Express } from "express";
-import { createServer as createViteServer, createLogger } from "vite";
+import {
+  createServer as createViteServer,
+  createLogger,
+  type Logger,
+} from "vite";
 import { type Server } from "http";
 import viteConfig from "../vite.config";
 import fs from "fs";
@@ -7,6 +11,18 @@ import path from "path";
 import { nanoid } from "nanoid";
 
 const viteLogger = createLogger();
+
+/** Avoid spamming console (and file-logger) with per-chunk dev request lines. */
+const quietViteLogger = {
+  ...viteLogger,
+  info: () => {},
+  warn: (msg: string, options?: { timestamp?: boolean }) =>
+    viteLogger.warn(msg, options),
+  error: ((msg, options) => {
+    viteLogger.error(msg, options);
+    process.exit(1);
+  }) as Logger["error"],
+};
 
 export async function setupVite(server: Server, app: Express) {
   const serverOptions = {
@@ -18,13 +34,7 @@ export async function setupVite(server: Server, app: Express) {
   const vite = await createViteServer({
     ...viteConfig,
     configFile: false,
-    customLogger: {
-      ...viteLogger,
-      error: (msg, options) => {
-        viteLogger.error(msg, options);
-        process.exit(1);
-      },
-    },
+    customLogger: quietViteLogger,
     server: serverOptions,
     appType: "custom",
   });

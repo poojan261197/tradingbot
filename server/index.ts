@@ -54,9 +54,9 @@ app.use((req, res, next) => {
         logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
       }
       log(logLine);
-    } else {
+    } else if (!success) {
       let logLine = `[http] ${req.method} ${req.originalUrl || path} ${code} ${duration}ms`;
-      if (!success && capturedJsonResponse !== undefined) {
+      if (capturedJsonResponse !== undefined) {
         logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
       }
       log(logLine);
