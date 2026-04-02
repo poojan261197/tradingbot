@@ -7,7 +7,6 @@ import type {
   InsertSignal,
   Portfolio,
   InsertPortfolio,
-  AlpacaCredentialsRow,
   NewsSentiment,
   InsertNewsSentiment,
   ExternalApiKeysRow,
@@ -22,71 +21,100 @@ import type {
   DeferredLiquidationRow,
   WeightRecommendationLogRow,
   InsertWeightRecommendationLog,
+  UserRow,
+  InsertUser,
+  SessionRow,
+  InsertSession,
+  AlpacaCredentialsRow,
 } from "@shared/schema";
 
 export interface IStorage {
-  getTrades(): Promise<Trade[]>;
+  getUserById(userId: number): Promise<UserRow | undefined>;
+  getUserByUsername(username: string): Promise<UserRow | undefined>;
+  getAllUsers(): Promise<UserRow[]>;
+  getActiveUsers(): Promise<UserRow[]>;
+  createUser(user: InsertUser): Promise<UserRow>;
+  updateUser(id: number, updates: Partial<UserRow>): Promise<UserRow | undefined>;
+  touchUserLastLogin(userId: number, timestamp: string): Promise<void>;
+
+  createSession(session: InsertSession): Promise<SessionRow>;
+  getSession(sessionId: string): Promise<SessionRow | undefined>;
+  updateSession(sessionId: string, updates: Partial<SessionRow>): Promise<SessionRow | undefined>;
+  deleteSession(sessionId: string): Promise<void>;
+  deleteExpiredSessions(nowIso: string): Promise<void>;
+
+  getTrades(userId?: number): Promise<Trade[]>;
   /** Bot trades opened on this Toronto calendar day (opened-at timestamp). */
-  getTradesForTorontoDay(dayYmd: string): Promise<Trade[]>;
-  getOpenTrades(): Promise<Trade[]>;
-  getClosedTrades(): Promise<Trade[]>;
-  createTrade(trade: InsertTrade): Promise<Trade>;
-  updateTrade(id: number, updates: Partial<Trade>): Promise<Trade | undefined>;
+  getTradesForTorontoDay(dayYmd: string, userId?: number): Promise<Trade[]>;
+  getOpenTrades(userId?: number): Promise<Trade[]>;
+  getClosedTrades(userId?: number): Promise<Trade[]>;
+  createTrade(trade: InsertTrade, userId?: number): Promise<Trade>;
+  updateTrade(id: number, updates: Partial<Trade>, userId?: number): Promise<Trade | undefined>;
 
-  getAgentReward(): Promise<AgentReward | undefined>;
-  updateAgentReward(reward: Partial<InsertAgentReward>): Promise<AgentReward>;
+  getAgentReward(userId?: number): Promise<AgentReward | undefined>;
+  updateAgentReward(reward: Partial<InsertAgentReward>, userId?: number): Promise<AgentReward>;
 
-  getSignals(limit?: number): Promise<Signal[]>;
+  getSignals(limit?: number, userId?: number): Promise<Signal[]>;
   /** Signals whose timestamp falls on this Toronto calendar day (newest first). */
-  getSignalsForTorontoDay(dayYmd: string, limit?: number): Promise<Signal[]>;
-  createSignal(signal: InsertSignal): Promise<Signal>;
+  getSignalsForTorontoDay(dayYmd: string, limit?: number, userId?: number): Promise<Signal[]>;
+  createSignal(signal: InsertSignal, userId?: number): Promise<Signal>;
 
-  getPortfolio(): Promise<Portfolio>;
-  updatePortfolio(updates: Partial<InsertPortfolio>): Promise<Portfolio>;
+  getPortfolio(userId?: number): Promise<Portfolio>;
+  updatePortfolio(updates: Partial<InsertPortfolio>, userId?: number): Promise<Portfolio>;
 
-  getEquityCurve(): Promise<{ timestamp: string; value: number }[]>;
-  addEquityPoint(point: { timestamp: string; value: number }): Promise<void>;
+  getEquityCurve(userId?: number): Promise<{ timestamp: string; value: number }[]>;
+  addEquityPoint(point: { timestamp: string; value: number }, userId?: number): Promise<void>;
 
+  // Legacy single-tenant Alpaca credentials during auth migration
   getAlpacaCredentials(): Promise<AlpacaCredentialsRow | undefined>;
   saveAlpacaCredentials(creds: { apiKeyId: string; apiSecretKey: string }): Promise<void>;
   clearAlpacaCredentials(): Promise<void>;
 
   // News sentiment methods
-  getLatestSentiment(symbol: string): Promise<NewsSentiment | undefined>;
-  saveSentiment(sentiment: InsertNewsSentiment): Promise<NewsSentiment>;
-  getSentimentHistory(symbol: string, limit?: number): Promise<NewsSentiment[]>;
+  getLatestSentiment(symbol: string, userId?: number): Promise<NewsSentiment | undefined>;
+  saveSentiment(sentiment: InsertNewsSentiment, userId?: number): Promise<NewsSentiment>;
+  getSentimentHistory(symbol: string, limit?: number, userId?: number): Promise<NewsSentiment[]>;
 
   // External API keys (Finnhub, etc.)
   getExternalApiKeys(): Promise<ExternalApiKeysRow | undefined>;
   saveExternalApiKeys(keys: { finnhubApiKey?: string }): Promise<void>;
   clearExternalApiKeys(): Promise<void>;
 
-  getLatestMlModel(): Promise<MlModelRow | undefined>;
-  getMlModel(version: string): Promise<MlModelRow | undefined>;
-  saveMlModel(model: InsertMlModel): Promise<MlModelRow>;
+  getLatestMlModel(userId?: number): Promise<MlModelRow | undefined>;
+  getMlModel(version: string, userId?: number): Promise<MlModelRow | undefined>;
+  saveMlModel(model: InsertMlModel, userId?: number): Promise<MlModelRow>;
 
-  getRecentShadowEvaluations(limit?: number): Promise<ShadowEvaluationRow[]>;
-  getResolvedShadowEvaluations(limit?: number): Promise<ShadowEvaluationRow[]>;
-  createShadowEvaluation(evaluation: InsertShadowEvaluation): Promise<ShadowEvaluationRow>;
-  updateShadowEvaluation(id: number, updates: Partial<ShadowEvaluationRow>): Promise<ShadowEvaluationRow | undefined>;
+  getRecentShadowEvaluations(limit?: number, userId?: number): Promise<ShadowEvaluationRow[]>;
+  getResolvedShadowEvaluations(limit?: number, userId?: number): Promise<ShadowEvaluationRow[]>;
+  createShadowEvaluation(evaluation: InsertShadowEvaluation, userId?: number): Promise<ShadowEvaluationRow>;
+  updateShadowEvaluation(
+    id: number,
+    updates: Partial<ShadowEvaluationRow>,
+    userId?: number,
+  ): Promise<ShadowEvaluationRow | undefined>;
   resolveShadowEvaluationsForTrade(
     tradeId: number,
     resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
+    userId?: number,
   ): Promise<number>;
 
-  getMlRuntimeConfig(): Promise<MlRuntimeConfigRow>;
-  saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>): Promise<MlRuntimeConfigRow>;
+  getMlRuntimeConfig(userId?: number): Promise<MlRuntimeConfigRow>;
+  saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>, userId?: number): Promise<MlRuntimeConfigRow>;
 
-  getCircuitBreakerState(date: string): Promise<CircuitBreakerStateRow | null>;
+  getCircuitBreakerState(date: string, userId?: number): Promise<CircuitBreakerStateRow | null>;
   upsertCircuitBreakerState(
     state: Partial<InsertCircuitBreakerState> & { date: string },
+    userId?: number,
   ): Promise<CircuitBreakerStateRow>;
-  incrementCircuitBreakerBlockedTrades(date: string): Promise<CircuitBreakerStateRow>;
+  incrementCircuitBreakerBlockedTrades(date: string, userId?: number): Promise<CircuitBreakerStateRow>;
 
-  markDeferredLiquidation(symbol: string, reason: string): Promise<DeferredLiquidationRow>;
-  getDeferredLiquidations(): Promise<DeferredLiquidationRow[]>;
-  clearDeferredLiquidation(symbol: string): Promise<void>;
+  markDeferredLiquidation(symbol: string, reason: string, userId?: number): Promise<DeferredLiquidationRow>;
+  getDeferredLiquidations(userId?: number): Promise<DeferredLiquidationRow[]>;
+  clearDeferredLiquidation(symbol: string, userId?: number): Promise<void>;
 
-  logWeightRecommendationAction(entry: InsertWeightRecommendationLog): Promise<WeightRecommendationLogRow>;
-  getWeightRecommendationLogSince(sinceIso: string): Promise<WeightRecommendationLogRow[]>;
+  logWeightRecommendationAction(
+    entry: InsertWeightRecommendationLog,
+    userId?: number,
+  ): Promise<WeightRecommendationLogRow>;
+  getWeightRecommendationLogSince(sinceIso: string, userId?: number): Promise<WeightRecommendationLogRow[]>;
 }

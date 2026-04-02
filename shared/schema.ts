@@ -2,8 +2,29 @@ import { sqliteTable, text, integer, real } from "drizzle-orm/sqlite-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
+export const users = sqliteTable("users", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  username: text("username").notNull().unique(),
+  passwordHash: text("password_hash").notNull(),
+  alpacaKeyId: text("alpaca_key_id").notNull(),
+  alpacaSecretKey: text("alpaca_secret_key").notNull(),
+  alpacaPaper: integer("alpaca_paper", { mode: "boolean" }).notNull().default(true),
+  isActive: integer("is_active", { mode: "boolean" }).notNull().default(true),
+  createdAt: text("created_at").notNull(),
+  lastLoginAt: text("last_login_at"),
+});
+
+export const sessions = sqliteTable("sessions", {
+  id: text("id").primaryKey(),
+  userId: integer("user_id").notNull().references(() => users.id),
+  createdAt: text("created_at").notNull(),
+  expiresAt: text("expires_at").notNull(),
+  ipAddress: text("ip_address"),
+});
+
 export const trades = sqliteTable("trades", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   symbol: text("symbol").notNull(),
   side: text("side").notNull(),
   type: text("type").notNull(),
@@ -28,6 +49,7 @@ export const trades = sqliteTable("trades", {
 
 export const agentRewards = sqliteTable("agent_rewards", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   totalReward: real("total_reward").notNull().default(0),
   winRate: real("win_rate").notNull().default(0),
   totalTrades: integer("total_trades").notNull().default(0),
@@ -39,6 +61,7 @@ export const agentRewards = sqliteTable("agent_rewards", {
 
 export const signals = sqliteTable("signals", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   symbol: text("symbol").notNull(),
   strategy: text("strategy").notNull(),
   direction: text("direction").notNull(),
@@ -57,6 +80,7 @@ export const signals = sqliteTable("signals", {
 
 export const portfolio = sqliteTable("portfolio", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   cash: real("cash").notNull().default(25000),
   totalValue: real("total_value").notNull().default(25000),
   dailyPnl: real("daily_pnl").notNull().default(0),
@@ -66,11 +90,12 @@ export const portfolio = sqliteTable("portfolio", {
 
 export const equityCurve = sqliteTable("equity_curve", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   timestamp: text("timestamp").notNull(),
   value: real("value").notNull(),
 });
 
-/** Single row (id = 1): Alpaca paper API key + secret; prefer over env when present. */
+/** Legacy single-tenant credentials row kept temporarily during auth migration. */
 export const alpacaCredentials = sqliteTable("alpaca_credentials", {
   id: integer("id").primaryKey(),
   apiKeyId: text("api_key_id").notNull(),
@@ -82,6 +107,8 @@ export const insertTradeSchema = createInsertSchema(trades).omit({ id: true });
 export const insertAgentRewardSchema = createInsertSchema(agentRewards).omit({ id: true });
 export const insertSignalSchema = createInsertSchema(signals).omit({ id: true });
 export const insertPortfolioSchema = createInsertSchema(portfolio).omit({ id: true });
+export const insertUserSchema = createInsertSchema(users).omit({ id: true });
+export const insertSessionSchema = createInsertSchema(sessions);
 
 export type Trade = typeof trades.$inferSelect;
 export type InsertTrade = z.infer<typeof insertTradeSchema>;
@@ -91,7 +118,10 @@ export type Signal = typeof signals.$inferSelect;
 export type InsertSignal = z.infer<typeof insertSignalSchema>;
 export type Portfolio = typeof portfolio.$inferSelect;
 export type InsertPortfolio = z.infer<typeof insertPortfolioSchema>;
-
+export type UserRow = typeof users.$inferSelect;
+export type InsertUser = z.infer<typeof insertUserSchema>;
+export type SessionRow = typeof sessions.$inferSelect;
+export type InsertSession = z.infer<typeof insertSessionSchema>;
 export type AlpacaCredentialsRow = typeof alpacaCredentials.$inferSelect;
 
 // ============================================================
@@ -100,6 +130,7 @@ export type AlpacaCredentialsRow = typeof alpacaCredentials.$inferSelect;
 
 export const newsSentiment = sqliteTable("news_sentiment", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   symbol: text("symbol").notNull(),
   score: real("score").notNull(),
   confidence: real("confidence").notNull(),
@@ -123,6 +154,7 @@ export const externalApiKeys = sqliteTable("external_api_keys", {
 
 export const mlModels = sqliteTable("ml_models", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   version: text("version").notNull(),
   modelType: text("model_type").notNull(),
   featureNamesJson: text("feature_names_json").notNull(),
@@ -143,6 +175,7 @@ export const mlModels = sqliteTable("ml_models", {
 
 export const shadowEvaluations = sqliteTable("shadow_evaluations", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   tradeId: integer("trade_id"),
   symbol: text("symbol").notNull(),
   strategy: text("strategy").notNull(),
@@ -164,6 +197,7 @@ export const shadowEvaluations = sqliteTable("shadow_evaluations", {
 
 export const mlRuntimeConfig = sqliteTable("ml_runtime_config", {
   id: integer("id").primaryKey(),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   liveModel: text("live_model").notNull().default("heuristic-v1"),
   shadowModel: text("shadow_model"),
   shadowModeEnabled: integer("shadow_mode_enabled").notNull().default(1),
@@ -173,6 +207,7 @@ export const mlRuntimeConfig = sqliteTable("ml_runtime_config", {
 
 export const circuitBreakerState = sqliteTable("circuit_breaker_state", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   date: text("date").notNull(),
   status: text("status").notNull(),
   tripReason: text("trip_reason"),
@@ -189,6 +224,7 @@ export const circuitBreakerState = sqliteTable("circuit_breaker_state", {
 
 export const deferredLiquidations = sqliteTable("deferred_liquidations", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   symbol: text("symbol").notNull(),
   reason: text("reason").notNull(),
   requestedAt: text("requested_at").notNull(),
@@ -197,6 +233,7 @@ export const deferredLiquidations = sqliteTable("deferred_liquidations", {
 
 export const weightRecommendationLog = sqliteTable("weight_recommendation_log", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
   generatedAt: text("generated_at").notNull(),
   strategy: text("strategy").notNull(),
   regime: text("regime").notNull(),

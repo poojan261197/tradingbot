@@ -108,7 +108,10 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | `RESTART_ENTRY_BLOCK_MINUTES` | Extra restart entry block window |
 | `ML_PREDICTION_THRESHOLD` | Minimum ML probability to allow a trade |
 | `ML_EXPLORATION_RATE` | Fraction of logistic-skipped trades allowed through for data collection |
+| `ML_UNCERTAIN_EXPLORATION_RATE` | Higher exploration rate used while regime is uncertain |
 | `TRADE_MIN_EFFECTIVE_CONFIDENCE` | Final post-weight execution gate after ML/regime approval |
+| `MOMENTUM_OVERRIDE_THRESHOLD` | Lets very strong momentum signals bypass uncertain-regime blocking |
+| `OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH` | Minimum signal strength required to allow options during uncertain regime |
 | `ML_TRAINING_TARGET_TRADES` | Feature-rich trades needed before ML is train-ready |
 | `ML_LOGISTIC_EPOCHS` / `ML_LOGISTIC_LEARNING_RATE` / `ML_LOGISTIC_L2_PENALTY` | Logistic training knobs |
 | `WEIGHT_REDUCE_THRESHOLD` / `WEIGHT_BOOST_THRESHOLD` | Weight recommendation thresholds |
@@ -137,11 +140,13 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 - Drawdown circuit breaker with cooldown protection
 - Deferred liquidation sweep at next market open for after-hours option flatten cases
 - ML telemetry, feature snapshots, heuristic + logistic models, and shadow mode
+- Uncertain-regime live safeguards: heuristic fallback, exploration sampling, momentum override, and strength-aware options pause
 - Logistic live runtime model card separated from historical calibration summary
 - `Execution Blocked` signal state for ML passes that still fail final broker/execution constraints
 - Exploration trades for ongoing ML data collection when logistic is live
 - Strategy x regime attribution analytics
 - Weight recommendation engine with Apply, Dismiss, and Apply All Eligible flows
+- Redesigned Analytics workspace with denser terminal-style charts, attribution, and expandable trade inspection
 - Dashboard with portfolio, positions, signals, Agent Brain analytics, and admin controls
 
 ---
@@ -172,6 +177,11 @@ trading-agent/
 | GET | `/api/sentiment/:symbol` | Sentiment history for one symbol |
 | GET | `/api/circuit-breaker` | Current circuit breaker status |
 | GET | `/api/analytics/attribution` | Strategy x regime attribution report |
+| GET | `/api/analytics/performance/summary` | Closed-trade summary strip metrics |
+| GET | `/api/analytics/performance/daily` | Daily realized P&L time series |
+| GET | `/api/analytics/performance/winrate` | Rolling win-rate time series |
+| GET | `/api/analytics/performance/strategies` | Strategy-level performance breakdown |
+| GET | `/api/analytics/performance/trades` | Paginated expandable trade log |
 | GET | `/api/analytics/recommendations` | Current-regime weight recommendations |
 | GET | `/api/admin/alpaca-credentials` | Masked Alpaca credential status |
 | PUT | `/api/admin/alpaca-credentials` | Save Alpaca credentials to SQLite |
@@ -218,6 +228,9 @@ This distinction matters because `candidate` no longer implies "guaranteed to pl
 
 - Lots of candidates but no trades
   Check whether the Signals tab shows `Execution Blocked` rows. Common reasons are bearish crypto in Alpaca paper long-only mode or a post-weight effective confidence below `TRADE_MIN_EFFECTIVE_CONFIDENCE`.
+
+- Strong stocks move but options/equities still do not fire
+  Check uncertain-regime behavior: the engine can now use `ML_UNCERTAIN_EXPLORATION_RATE`, `MOMENTUM_OVERRIDE_THRESHOLD`, and `OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH` to keep strong moves tradable while regime confidence is low.
 
 - Logistic model is live but the dashboard still shows `heuristic-v1`
   The `Live Runtime Model` card shows the active filter. The `ML Calibration Summary` card is historical baseline/calibration data and may still show `heuristic-v1 baseline`.

@@ -4,6 +4,8 @@ import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { asc, desc, eq, sql } from "drizzle-orm";
 import {
+  users,
+  sessions,
   trades,
   agentRewards,
   signals,
@@ -22,6 +24,10 @@ import {
 import type {
   Trade,
   InsertTrade,
+  UserRow,
+  InsertUser,
+  SessionRow,
+  InsertSession,
   AgentReward,
   InsertAgentReward,
   Signal,
@@ -119,24 +125,118 @@ export class DbStorage implements IStorage {
     }
   }
 
-  async getTrades(): Promise<Trade[]> {
-    await this.init();
-    return this.db.select().from(trades).orderBy(desc(trades.timestamp)).all();
+  private userEq<TColumn>(column: TColumn, userId?: number) {
+    return userId == null ? undefined : eq(column as never, userId as never);
   }
 
-  async getTradesForTorontoDay(dayYmd: string): Promise<Trade[]> {
+  async getUserById(userId: number): Promise<UserRow | undefined> {
     await this.init();
-    const batch = this.db
-      .select()
-      .from(trades)
-      .orderBy(desc(trades.timestamp))
-      .limit(8000)
-      .all();
+    return this.db.select().from(users).where(eq(users.id, userId)).limit(1).get();
+  }
+
+  async getUserByUsername(username: string): Promise<UserRow | undefined> {
+    await this.init();
+    return this.db.select().from(users).where(eq(users.username, username)).limit(1).get();
+  }
+
+  async getAllUsers(): Promise<UserRow[]> {
+    await this.init();
+    return this.db.select().from(users).orderBy(asc(users.id)).all();
+  }
+
+  async getActiveUsers(): Promise<UserRow[]> {
+    await this.init();
+    return this.db.select().from(users).where(eq(users.isActive, true)).orderBy(asc(users.id)).all();
+  }
+
+  async createUser(user: InsertUser): Promise<UserRow> {
+    await this.init();
+    return this.db.insert(users).values({
+      username: user.username,
+      passwordHash: user.passwordHash,
+      alpacaKeyId: user.alpacaKeyId,
+      alpacaSecretKey: user.alpacaSecretKey,
+      alpacaPaper: user.alpacaPaper ?? true,
+      isActive: user.isActive ?? true,
+      createdAt: user.createdAt,
+      lastLoginAt: user.lastLoginAt ?? null,
+    }).returning().get();
+  }
+
+  async updateUser(id: number, updates: Partial<UserRow>): Promise<UserRow | undefined> {
+    await this.init();
+    const existing = await this.getUserById(id);
+    if (!existing) return undefined;
+    const merged = { ...existing, ...updates };
+    const { id: _rowId, ...data } = merged;
+    return this.db.update(users).set(data).where(eq(users.id, id)).returning().get();
+  }
+
+  async touchUserLastLogin(userId: number, timestamp: string): Promise<void> {
+    await this.init();
+    this.db.update(users).set({ lastLoginAt: timestamp }).where(eq(users.id, userId)).run();
+  }
+
+  async createSession(session: InsertSession): Promise<SessionRow> {
+    await this.init();
+    return this.db.insert(sessions).values({
+      id: session.id,
+      userId: session.userId,
+      createdAt: session.createdAt,
+      expiresAt: session.expiresAt,
+      ipAddress: session.ipAddress ?? null,
+    }).returning().get();
+  }
+
+  async getSession(sessionId: string): Promise<SessionRow | undefined> {
+    await this.init();
+    return this.db.select().from(sessions).where(eq(sessions.id, sessionId)).limit(1).get();
+  }
+
+  async updateSession(sessionId: string, updates: Partial<SessionRow>): Promise<SessionRow | undefined> {
+    await this.init();
+    const existing = await this.getSession(sessionId);
+    if (!existing) return undefined;
+    const merged = { ...existing, ...updates };
+    const { id: _rowId, ...data } = merged;
+    return this.db.update(sessions).set(data).where(eq(sessions.id, sessionId)).returning().get();
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    await this.init();
+    this.db.delete(sessions).where(eq(sessions.id, sessionId)).run();
+  }
+
+  async deleteExpiredSessions(nowIso: string): Promise<void> {
+    await this.init();
+    this.db.delete(sessions).where(sql`${sessions.expiresAt} <= ${nowIso}`).run();
+  }
+
+  async getTrades(userId?: number): Promise<Trade[]> {
+    await this.init();
+    const query = this.db.select().from(trades);
+    if (userId != null) {
+      return query.where(eq(trades.userId, userId)).orderBy(desc(trades.timestamp)).all();
+    }
+    return query.orderBy(desc(trades.timestamp)).all();
+  }
+
+  async getTradesForTorontoDay(dayYmd: string, userId?: number): Promise<Trade[]> {
+    await this.init();
+    const batch = await this.getTrades(userId);
     return batch.filter((t) => torontoDateKeyFromIso(t.timestamp) === dayYmd);
   }
 
-  async getOpenTrades(): Promise<Trade[]> {
+  async getOpenTrades(userId?: number): Promise<Trade[]> {
     await this.init();
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(trades)
+        .where(sql`${trades.userId} = ${userId} and ${trades.status} = 'open'`)
+        .orderBy(desc(trades.timestamp))
+        .all();
+    }
     return this.db
       .select()
       .from(trades)
@@ -145,8 +245,16 @@ export class DbStorage implements IStorage {
       .all();
   }
 
-  async getClosedTrades(): Promise<Trade[]> {
+  async getClosedTrades(userId?: number): Promise<Trade[]> {
     await this.init();
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(trades)
+        .where(sql`${trades.userId} = ${userId} and ${trades.status} = 'closed'`)
+        .orderBy(desc(trades.timestamp))
+        .all();
+    }
     return this.db
       .select()
       .from(trades)
@@ -155,11 +263,12 @@ export class DbStorage implements IStorage {
       .all();
   }
 
-  async createTrade(t: InsertTrade): Promise<Trade> {
+  async createTrade(t: InsertTrade, userId = 1): Promise<Trade> {
     await this.init();
     const row = this.db
       .insert(trades)
       .values({
+        userId,
         symbol: t.symbol,
         side: t.side,
         type: t.type,
@@ -186,34 +295,40 @@ export class DbStorage implements IStorage {
     return row;
   }
 
-  async updateTrade(id: number, updates: Partial<Trade>): Promise<Trade | undefined> {
+  async updateTrade(id: number, updates: Partial<Trade>, userId?: number): Promise<Trade | undefined> {
     await this.init();
-    const existing = this.db.select().from(trades).where(eq(trades.id, id)).limit(1).get();
+    const existing = userId != null
+      ? this.db.select().from(trades).where(sql`${trades.id} = ${id} and ${trades.userId} = ${userId}`).limit(1).get()
+      : this.db.select().from(trades).where(eq(trades.id, id)).limit(1).get();
     if (!existing) return undefined;
     const merged = { ...existing, ...updates };
     const { id: _rowId, ...data } = merged;
-    const row = this.db
-      .update(trades)
-      .set(data)
-      .where(eq(trades.id, id))
-      .returning()
-      .get();
+    const row = userId != null
+      ? this.db.update(trades).set(data).where(sql`${trades.id} = ${id} and ${trades.userId} = ${userId}`).returning().get()
+      : this.db.update(trades).set(data).where(eq(trades.id, id)).returning().get();
     return row;
   }
 
-  async getAgentReward(): Promise<AgentReward | undefined> {
+  async getAgentReward(userId = 1): Promise<AgentReward | undefined> {
     await this.init();
-    return this.db.select().from(agentRewards).orderBy(asc(agentRewards.id)).limit(1).get();
+    return this.db
+      .select()
+      .from(agentRewards)
+      .where(eq(agentRewards.userId, userId))
+      .orderBy(asc(agentRewards.id))
+      .limit(1)
+      .get();
   }
 
-  async updateAgentReward(reward: Partial<InsertAgentReward>): Promise<AgentReward> {
+  async updateAgentReward(reward: Partial<InsertAgentReward>, userId = 1): Promise<AgentReward> {
     await this.init();
-    const current = await this.getAgentReward();
+    const current = await this.getAgentReward(userId);
     const now = new Date().toISOString();
     if (!current) {
       return this.db
         .insert(agentRewards)
         .values({
+          userId,
           totalReward: reward.totalReward ?? 0,
           winRate: reward.winRate ?? 0,
           totalTrades: reward.totalTrades ?? 0,
@@ -239,13 +354,22 @@ export class DbStorage implements IStorage {
         strategyWeights: merged.strategyWeights,
         updatedAt: merged.updatedAt,
       })
-      .where(eq(agentRewards.id, current.id))
+      .where(sql`${agentRewards.id} = ${current.id} and ${agentRewards.userId} = ${userId}`)
       .returning()
       .get();
   }
 
-  async getSignals(limit = 50): Promise<Signal[]> {
+  async getSignals(limit = 50, userId?: number): Promise<Signal[]> {
     await this.init();
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(signals)
+        .where(eq(signals.userId, userId))
+        .orderBy(desc(signals.timestamp))
+        .limit(limit)
+        .all();
+    }
     return this.db
       .select()
       .from(signals)
@@ -254,24 +378,21 @@ export class DbStorage implements IStorage {
       .all();
   }
 
-  async getSignalsForTorontoDay(dayYmd: string, limit = 500): Promise<Signal[]> {
+  async getSignalsForTorontoDay(dayYmd: string, limit = 500, userId?: number): Promise<Signal[]> {
     await this.init();
-    const batch = this.db
-      .select()
-      .from(signals)
-      .orderBy(desc(signals.timestamp))
-      .limit(12000)
-      .all();
+    const batchLimit = Math.max(12000, limit);
+    const batch = await this.getSignals(batchLimit, userId);
     return batch
       .filter((s) => torontoDateKeyFromIso(s.timestamp) === dayYmd)
       .slice(0, limit);
   }
 
-  async createSignal(s: InsertSignal): Promise<Signal> {
+  async createSignal(s: InsertSignal, userId = 1): Promise<Signal> {
     await this.init();
     return this.db
       .insert(signals)
       .values({
+        userId,
         symbol: s.symbol,
         strategy: s.strategy,
         direction: s.direction,
@@ -291,16 +412,22 @@ export class DbStorage implements IStorage {
       .get();
   }
 
-  async getPortfolio(): Promise<Portfolio> {
+  async getPortfolio(userId = 1): Promise<Portfolio> {
     await this.init();
-    const row = this.db.select().from(portfolio).orderBy(asc(portfolio.id)).limit(1).get();
+    const row = this.db
+      .select()
+      .from(portfolio)
+      .where(eq(portfolio.userId, userId))
+      .orderBy(asc(portfolio.id))
+      .limit(1)
+      .get();
     if (!row) throw new Error("portfolio row missing after seed");
     return row;
   }
 
-  async updatePortfolio(updates: Partial<InsertPortfolio>): Promise<Portfolio> {
+  async updatePortfolio(updates: Partial<InsertPortfolio>, userId = 1): Promise<Portfolio> {
     await this.init();
-    const current = await this.getPortfolio();
+    const current = await this.getPortfolio(userId);
     const now = new Date().toISOString();
     const merged = { ...current, ...updates, updatedAt: now };
     return this.db
@@ -312,28 +439,40 @@ export class DbStorage implements IStorage {
         totalPnl: merged.totalPnl,
         updatedAt: merged.updatedAt,
       })
-      .where(eq(portfolio.id, current.id))
+      .where(sql`${portfolio.id} = ${current.id} and ${portfolio.userId} = ${userId}`)
       .returning()
       .get();
   }
 
-  async getEquityCurve(): Promise<{ timestamp: string; value: number }[]> {
+  async getEquityCurve(userId?: number): Promise<{ timestamp: string; value: number }[]> {
     await this.init();
-    const rows = this.db
-      .select({
-        timestamp: equityCurve.timestamp,
-        value: equityCurve.value,
-      })
-      .from(equityCurve)
-      .orderBy(desc(equityCurve.id))
-      .limit(EQUITY_LIMIT)
-      .all();
+    const rows = userId != null
+      ? this.db
+          .select({
+            timestamp: equityCurve.timestamp,
+            value: equityCurve.value,
+          })
+          .from(equityCurve)
+          .where(eq(equityCurve.userId, userId))
+          .orderBy(desc(equityCurve.id))
+          .limit(EQUITY_LIMIT)
+          .all()
+      : this.db
+          .select({
+            timestamp: equityCurve.timestamp,
+            value: equityCurve.value,
+          })
+          .from(equityCurve)
+          .orderBy(desc(equityCurve.id))
+          .limit(EQUITY_LIMIT)
+          .all();
     return rows.reverse();
   }
 
-  async addEquityPoint(point: { timestamp: string; value: number }): Promise<void> {
+  async addEquityPoint(point: { timestamp: string; value: number }, userId = 1): Promise<void> {
     await this.init();
     this.db.insert(equityCurve).values({
+      userId,
       timestamp: point.timestamp,
       value: point.value,
     }).run();
@@ -368,22 +507,23 @@ export class DbStorage implements IStorage {
   // NEWS SENTIMENT METHODS
   // ============================================================
 
-  async getLatestSentiment(symbol: string): Promise<NewsSentiment | undefined> {
+  async getLatestSentiment(symbol: string, userId = 1): Promise<NewsSentiment | undefined> {
     await this.init();
     return this.db
       .select()
       .from(newsSentiment)
-      .where(eq(newsSentiment.symbol, symbol))
+      .where(sql`${newsSentiment.symbol} = ${symbol} and ${newsSentiment.userId} = ${userId}`)
       .orderBy(desc(newsSentiment.timestamp))
       .limit(1)
       .get();
   }
 
-  async saveSentiment(sentiment: InsertNewsSentiment): Promise<NewsSentiment> {
+  async saveSentiment(sentiment: InsertNewsSentiment, userId = 1): Promise<NewsSentiment> {
     await this.init();
     return this.db
       .insert(newsSentiment)
       .values({
+        userId,
         symbol: sentiment.symbol,
         score: sentiment.score,
         confidence: sentiment.confidence,
@@ -396,13 +536,14 @@ export class DbStorage implements IStorage {
 
   async getSentimentHistory(
     symbol: string,
-    limit: number = 100
+    limit: number = 100,
+    userId = 1,
   ): Promise<NewsSentiment[]> {
     await this.init();
     return this.db
       .select()
       .from(newsSentiment)
-      .where(eq(newsSentiment.symbol, symbol))
+      .where(sql`${newsSentiment.symbol} = ${symbol} and ${newsSentiment.userId} = ${userId}`)
       .orderBy(desc(newsSentiment.timestamp))
       .limit(limit)
       .all();
@@ -466,32 +607,34 @@ export class DbStorage implements IStorage {
     this.db.delete(externalApiKeys).where(eq(externalApiKeys.id, 1)).run();
   }
 
-  async getLatestMlModel(): Promise<MlModelRow | undefined> {
+  async getLatestMlModel(userId = 1): Promise<MlModelRow | undefined> {
     await this.init();
     return this.db
       .select()
       .from(mlModels)
+      .where(eq(mlModels.userId, userId))
       .orderBy(desc(mlModels.trainedAt), desc(mlModels.id))
       .limit(1)
       .get();
   }
 
-  async getMlModel(version: string): Promise<MlModelRow | undefined> {
+  async getMlModel(version: string, userId = 1): Promise<MlModelRow | undefined> {
     await this.init();
     return this.db
       .select()
       .from(mlModels)
-      .where(eq(mlModels.version, version))
+      .where(sql`${mlModels.version} = ${version} and ${mlModels.userId} = ${userId}`)
       .orderBy(desc(mlModels.trainedAt), desc(mlModels.id))
       .limit(1)
       .get();
   }
 
-  async saveMlModel(model: InsertMlModel): Promise<MlModelRow> {
+  async saveMlModel(model: InsertMlModel, userId = 1): Promise<MlModelRow> {
     await this.init();
     return this.db
       .insert(mlModels)
       .values({
+        userId,
         version: model.version,
         modelType: model.modelType,
         featureNamesJson: model.featureNamesJson,
@@ -513,32 +656,34 @@ export class DbStorage implements IStorage {
       .get();
   }
 
-  async getRecentShadowEvaluations(limit = 250): Promise<ShadowEvaluationRow[]> {
+  async getRecentShadowEvaluations(limit = 250, userId = 1): Promise<ShadowEvaluationRow[]> {
     await this.init();
     return this.db
       .select()
       .from(shadowEvaluations)
+      .where(eq(shadowEvaluations.userId, userId))
       .orderBy(desc(shadowEvaluations.entryTime), desc(shadowEvaluations.id))
       .limit(limit)
       .all();
   }
 
-  async getResolvedShadowEvaluations(limit = 200): Promise<ShadowEvaluationRow[]> {
+  async getResolvedShadowEvaluations(limit = 200, userId = 1): Promise<ShadowEvaluationRow[]> {
     await this.init();
     return this.db
       .select()
       .from(shadowEvaluations)
-      .where(sql`${shadowEvaluations.tradeId} is not null and ${shadowEvaluations.outcome} is not null and ${shadowEvaluations.resolvedAt} is not null`)
+      .where(sql`${shadowEvaluations.userId} = ${userId} and ${shadowEvaluations.tradeId} is not null and ${shadowEvaluations.outcome} is not null and ${shadowEvaluations.resolvedAt} is not null`)
       .orderBy(desc(shadowEvaluations.resolvedAt), desc(shadowEvaluations.id))
       .limit(limit)
       .all();
   }
 
-  async createShadowEvaluation(evaluation: InsertShadowEvaluation): Promise<ShadowEvaluationRow> {
+  async createShadowEvaluation(evaluation: InsertShadowEvaluation, userId = 1): Promise<ShadowEvaluationRow> {
     await this.init();
     return this.db
       .insert(shadowEvaluations)
       .values({
+        userId,
         tradeId: evaluation.tradeId ?? null,
         symbol: evaluation.symbol,
         strategy: evaluation.strategy,
@@ -564,12 +709,13 @@ export class DbStorage implements IStorage {
   async updateShadowEvaluation(
     id: number,
     updates: Partial<ShadowEvaluationRow>,
+    userId = 1,
   ): Promise<ShadowEvaluationRow | undefined> {
     await this.init();
     const existing = this.db
       .select()
       .from(shadowEvaluations)
-      .where(eq(shadowEvaluations.id, id))
+      .where(sql`${shadowEvaluations.id} = ${id} and ${shadowEvaluations.userId} = ${userId}`)
       .limit(1)
       .get();
     if (!existing) return undefined;
@@ -578,7 +724,7 @@ export class DbStorage implements IStorage {
     return this.db
       .update(shadowEvaluations)
       .set(data)
-      .where(eq(shadowEvaluations.id, id))
+      .where(sql`${shadowEvaluations.id} = ${id} and ${shadowEvaluations.userId} = ${userId}`)
       .returning()
       .get();
   }
@@ -586,6 +732,7 @@ export class DbStorage implements IStorage {
   async resolveShadowEvaluationsForTrade(
     tradeId: number,
     resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
+    userId = 1,
   ): Promise<number> {
     await this.init();
     const result = this.db
@@ -595,17 +742,17 @@ export class DbStorage implements IStorage {
         pnl: resolution.pnl,
         resolvedAt: resolution.resolvedAt,
       })
-      .where(eq(shadowEvaluations.tradeId, tradeId))
+      .where(sql`${shadowEvaluations.tradeId} = ${tradeId} and ${shadowEvaluations.userId} = ${userId}`)
       .run();
     return result.changes ?? 0;
   }
 
-  async getMlRuntimeConfig(): Promise<MlRuntimeConfigRow> {
+  async getMlRuntimeConfig(userId = 1): Promise<MlRuntimeConfigRow> {
     await this.init();
     const row = this.db
       .select()
       .from(mlRuntimeConfig)
-      .where(eq(mlRuntimeConfig.id, 1))
+      .where(eq(mlRuntimeConfig.userId, userId))
       .limit(1)
       .get();
     if (row) return row;
@@ -613,7 +760,7 @@ export class DbStorage implements IStorage {
     return this.db
       .insert(mlRuntimeConfig)
       .values({
-        id: 1,
+        userId,
         liveModel: "heuristic-v1",
         shadowModel: "logistic-v1",
         shadowModeEnabled: 1,
@@ -624,39 +771,36 @@ export class DbStorage implements IStorage {
       .get();
   }
 
-  async saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>): Promise<MlRuntimeConfigRow> {
+  async saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>, userId = 1): Promise<MlRuntimeConfigRow> {
     await this.init();
-    const current = await this.getMlRuntimeConfig();
+    const current = await this.getMlRuntimeConfig(userId);
     const merged = {
       ...current,
       ...config,
-      id: 1,
+      userId,
       updatedAt: config.updatedAt ?? new Date().toISOString(),
     };
     return this.db
-      .insert(mlRuntimeConfig)
-      .values(merged)
-      .onConflictDoUpdate({
-        target: mlRuntimeConfig.id,
-        set: {
-          liveModel: merged.liveModel,
-          shadowModel: merged.shadowModel,
-          shadowModeEnabled: merged.shadowModeEnabled,
-          promotedAt: merged.promotedAt,
-          updatedAt: merged.updatedAt,
-        },
+      .update(mlRuntimeConfig)
+      .set({
+        liveModel: merged.liveModel,
+        shadowModel: merged.shadowModel,
+        shadowModeEnabled: merged.shadowModeEnabled,
+        promotedAt: merged.promotedAt,
+        updatedAt: merged.updatedAt,
       })
+      .where(eq(mlRuntimeConfig.userId, userId))
       .returning()
-      .get();
+      .get() ?? current;
   }
 
-  async getCircuitBreakerState(date: string): Promise<CircuitBreakerStateRow | null> {
+  async getCircuitBreakerState(date: string, userId = 1): Promise<CircuitBreakerStateRow | null> {
     await this.init();
     return (
       this.db
         .select()
         .from(circuitBreakerState)
-        .where(eq(circuitBreakerState.date, date))
+        .where(sql`${circuitBreakerState.date} = ${date} and ${circuitBreakerState.userId} = ${userId}`)
         .orderBy(desc(circuitBreakerState.updatedAt), desc(circuitBreakerState.id))
         .limit(1)
         .get() ?? null
@@ -665,9 +809,10 @@ export class DbStorage implements IStorage {
 
   async upsertCircuitBreakerState(
     state: Partial<InsertCircuitBreakerState> & { date: string },
+    userId = 1,
   ): Promise<CircuitBreakerStateRow> {
     await this.init();
-    const existing = await this.getCircuitBreakerState(state.date);
+    const existing = await this.getCircuitBreakerState(state.date, userId);
     if (existing) {
       const merged = {
         ...existing,
@@ -678,7 +823,7 @@ export class DbStorage implements IStorage {
       return this.db
         .update(circuitBreakerState)
         .set(data)
-        .where(eq(circuitBreakerState.id, id))
+        .where(sql`${circuitBreakerState.id} = ${id} and ${circuitBreakerState.userId} = ${userId}`)
         .returning()
         .get();
     }
@@ -686,6 +831,7 @@ export class DbStorage implements IStorage {
     return this.db
       .insert(circuitBreakerState)
       .values({
+        userId,
         date: state.date,
         status: state.status ?? "active",
         tripReason: state.tripReason ?? null,
@@ -703,23 +849,23 @@ export class DbStorage implements IStorage {
       .get();
   }
 
-  async incrementCircuitBreakerBlockedTrades(date: string): Promise<CircuitBreakerStateRow> {
+  async incrementCircuitBreakerBlockedTrades(date: string, userId = 1): Promise<CircuitBreakerStateRow> {
     await this.init();
-    const existing = await this.getCircuitBreakerState(date);
+    const existing = await this.getCircuitBreakerState(date, userId);
     return this.upsertCircuitBreakerState({
       date,
       status: existing?.status ?? "active",
       tradesBlockedToday: (existing?.tradesBlockedToday ?? 0) + 1,
-    });
+    }, userId);
   }
 
-  async markDeferredLiquidation(symbol: string, reason: string): Promise<DeferredLiquidationRow> {
+  async markDeferredLiquidation(symbol: string, reason: string, userId = 1): Promise<DeferredLiquidationRow> {
     await this.init();
     const now = new Date().toISOString();
     const existing = this.db
       .select()
       .from(deferredLiquidations)
-      .where(eq(deferredLiquidations.symbol, symbol))
+      .where(sql`${deferredLiquidations.symbol} = ${symbol} and ${deferredLiquidations.userId} = ${userId}`)
       .limit(1)
       .get();
     if (existing) {
@@ -729,7 +875,7 @@ export class DbStorage implements IStorage {
           reason,
           updatedAt: now,
         })
-        .where(eq(deferredLiquidations.id, existing.id))
+        .where(sql`${deferredLiquidations.id} = ${existing.id} and ${deferredLiquidations.userId} = ${userId}`)
         .returning()
         .get();
     }
@@ -737,6 +883,7 @@ export class DbStorage implements IStorage {
     return this.db
       .insert(deferredLiquidations)
       .values({
+        userId,
         symbol,
         reason,
         requestedAt: now,
@@ -746,27 +893,30 @@ export class DbStorage implements IStorage {
       .get();
   }
 
-  async getDeferredLiquidations(): Promise<DeferredLiquidationRow[]> {
+  async getDeferredLiquidations(userId = 1): Promise<DeferredLiquidationRow[]> {
     await this.init();
     return this.db
       .select()
       .from(deferredLiquidations)
+      .where(eq(deferredLiquidations.userId, userId))
       .orderBy(asc(deferredLiquidations.requestedAt), asc(deferredLiquidations.id))
       .all();
   }
 
-  async clearDeferredLiquidation(symbol: string): Promise<void> {
+  async clearDeferredLiquidation(symbol: string, userId = 1): Promise<void> {
     await this.init();
-    this.db.delete(deferredLiquidations).where(eq(deferredLiquidations.symbol, symbol)).run();
+    this.db.delete(deferredLiquidations).where(sql`${deferredLiquidations.symbol} = ${symbol} and ${deferredLiquidations.userId} = ${userId}`).run();
   }
 
   async logWeightRecommendationAction(
     entry: InsertWeightRecommendationLog,
+    userId = 1,
   ): Promise<WeightRecommendationLogRow> {
     await this.init();
     return this.db
       .insert(weightRecommendationLog)
       .values({
+        userId,
         generatedAt: entry.generatedAt,
         strategy: entry.strategy,
         regime: entry.regime,
@@ -782,11 +932,12 @@ export class DbStorage implements IStorage {
       .get();
   }
 
-  async getWeightRecommendationLogSince(sinceIso: string): Promise<WeightRecommendationLogRow[]> {
+  async getWeightRecommendationLogSince(sinceIso: string, userId = 1): Promise<WeightRecommendationLogRow[]> {
     await this.init();
     const rows = this.db
       .select()
       .from(weightRecommendationLog)
+      .where(eq(weightRecommendationLog.userId, userId))
       .orderBy(desc(weightRecommendationLog.actionAt), desc(weightRecommendationLog.generatedAt), desc(weightRecommendationLog.id))
       .all();
     const sinceMs = new Date(sinceIso).getTime();

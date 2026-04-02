@@ -8,7 +8,6 @@ import type {
   InsertSignal,
   Portfolio,
   InsertPortfolio,
-  AlpacaCredentialsRow,
   NewsSentiment,
   InsertNewsSentiment,
   ExternalApiKeysRow,
@@ -23,6 +22,10 @@ import type {
   DeferredLiquidationRow,
   WeightRecommendationLogRow,
   InsertWeightRecommendationLog,
+  UserRow,
+  InsertUser,
+  SessionRow,
+  InsertSession,
 } from "@shared/schema";
 import type { IStorage } from "./storage-types";
 import { DbStorage } from "./db-storage";
@@ -31,41 +34,49 @@ import { torontoDateKeyFromIso } from "@shared/toronto-time";
 export type { IStorage } from "./storage-types";
 
 export class MemStorage implements IStorage {
+  private users: Map<number, UserRow> = new Map();
+  private userId = 1;
+  private sessions: Map<string, SessionRow> = new Map();
   private trades: Map<number, Trade> = new Map();
   private tradeId = 1;
-  private agentReward: AgentReward | undefined;
+  private agentRewards: Map<number, AgentReward> = new Map();
   private signals: Map<number, Signal> = new Map();
   private signalId = 1;
-  private portfolioState: Portfolio;
-  private equityCurve: { timestamp: string; value: number }[] = [];
-  private alpacaCreds: AlpacaCredentialsRow | undefined;
-  private latestMlModel: MlModelRow | undefined;
+  private portfolioByUser: Map<number, Portfolio> = new Map();
+  private equityCurveByUser: Map<number, { timestamp: string; value: number }[]> = new Map();
+  private latestMlModelByUser: Map<number, MlModelRow> = new Map();
   private shadowEvaluations: Map<number, ShadowEvaluationRow> = new Map();
   private shadowEvaluationId = 1;
-  private mlRuntimeConfig: MlRuntimeConfigRow = {
-    id: 1,
-    liveModel: "heuristic-v1",
-    shadowModel: "logistic-v1",
-    shadowModeEnabled: 1,
-    promotedAt: null,
-    updatedAt: new Date().toISOString(),
-  };
+  private mlRuntimeConfigByUser: Map<number, MlRuntimeConfigRow> = new Map();
   private circuitBreakerByDate: Map<string, CircuitBreakerStateRow> = new Map();
   private deferredLiquidations: Map<string, DeferredLiquidationRow> = new Map();
   private weightRecommendationLog: WeightRecommendationLogRow[] = [];
 
   constructor() {
     const now = new Date().toISOString();
-    this.portfolioState = {
+    this.users.set(1, {
       id: 1,
+      username: "legacy",
+      passwordHash: "disabled",
+      alpacaKeyId: process.env.APCA_API_KEY_ID?.trim() || "legacy-key",
+      alpacaSecretKey: process.env.APCA_API_SECRET_KEY?.trim() || "legacy-secret",
+      alpacaPaper: true,
+      isActive: false,
+      createdAt: now,
+      lastLoginAt: null,
+    });
+    this.portfolioByUser.set(1, {
+      id: 1,
+      userId: 1,
       cash: 25000,
       totalValue: 25000,
       dailyPnl: 0,
       totalPnl: 0,
       updatedAt: now,
-    };
-    this.agentReward = {
+    });
+    this.agentRewards.set(1, {
       id: 1,
+      userId: 1,
       totalReward: 0,
       winRate: 0,
       totalTrades: 0,
@@ -78,35 +89,125 @@ export class MemStorage implements IStorage {
         options: 0.25,
       }),
       updatedAt: now,
-    };
-    this.equityCurve.push({ timestamp: now, value: 25000 });
+    });
+    this.equityCurveByUser.set(1, [{ timestamp: now, value: 25000 }]);
+    this.mlRuntimeConfigByUser.set(1, {
+      id: 1,
+      userId: 1,
+      liveModel: "heuristic-v1",
+      shadowModel: "logistic-v1",
+      shadowModeEnabled: 1,
+      promotedAt: null,
+      updatedAt: now,
+    });
   }
 
-  async getTrades(): Promise<Trade[]> {
-    return Array.from(this.trades.values()).sort(
+  async getUserById(userId: number): Promise<UserRow | undefined> {
+    return this.users.get(userId);
+  }
+
+  async getUserByUsername(username: string): Promise<UserRow | undefined> {
+    return Array.from(this.users.values()).find((user) => user.username === username);
+  }
+
+  async getAllUsers(): Promise<UserRow[]> {
+    return Array.from(this.users.values()).sort((a, b) => a.id - b.id);
+  }
+
+  async getActiveUsers(): Promise<UserRow[]> {
+    return Array.from(this.users.values()).filter((user) => user.isActive);
+  }
+
+  async createUser(user: InsertUser): Promise<UserRow> {
+    const id = this.userId++;
+    const row: UserRow = {
+      ...user,
+      id,
+      alpacaPaper: user.alpacaPaper ?? true,
+      isActive: user.isActive ?? true,
+      lastLoginAt: user.lastLoginAt ?? null,
+    };
+    this.users.set(id, row);
+    return row;
+  }
+
+  async updateUser(id: number, updates: Partial<UserRow>): Promise<UserRow | undefined> {
+    const existing = this.users.get(id);
+    if (!existing) return undefined;
+    const next: UserRow = {
+      ...existing,
+      ...updates,
+      alpacaPaper: updates.alpacaPaper ?? existing.alpacaPaper,
+      isActive: updates.isActive ?? existing.isActive,
+      lastLoginAt: updates.lastLoginAt ?? existing.lastLoginAt,
+    };
+    this.users.set(id, next);
+    return next;
+  }
+
+  async touchUserLastLogin(userId: number, timestamp: string): Promise<void> {
+    const existing = this.users.get(userId);
+    if (!existing) return;
+    this.users.set(userId, { ...existing, lastLoginAt: timestamp });
+  }
+
+  async createSession(session: InsertSession): Promise<SessionRow> {
+    const row: SessionRow = { ...session, ipAddress: session.ipAddress ?? null };
+    this.sessions.set(row.id, row);
+    return row;
+  }
+
+  async getSession(sessionId: string): Promise<SessionRow | undefined> {
+    return this.sessions.get(sessionId);
+  }
+
+  async updateSession(sessionId: string, updates: Partial<SessionRow>): Promise<SessionRow | undefined> {
+    const existing = this.sessions.get(sessionId);
+    if (!existing) return undefined;
+    const next = { ...existing, ...updates };
+    this.sessions.set(sessionId, next);
+    return next;
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    this.sessions.delete(sessionId);
+  }
+
+  async deleteExpiredSessions(nowIso: string): Promise<void> {
+    const nowMs = new Date(nowIso).getTime();
+    for (const [id, session] of Array.from(this.sessions.entries())) {
+      if (new Date(session.expiresAt).getTime() <= nowMs) {
+        this.sessions.delete(id);
+      }
+    }
+  }
+
+  async getTrades(userId = 1): Promise<Trade[]> {
+    return Array.from(this.trades.values()).filter((trade) => trade.userId === userId).sort(
       (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
     );
   }
 
-  async getTradesForTorontoDay(dayYmd: string): Promise<Trade[]> {
-    return (await this.getTrades()).filter(
+  async getTradesForTorontoDay(dayYmd: string, userId = 1): Promise<Trade[]> {
+    return (await this.getTrades(userId)).filter(
       (t) => torontoDateKeyFromIso(t.timestamp) === dayYmd,
     );
   }
 
-  async getOpenTrades(): Promise<Trade[]> {
-    return Array.from(this.trades.values()).filter((t) => t.status === "open");
+  async getOpenTrades(userId = 1): Promise<Trade[]> {
+    return Array.from(this.trades.values()).filter((t) => t.userId === userId && t.status === "open");
   }
 
-  async getClosedTrades(): Promise<Trade[]> {
-    return Array.from(this.trades.values()).filter((t) => t.status === "closed");
+  async getClosedTrades(userId = 1): Promise<Trade[]> {
+    return Array.from(this.trades.values()).filter((t) => t.userId === userId && t.status === "closed");
   }
 
-  async createTrade(trade: InsertTrade): Promise<Trade> {
+  async createTrade(trade: InsertTrade, userId = 1): Promise<Trade> {
     const id = this.tradeId++;
     const newTrade: Trade = {
       ...trade,
       id,
+      userId,
       exitPrice: trade.exitPrice ?? null,
       pnl: trade.pnl ?? null,
       closedAt: trade.closedAt ?? null,
@@ -123,45 +224,64 @@ export class MemStorage implements IStorage {
     return newTrade;
   }
 
-  async updateTrade(id: number, updates: Partial<Trade>): Promise<Trade | undefined> {
+  async updateTrade(id: number, updates: Partial<Trade>, userId = 1): Promise<Trade | undefined> {
     const trade = this.trades.get(id);
-    if (!trade) return undefined;
+    if (!trade || trade.userId !== userId) return undefined;
     const updated = { ...trade, ...updates };
     this.trades.set(id, updated);
     return updated;
   }
 
-  async getAgentReward(): Promise<AgentReward | undefined> {
-    return this.agentReward;
+  async getAgentReward(userId = 1): Promise<AgentReward | undefined> {
+    return this.agentRewards.get(userId);
   }
 
-  async updateAgentReward(reward: Partial<InsertAgentReward>): Promise<AgentReward> {
-    this.agentReward = {
-      ...this.agentReward!,
+  async updateAgentReward(reward: Partial<InsertAgentReward>, userId = 1): Promise<AgentReward> {
+    const current = this.agentRewards.get(userId) ?? {
+      id: this.agentRewards.size + 1,
+      userId,
+      totalReward: 0,
+      winRate: 0,
+      totalTrades: 0,
+      wins: 0,
+      losses: 0,
+      strategyWeights: JSON.stringify({
+        momentum: 0.25,
+        sentiment: 0.25,
+        mean_reversion: 0.25,
+        options: 0.25,
+      }),
+      updatedAt: new Date().toISOString(),
+    };
+    const next = {
+      ...current,
       ...reward,
       updatedAt: new Date().toISOString(),
     };
-    return this.agentReward;
+    this.agentRewards.set(userId, next);
+    return next;
   }
 
-  async getSignals(limit = 50): Promise<Signal[]> {
+  async getSignals(limit = 50, userId = 1): Promise<Signal[]> {
     return Array.from(this.signals.values())
+      .filter((signal) => signal.userId === userId)
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
       .slice(0, limit);
   }
 
-  async getSignalsForTorontoDay(dayYmd: string, limit = 500): Promise<Signal[]> {
+  async getSignalsForTorontoDay(dayYmd: string, limit = 500, userId = 1): Promise<Signal[]> {
     return Array.from(this.signals.values())
-      .filter((s) => torontoDateKeyFromIso(s.timestamp) === dayYmd)
+      .filter((s) => s.userId === userId && torontoDateKeyFromIso(s.timestamp) === dayYmd)
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
       .slice(0, limit);
   }
 
-  async createSignal(signal: InsertSignal): Promise<Signal> {
+  async createSignal(signal: InsertSignal, userId = 1): Promise<Signal> {
     const id = this.signalId++;
     const newSignal: Signal = {
       ...signal,
       id,
+      userId,
       rawDirection: signal.rawDirection ?? null,
       rawStrength: signal.rawStrength ?? null,
       status: signal.status ?? "candidate",
@@ -175,43 +295,72 @@ export class MemStorage implements IStorage {
     return newSignal;
   }
 
-  async getPortfolio(): Promise<Portfolio> {
-    return this.portfolioState;
+  async getPortfolio(userId = 1): Promise<Portfolio> {
+    const existing = this.portfolioByUser.get(userId);
+    if (existing) return existing;
+    const row: Portfolio = {
+      id: this.portfolioByUser.size + 1,
+      userId,
+      cash: 25000,
+      totalValue: 25000,
+      dailyPnl: 0,
+      totalPnl: 0,
+      updatedAt: new Date().toISOString(),
+    };
+    this.portfolioByUser.set(userId, row);
+    return row;
   }
 
-  async updatePortfolio(updates: Partial<InsertPortfolio>): Promise<Portfolio> {
-    this.portfolioState = {
-      ...this.portfolioState,
+  async updatePortfolio(updates: Partial<InsertPortfolio>, userId = 1): Promise<Portfolio> {
+    const current = await this.getPortfolio(userId);
+    const next = {
+      ...current,
       ...updates,
       updatedAt: new Date().toISOString(),
     };
-    return this.portfolioState;
+    this.portfolioByUser.set(userId, next);
+    return next;
   }
 
-  async getEquityCurve(): Promise<{ timestamp: string; value: number }[]> {
-    return this.equityCurve;
+  async getEquityCurve(userId = 1): Promise<{ timestamp: string; value: number }[]> {
+    return this.equityCurveByUser.get(userId) ?? [];
   }
 
-  async addEquityPoint(point: { timestamp: string; value: number }): Promise<void> {
-    this.equityCurve.push(point);
+  async addEquityPoint(point: { timestamp: string; value: number }, userId = 1): Promise<void> {
+    const existing = this.equityCurveByUser.get(userId) ?? [];
+    existing.push(point);
+    this.equityCurveByUser.set(userId, existing);
   }
 
-  async getAlpacaCredentials(): Promise<AlpacaCredentialsRow | undefined> {
-    return this.alpacaCreds;
-  }
-
-  async saveAlpacaCredentials(creds: { apiKeyId: string; apiSecretKey: string }): Promise<void> {
-    const now = new Date().toISOString();
-    this.alpacaCreds = {
+  async getAlpacaCredentials() {
+    const user = this.users.get(1);
+    if (!user) return undefined;
+    return {
       id: 1,
-      apiKeyId: creds.apiKeyId.trim(),
-      apiSecretKey: creds.apiSecretKey.trim(),
-      updatedAt: now,
+      apiKeyId: user.alpacaKeyId,
+      apiSecretKey: user.alpacaSecretKey,
+      updatedAt: user.createdAt,
     };
   }
 
+  async saveAlpacaCredentials(creds: { apiKeyId: string; apiSecretKey: string }): Promise<void> {
+    const existing = this.users.get(1);
+    if (!existing) return;
+    this.users.set(1, {
+      ...existing,
+      alpacaKeyId: creds.apiKeyId.trim(),
+      alpacaSecretKey: creds.apiSecretKey.trim(),
+    });
+  }
+
   async clearAlpacaCredentials(): Promise<void> {
-    this.alpacaCreds = undefined;
+    const existing = this.users.get(1);
+    if (!existing) return;
+    this.users.set(1, {
+      ...existing,
+      alpacaKeyId: "",
+      alpacaSecretKey: "",
+    });
   }
 
   // ============================================================
@@ -219,26 +368,31 @@ export class MemStorage implements IStorage {
   // ============================================================
   private sentimentCache = new Map<string, NewsSentiment>();
 
-  async getLatestSentiment(symbol: string): Promise<NewsSentiment | undefined> {
-    return this.sentimentCache.get(symbol);
+  async getLatestSentiment(symbol: string, userId = 1): Promise<NewsSentiment | undefined> {
+    return this.sentimentCache.get(`${userId}:${symbol}`);
   }
 
-  async saveSentiment(sentiment: InsertNewsSentiment): Promise<NewsSentiment> {
+  async saveSentiment(sentiment: InsertNewsSentiment, userId = 1): Promise<NewsSentiment> {
     const id = this.sentimentCache.size + 1;
     const result: NewsSentiment = {
       ...sentiment,
       id,
+      userId,
       articleCount: sentiment.articleCount ?? 0,
     };
-    this.sentimentCache.set(sentiment.symbol, result);
+    this.sentimentCache.set(`${userId}:${sentiment.symbol}`, result);
     return result;
   }
 
   async getSentimentHistory(
-    _symbol: string,
+    symbol: string,
     _limit?: number
+    ,
+    userId = 1
   ): Promise<NewsSentiment[]> {
-    return Array.from(this.sentimentCache.values()).sort(
+    return Array.from(this.sentimentCache.values())
+      .filter((row) => row.userId === userId && row.symbol === symbol)
+      .sort(
       (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
     );
   }
@@ -265,19 +419,22 @@ export class MemStorage implements IStorage {
     this.externalKeys = undefined;
   }
 
-  async getLatestMlModel(): Promise<MlModelRow | undefined> {
-    return this.latestMlModel;
+  async getLatestMlModel(userId = 1): Promise<MlModelRow | undefined> {
+    return this.latestMlModelByUser.get(userId);
   }
 
-  async getMlModel(version: string): Promise<MlModelRow | undefined> {
-    if (this.latestMlModel?.version === version) return this.latestMlModel;
+  async getMlModel(version: string, userId = 1): Promise<MlModelRow | undefined> {
+    const row = this.latestMlModelByUser.get(userId);
+    if (row?.version === version) return row;
     return undefined;
   }
 
-  async saveMlModel(model: InsertMlModel): Promise<MlModelRow> {
-    const nextId = (this.latestMlModel?.id ?? 0) + 1;
+  async saveMlModel(model: InsertMlModel, userId = 1): Promise<MlModelRow> {
+    const current = this.latestMlModelByUser.get(userId);
+    const nextId = (current?.id ?? 0) + 1;
     const row: MlModelRow = {
       id: nextId,
+      userId,
       version: model.version,
       modelType: model.modelType,
       featureNamesJson: model.featureNamesJson,
@@ -295,27 +452,35 @@ export class MemStorage implements IStorage {
       reportJson: model.reportJson ?? null,
       trainedAt: model.trainedAt,
     };
-    this.latestMlModel = row;
+    this.latestMlModelByUser.set(userId, row);
     return row;
   }
 
-  async getRecentShadowEvaluations(limit = 250): Promise<ShadowEvaluationRow[]> {
+  async getRecentShadowEvaluations(limit = 250, userId = 1): Promise<ShadowEvaluationRow[]> {
     return Array.from(this.shadowEvaluations.values())
+      .filter((row) => row.userId === userId)
       .sort((a, b) => new Date(b.entryTime).getTime() - new Date(a.entryTime).getTime())
       .slice(0, limit);
   }
 
-  async getResolvedShadowEvaluations(limit = 200): Promise<ShadowEvaluationRow[]> {
+  async getResolvedShadowEvaluations(limit = 200, userId = 1): Promise<ShadowEvaluationRow[]> {
     return Array.from(this.shadowEvaluations.values())
-      .filter((row) => row.tradeId != null && row.outcome != null && row.resolvedAt != null)
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          row.tradeId != null &&
+          row.outcome != null &&
+          row.resolvedAt != null,
+      )
       .sort((a, b) => new Date(b.resolvedAt ?? b.entryTime).getTime() - new Date(a.resolvedAt ?? a.entryTime).getTime())
       .slice(0, limit);
   }
 
-  async createShadowEvaluation(evaluation: InsertShadowEvaluation): Promise<ShadowEvaluationRow> {
+  async createShadowEvaluation(evaluation: InsertShadowEvaluation, userId = 1): Promise<ShadowEvaluationRow> {
     const id = this.shadowEvaluationId++;
     const row: ShadowEvaluationRow = {
       id,
+      userId,
       tradeId: evaluation.tradeId ?? null,
       symbol: evaluation.symbol,
       strategy: evaluation.strategy,
@@ -341,9 +506,10 @@ export class MemStorage implements IStorage {
   async updateShadowEvaluation(
     id: number,
     updates: Partial<ShadowEvaluationRow>,
+    userId = 1,
   ): Promise<ShadowEvaluationRow | undefined> {
     const existing = this.shadowEvaluations.get(id);
-    if (!existing) return undefined;
+    if (!existing || existing.userId !== userId) return undefined;
     const updated = { ...existing, ...updates };
     this.shadowEvaluations.set(id, updated);
     return updated;
@@ -352,10 +518,11 @@ export class MemStorage implements IStorage {
   async resolveShadowEvaluationsForTrade(
     tradeId: number,
     resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
+    userId = 1,
   ): Promise<number> {
     let resolvedCount = 0;
     for (const [id, row] of Array.from(this.shadowEvaluations.entries())) {
-      if (row.tradeId !== tradeId) continue;
+      if (row.userId !== userId || row.tradeId !== tradeId) continue;
       this.shadowEvaluations.set(id, {
         ...row,
         outcome: resolution.outcome,
@@ -367,35 +534,53 @@ export class MemStorage implements IStorage {
     return resolvedCount;
   }
 
-  async getMlRuntimeConfig(): Promise<MlRuntimeConfigRow> {
-    return this.mlRuntimeConfig;
+  async getMlRuntimeConfig(userId = 1): Promise<MlRuntimeConfigRow> {
+    const existing = this.mlRuntimeConfigByUser.get(userId);
+    if (existing) return existing;
+    const row: MlRuntimeConfigRow = {
+      id: this.mlRuntimeConfigByUser.size + 1,
+      userId,
+      liveModel: "heuristic-v1",
+      shadowModel: "logistic-v1",
+      shadowModeEnabled: 1,
+      promotedAt: null,
+      updatedAt: new Date().toISOString(),
+    };
+    this.mlRuntimeConfigByUser.set(userId, row);
+    return row;
   }
 
-  async saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>): Promise<MlRuntimeConfigRow> {
-    this.mlRuntimeConfig = {
-      ...this.mlRuntimeConfig,
+  async saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>, userId = 1): Promise<MlRuntimeConfigRow> {
+    const current = await this.getMlRuntimeConfig(userId);
+    const next = {
+      ...current,
       ...config,
-      id: 1,
-      liveModel: config.liveModel ?? this.mlRuntimeConfig.liveModel,
-      shadowModel: config.shadowModel ?? this.mlRuntimeConfig.shadowModel,
-      shadowModeEnabled: config.shadowModeEnabled ?? this.mlRuntimeConfig.shadowModeEnabled,
-      promotedAt: config.promotedAt ?? this.mlRuntimeConfig.promotedAt,
+      id: current.id,
+      userId,
+      liveModel: config.liveModel ?? current.liveModel,
+      shadowModel: config.shadowModel ?? current.shadowModel,
+      shadowModeEnabled: config.shadowModeEnabled ?? current.shadowModeEnabled,
+      promotedAt: config.promotedAt ?? current.promotedAt,
       updatedAt: config.updatedAt ?? new Date().toISOString(),
     };
-    return this.mlRuntimeConfig;
+    this.mlRuntimeConfigByUser.set(userId, next);
+    return next;
   }
 
-  async getCircuitBreakerState(date: string): Promise<CircuitBreakerStateRow | null> {
-    return this.circuitBreakerByDate.get(date) ?? null;
+  async getCircuitBreakerState(date: string, userId = 1): Promise<CircuitBreakerStateRow | null> {
+    return this.circuitBreakerByDate.get(`${userId}:${date}`) ?? null;
   }
 
   async upsertCircuitBreakerState(
     state: Partial<InsertCircuitBreakerState> & { date: string },
+    userId = 1,
   ): Promise<CircuitBreakerStateRow> {
-    const existing = this.circuitBreakerByDate.get(state.date);
+    const key = `${userId}:${state.date}`;
+    const existing = this.circuitBreakerByDate.get(key);
     const nextId = existing?.id ?? this.circuitBreakerByDate.size + 1;
     const row: CircuitBreakerStateRow = {
       id: nextId,
+      userId,
       date: state.date,
       status: state.status ?? existing?.status ?? "active",
       tripReason: state.tripReason ?? existing?.tripReason ?? null,
@@ -409,48 +594,54 @@ export class MemStorage implements IStorage {
       tradesBlockedToday: state.tradesBlockedToday ?? existing?.tradesBlockedToday ?? 0,
       updatedAt: state.updatedAt ?? new Date().toISOString(),
     };
-    this.circuitBreakerByDate.set(state.date, row);
+    this.circuitBreakerByDate.set(key, row);
     return row;
   }
 
-  async incrementCircuitBreakerBlockedTrades(date: string): Promise<CircuitBreakerStateRow> {
-    const existing = await this.getCircuitBreakerState(date);
+  async incrementCircuitBreakerBlockedTrades(date: string, userId = 1): Promise<CircuitBreakerStateRow> {
+    const existing = await this.getCircuitBreakerState(date, userId);
     return this.upsertCircuitBreakerState({
       date,
       status: existing?.status ?? "active",
       tradesBlockedToday: (existing?.tradesBlockedToday ?? 0) + 1,
-    });
+    }, userId);
   }
 
-  async markDeferredLiquidation(symbol: string, reason: string): Promise<DeferredLiquidationRow> {
-    const existing = this.deferredLiquidations.get(symbol);
+  async markDeferredLiquidation(symbol: string, reason: string, userId = 1): Promise<DeferredLiquidationRow> {
+    const key = `${userId}:${symbol}`;
+    const existing = this.deferredLiquidations.get(key);
     const now = new Date().toISOString();
     const row: DeferredLiquidationRow = {
       id: existing?.id ?? this.deferredLiquidations.size + 1,
+      userId,
       symbol,
       reason,
       requestedAt: existing?.requestedAt ?? now,
       updatedAt: now,
     };
-    this.deferredLiquidations.set(symbol, row);
+    this.deferredLiquidations.set(key, row);
     return row;
   }
 
-  async getDeferredLiquidations(): Promise<DeferredLiquidationRow[]> {
-    return Array.from(this.deferredLiquidations.values()).sort(
+  async getDeferredLiquidations(userId = 1): Promise<DeferredLiquidationRow[]> {
+    return Array.from(this.deferredLiquidations.values())
+      .filter((row) => row.userId === userId)
+      .sort(
       (a, b) => new Date(a.requestedAt).getTime() - new Date(b.requestedAt).getTime(),
     );
   }
 
-  async clearDeferredLiquidation(symbol: string): Promise<void> {
-    this.deferredLiquidations.delete(symbol);
+  async clearDeferredLiquidation(symbol: string, userId = 1): Promise<void> {
+    this.deferredLiquidations.delete(`${userId}:${symbol}`);
   }
 
   async logWeightRecommendationAction(
     entry: InsertWeightRecommendationLog,
+    userId = 1,
   ): Promise<WeightRecommendationLogRow> {
     const row: WeightRecommendationLogRow = {
       id: this.weightRecommendationLog.length + 1,
+      userId,
       generatedAt: entry.generatedAt,
       strategy: entry.strategy,
       regime: entry.regime,
@@ -466,10 +657,11 @@ export class MemStorage implements IStorage {
     return row;
   }
 
-  async getWeightRecommendationLogSince(sinceIso: string): Promise<WeightRecommendationLogRow[]> {
+  async getWeightRecommendationLogSince(sinceIso: string, userId = 1): Promise<WeightRecommendationLogRow[]> {
     const sinceMs = new Date(sinceIso).getTime();
     return this.weightRecommendationLog
       .filter((row) => {
+        if (row.userId !== userId) return false;
         const rowMs = new Date(row.actionAt ?? row.generatedAt).getTime();
         return Number.isFinite(rowMs) && rowMs >= sinceMs;
       })

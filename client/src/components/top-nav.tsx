@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
 import { useLocation } from "wouter";
 import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+import { useAuth } from "@/lib/auth";
 
 type TopNavItem = {
   href: string;
@@ -20,6 +22,7 @@ export function TopNav(props: {
   children?: ReactNode;
 }) {
   const [location] = useLocation();
+  const { user, logout } = useAuth();
 
   return (
     <header className="sticky top-0 z-50 border-b border-border/50 bg-background/95 backdrop-blur-sm">
@@ -74,7 +77,26 @@ export function TopNav(props: {
           </nav>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">{props.children}</div>
+        <div className="flex flex-wrap items-center gap-2">
+          {user ? (
+            <>
+              <div className="rounded-md border border-border/70 bg-card/80 px-3 py-1.5 text-xs text-muted-foreground">
+                {user.username}
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => {
+                  void logout();
+                }}
+              >
+                Logout
+              </Button>
+            </>
+          ) : null}
+          {props.children}
+        </div>
       </div>
     </header>
   );

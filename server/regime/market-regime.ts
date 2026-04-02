@@ -37,6 +37,16 @@ const HIGH_VOL_THRESHOLD = clampFloat(
 const LOW_VOL_THRESHOLD = Math.max(0.003, HIGH_VOL_THRESHOLD * 0.55);
 const TRENDING_ADX_THRESHOLD = 25;
 const RANGING_ADX_THRESHOLD = 18;
+const OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH = clampFloat(
+  process.env.OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH,
+  0.75,
+  0.3,
+  1,
+);
+const BLOCK_MEAN_REVERSION_IN_UNCERTAIN = (() => {
+  const raw = (process.env.BLOCK_MEAN_REVERSION_IN_UNCERTAIN ?? "true").trim().toLowerCase();
+  return raw !== "false" && raw !== "0" && raw !== "no";
+})();
 
 function clampFloat(
   raw: string | undefined,
@@ -295,9 +305,17 @@ export function getRegimePositionSizeMultiplier(
 export function assessStrategyCompatibility(
   strategy: string,
   regime: MarketRegimeSnapshot | null | undefined,
+  signalStrength = 0,
 ): StrategyCompatibility {
   if (!regime) {
     return { allowed: true, reason: null };
+  }
+
+  if (BLOCK_MEAN_REVERSION_IN_UNCERTAIN && strategy === "mean_reversion" && regime.regime === "uncertain") {
+    return {
+      allowed: false,
+      reason: "Mean reversion blocked in uncertain regime",
+    };
   }
 
   if (strategy === "mean_reversion" && (regime.regime === "trending" || regime.volatility === "high")) {
@@ -314,7 +332,12 @@ export function assessStrategyCompatibility(
     };
   }
 
-  if (strategy === "options" && regime.regime === "uncertain" && regime.confidence < 0.5) {
+  if (
+    strategy === "options" &&
+    regime.regime === "uncertain" &&
+    regime.confidence < 0.5 &&
+    signalStrength < OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH
+  ) {
     return {
       allowed: false,
       reason: "Options entries paused while regime confidence is low",
