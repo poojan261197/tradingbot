@@ -15,11 +15,23 @@ async function prompt(label: string, mask = false): Promise<string> {
 async function main() {
   await initStorage();
 
-  const username = await prompt("Username: ");
-  const password = await prompt("Password: ", true);
-  const alpacaKeyId = await prompt("Alpaca key ID: ");
-  const alpacaSecretKey = await prompt("Alpaca secret: ", true);
-  const paperRaw = await prompt("Paper account? (y/n): ");
+  const argv = process.argv.slice(2);
+  let username: string;
+  let password: string;
+  let alpacaKeyId: string;
+  let alpacaSecretKey: string;
+  let paperRaw: string;
+
+  if (argv.length >= 4) {
+    [username, password, alpacaKeyId, alpacaSecretKey] = argv;
+    paperRaw = argv[4] ?? "y";
+  } else {
+    username = await prompt("Username: ");
+    password = await prompt("Password: ", true);
+    alpacaKeyId = await prompt("Alpaca key ID: ");
+    alpacaSecretKey = await prompt("Alpaca secret: ", true);
+    paperRaw = await prompt("Paper account? (y/n): ");
+  }
 
   if (!username || !password || !alpacaKeyId || !alpacaSecretKey) {
     throw new Error("All fields are required");
@@ -39,6 +51,12 @@ async function main() {
     isActive: true,
     createdAt: new Date().toISOString(),
     lastLoginAt: null,
+  });
+
+  // Trading engine + WS read legacy `alpaca_credentials` (or env), not the user row.
+  await storage.saveAlpacaCredentials({
+    apiKeyId: alpacaKeyId,
+    apiSecretKey: alpacaSecretKey,
   });
 
   console.log(`User created: ${user.username} (id=${user.id})`);
