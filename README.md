@@ -1,6 +1,6 @@
-# TradeBot AI - Autonomous Trading Agent
+# TradeBot AI - Autonomous Trading Workspace
 
-A real-time autonomous trading agent that connects to Alpaca Paper Trading and executes trades using multiple strategies. Built with Express, React, Vite, Tailwind, and SQLite for local persistence.
+A real-time paper-trading workspace built on Alpaca, with multi-strategy execution, risk controls, analytics, and an authenticated operator dashboard. Built with Express, React, Vite, Tailwind, and SQLite.
 
 ---
 
@@ -10,16 +10,42 @@ A real-time autonomous trading agent that connects to Alpaca Paper Trading and e
 2. Clone this repo.
 3. Run `npm install`.
 4. Copy `.env.example` to `.env`.
-5. Set your required env vars, especially Alpaca keys and `FINNHUB_API_KEY` if you want real news sentiment.
+5. Set your required env vars, especially `FINNHUB_API_KEY` if you want real news sentiment.
 6. Run `npm run db:push`.
-7. Run `npm run dev`.
-8. Open `http://127.0.0.1:5000`.
+7. Create the first login user:
 
-Alpaca keys can be set either:
-- in `.env` via `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`
-- in the dashboard Admin tab, where they are stored in local SQLite
+```bash
+npx tsx server/scripts/create-user.ts
+```
 
-If both exist, database values take priority.
+8. Run `npm run dev`.
+9. Open `http://127.0.0.1:5000`.
+10. Sign in with the username and password you created.
+
+### First-user setup
+
+`create-user.ts` will prompt for:
+- username
+- password
+- Alpaca key ID
+- Alpaca secret
+- paper account `y/n`
+
+You can also pass them as CLI args:
+
+```bash
+npx tsx server/scripts/create-user.ts <username> <password> <alpacaKeyId> <alpacaSecret> [y|n]
+```
+
+User management scripts:
+- `npx tsx server/scripts/create-user.ts`
+- `npx tsx server/scripts/list-users.ts`
+- `npx tsx server/scripts/deactivate-user.ts <username>`
+
+Important current runtime note:
+- user accounts, sessions, and many API/broker calls are user-scoped
+- however, the live trading runtime still supports only one active engine loop at a time
+- if multiple active users exist, startup currently starts the first active user and logs a warning
 
 ---
 
@@ -41,12 +67,14 @@ Copy `.env.example` to `.env` and adjust as needed.
 
 | Variable | Purpose |
 |----------|---------|
-| `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` | Alpaca paper trading credentials |
+| `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` | Legacy/global Alpaca credentials fallback |
 | `FINNHUB_API_KEY` | Finnhub news API key for real sentiment ingestion |
 | `SQLITE_PATH` | Optional SQLite file path, defaults to `data/trading-agent.db` |
 | `STORAGE=memory` | Optional in-memory mode, no persistence |
 | `PORT` | HTTP port, default `5000` |
 | `HOST` | Bind address, default `127.0.0.1` |
+
+The preferred credential path is now per-user Alpaca keys stored on the authenticated user record. The `.env` Alpaca vars remain as a fallback for older runtime paths and local development.
 
 ### Trading universe
 
@@ -85,6 +113,8 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | `ALPACA_REST_TTL_STREAMING_MS` | `60000` | REST snapshot throttle while streaming is healthy |
 | `ALPACA_OPTIONS_FEED` | `indicative` | Options market-data feed |
 | `ALPACA_DATA_API_ROOT` | Alpaca default | Override Alpaca data root if needed |
+| `ALPACA_STOCK_STREAM_MAX_SYMBOLS` | `30` | Caps the stock websocket subscription set |
+| `ALPACA_STOCK_STREAM_INCLUDE_TRADES` | `0` | Re-enable stock trade-stream subscriptions if needed |
 
 ### Regime, risk, and ML tuning
 
@@ -112,6 +142,8 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | `TRADE_MIN_EFFECTIVE_CONFIDENCE` | Final post-weight execution gate after ML/regime approval |
 | `MOMENTUM_OVERRIDE_THRESHOLD` | Lets very strong momentum signals bypass uncertain-regime blocking |
 | `OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH` | Minimum signal strength required to allow options during uncertain regime |
+| `SYMBOL_COOLDOWN_MINUTES` | Cooldown before re-entering the same underlying |
+| `BLOCK_MEAN_REVERSION_IN_UNCERTAIN` | Hard block mean reversion while regime is uncertain |
 | `ML_TRAINING_TARGET_TRADES` | Feature-rich trades needed before ML is train-ready |
 | `ML_LOGISTIC_EPOCHS` / `ML_LOGISTIC_LEARNING_RATE` / `ML_LOGISTIC_L2_PENALTY` | Logistic training knobs |
 | `WEIGHT_REDUCE_THRESHOLD` / `WEIGHT_BOOST_THRESHOLD` | Weight recommendation thresholds |
@@ -132,6 +164,9 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 
 ## Features
 
+- Username/password login with SQLite-backed server sessions
+- Per-user dashboard access and user-scoped broker/admin routes
+- CLI-managed users only; no public signup flow
 - Alpaca paper trading for stocks, crypto, and options-aware workflows
 - Multiple strategies: momentum, sentiment, mean reversion, options
 - Real news sentiment via Finnhub
@@ -141,6 +176,9 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 - Deferred liquidation sweep at next market open for after-hours option flatten cases
 - ML telemetry, feature snapshots, heuristic + logistic models, and shadow mode
 - Uncertain-regime live safeguards: heuristic fallback, exploration sampling, momentum override, and strength-aware options pause
+- Startup recovery and broker-position reattachment for recovered bot positions
+- Stale close protection so ghost dashboard positions do not keep generating bogus exits
+- Stock websocket symbol-cap protection to avoid Alpaca `405 symbol limit exceeded`
 - Logistic live runtime model card separated from historical calibration summary
 - `Execution Blocked` signal state for ML passes that still fail final broker/execution constraints
 - Exploration trades for ongoing ML data collection when logistic is live
@@ -170,6 +208,9 @@ trading-agent/
 
 | Method | Path | Description |
 |--------|------|-------------|
+| POST | `/api/auth/login` | Sign in and set the session cookie |
+| POST | `/api/auth/logout` | End the current session |
+| GET | `/api/auth/me` | Resolve the current signed-in user |
 | GET | `/api/dashboard` | Aggregated dashboard payload |
 | GET | `/api/trades` | Bot trades |
 | GET | `/api/signals` | Signal log for a Toronto calendar day |
@@ -195,7 +236,7 @@ trading-agent/
 | POST | `/api/admin/weights/dismiss` | Dismiss one recommendation |
 | POST | `/api/admin/weights/apply-all-eligible` | Apply all high-confidence recommendations |
 
-Admin routes are unauthenticated and intended only for local or otherwise trusted environments.
+Most `/api/*` routes now require an authenticated session. `/api/auth/*` routes are the main exception.
 
 ---
 
@@ -215,7 +256,10 @@ This distinction matters because `candidate` no longer implies "guaranteed to pl
 ## Troubleshooting
 
 - `Alpaca API credentials are not configured`
-  Set `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` in `.env` or save them in Admin.
+  Create a user with Alpaca credentials, or set the legacy fallback `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` in `.env`.
+
+- Login screen appears but no account works
+  Create the first user with `npx tsx server/scripts/create-user.ts`.
 
 - No real sentiment data
   Set `FINNHUB_API_KEY`. Without it, sentiment behavior is much more limited.
@@ -224,13 +268,16 @@ This distinction matters because `candidate` no longer implies "guaranteed to pl
   Another dev server is already running. Stop it before launching another `npm run dev`.
 
 - `406 connection limit exceeded` or `405 symbol limit exceeded`
-  Do not run multiple app instances with the same Alpaca credentials. This app already uses the stock + crypto stream pair.
+  Do not run multiple app instances with the same Alpaca credentials. The app now caps the stock websocket subscription set, but duplicate runtimes can still hit broker stream limits.
 
 - Lots of candidates but no trades
   Check whether the Signals tab shows `Execution Blocked` rows. Common reasons are bearish crypto in Alpaca paper long-only mode or a post-weight effective confidence below `TRADE_MIN_EFFECTIVE_CONFIDENCE`.
 
 - Strong stocks move but options/equities still do not fire
   Check uncertain-regime behavior: the engine can now use `ML_UNCERTAIN_EXPLORATION_RATE`, `MOMENTUM_OVERRIDE_THRESHOLD`, and `OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH` to keep strong moves tradable while regime confidence is low.
+
+- Broker positions show as recovered or external in the dashboard
+  `Recovered` means the broker still had a live position and the bot reattached it to tracking on reconciliation. `External` means the broker position could not be linked back to an open bot trade.
 
 - Logistic model is live but the dashboard still shows `heuristic-v1`
   The `Live Runtime Model` card shows the active filter. The `ML Calibration Summary` card is historical baseline/calibration data and may still show `heuristic-v1 baseline`.
@@ -257,6 +304,7 @@ This distinction matters because `candidate` no longer implies "guaranteed to pl
 - Not financial advice
 - `.env` and SQLite files are gitignored for safety
 - If you save secrets in SQLite via the dashboard, protect the local machine and filesystem accordingly
+- Multi-user runtime isolation is in progress; authenticated data access is in place, but the live engine loop is still single-active-user at runtime
 
 ---
 
