@@ -99,6 +99,7 @@ export class DbStorage implements IStorage {
     const pRows = this.db.select().from(portfolio).orderBy(asc(portfolio.id)).limit(1).all();
     if (pRows.length === 0) {
       this.db.insert(portfolio).values({
+        userId: 1,
         cash: 25000,
         totalValue: 25000,
         dailyPnl: 0,
@@ -106,6 +107,7 @@ export class DbStorage implements IStorage {
         updatedAt: now,
       }).run();
       this.db.insert(equityCurve).values({
+        userId: 1,
         timestamp: now,
         value: 25000,
       }).run();
@@ -114,6 +116,7 @@ export class DbStorage implements IStorage {
     const aRows = this.db.select().from(agentRewards).orderBy(asc(agentRewards.id)).limit(1).all();
     if (aRows.length === 0) {
       this.db.insert(agentRewards).values({
+        userId: 1,
         totalReward: 0,
         winRate: 0,
         totalTrades: 0,
@@ -123,6 +126,39 @@ export class DbStorage implements IStorage {
         updatedAt: now,
       }).run();
     }
+  }
+
+  /** First dashboard read for a user with no row yet (multi-user; seed only guaranteed userId 1). */
+  private ensurePortfolioRowForUser(userId: number): Portfolio {
+    const user = this.db.select().from(users).where(eq(users.id, userId)).limit(1).get();
+    if (!user) {
+      throw new Error(`portfolio: no user with id ${userId}`);
+    }
+    const now = new Date().toISOString();
+    const inserted = this.db
+      .insert(portfolio)
+      .values({
+        userId,
+        cash: 25000,
+        totalValue: 25000,
+        dailyPnl: 0,
+        totalPnl: 0,
+        updatedAt: now,
+      })
+      .returning()
+      .get();
+    if (!inserted) {
+      throw new Error("portfolio: insert failed");
+    }
+    this.db
+      .insert(equityCurve)
+      .values({
+        userId,
+        timestamp: now,
+        value: 25000,
+      })
+      .run();
+    return inserted;
   }
 
   private userEq<TColumn>(column: TColumn, userId?: number) {
@@ -421,8 +457,8 @@ export class DbStorage implements IStorage {
       .orderBy(asc(portfolio.id))
       .limit(1)
       .get();
-    if (!row) throw new Error("portfolio row missing after seed");
-    return row;
+    if (row) return row;
+    return this.ensurePortfolioRowForUser(userId);
   }
 
   async updatePortfolio(updates: Partial<InsertPortfolio>, userId = 1): Promise<Portfolio> {

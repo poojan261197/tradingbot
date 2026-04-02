@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { initStorage, storage } from "../storage";
+import { initStorage, storage } from "../storage.ts";
 
 async function main() {
   const username = process.argv[2]?.trim();

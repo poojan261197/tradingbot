@@ -1,8 +1,8 @@
 import "dotenv/config";
 import readline from "readline/promises";
 import { stdin as input, stdout as output } from "process";
-import { initStorage, storage } from "../storage";
-import { hashPassword } from "../auth/auth";
+import { initStorage, storage } from "../storage.ts";
+import { hashPassword } from "../auth/auth.ts";
 
 async function prompt(label: string, mask = false): Promise<string> {
   const rl = readline.createInterface({ input, output });
