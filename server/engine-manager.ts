@@ -1,6 +1,7 @@
 import { refreshAlpacaCredentials } from "./alpaca-client";
 import { storage } from "./storage";
 import {
+  alignCircuitBreakerTenantIfEngineIdle,
   getActiveTradingEngineUserId,
   startTradingEngine,
   stopTradingEngine,
@@ -13,6 +14,7 @@ export interface EngineStatus {
 }
 
 export async function startAllActiveUserEnginesOnBoot(): Promise<void> {
+  await alignCircuitBreakerTenantIfEngineIdle();
   const activeUsers = await storage.getActiveUsers();
   if (activeUsers.length === 0) {
     console.log("[ENGINE] No active users found. Trading engine not started.");

@@ -2451,6 +2451,18 @@ export async function resetCircuitBreakerManually() { await circuitBreaker.reset
 
 let tradingInterval: ReturnType<typeof setInterval> | null = null;
 
+/**
+ * CircuitBreaker resolves userId via activeTradingEngineUserId (default 1). If user 1 was deleted
+ * and the engine has not started yet, dashboard upserts hit FOREIGN KEY errors. Call while idle
+ * to use the lowest existing users.id.
+ */
+export async function alignCircuitBreakerTenantIfEngineIdle(): Promise<void> {
+  if (tradingInterval != null) return;
+  const rows = await storage.getAllUsers();
+  if (rows.length === 0) return;
+  activeTradingEngineUserId = Math.min(...rows.map((u) => u.id));
+}
+
 export function restartAlpacaMarketDataStreams(): void {
   alpacaMarketStream.restartMarketDataStreams({
     stocks: [...ALPACA_STOCK_STREAM_SYMBOLS],

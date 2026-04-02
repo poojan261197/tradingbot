@@ -3,6 +3,7 @@ import "./file-logger";
 import { formatTorontoLogTimestamp } from "@shared/toronto-time";
 import express, { type Request, Response, NextFunction } from "express";
 import { initStorage } from "./storage";
+import { alignCircuitBreakerTenantIfEngineIdle } from "./trading-engine";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
 import { createServer } from "http";
@@ -67,6 +68,7 @@ app.use((req, res, next) => {
 
 (async () => {
   await initStorage();
+  await alignCircuitBreakerTenantIfEngineIdle();
   await registerRoutes(httpServer, app);
 
   app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
