@@ -6,13 +6,18 @@ import { isValidCalendarDayParam, torontoTodayYmd } from "@shared/toronto-time";
 import { storage } from "./storage";
 import { attachChartWebSocket } from "./chart-ws";
 import {
-  getMarketData, getSymbolPrice,
-  getPrimaryMarketRegime,
-  getDynamicExitSnapshot, getHistoricalPriceSeries, getWatchlistConfig, getSymbolMarketRegime,
-  getCircuitBreakerStatus, getEntryGuardStatus, resetCircuitBreakerManually, tripCircuitBreakerManually,
-  getActiveTradingEngineUserId,
+  getWatchlistConfig,
 } from "./trading-engine";
-import { restartUserEngine, startUserEngine, stopUserEngine } from "./engine-manager";
+import {
+  getUserEngine,
+  getUserEngineSnapshot,
+  requestUserEngineSnapshot,
+  restartUserEngine,
+  resetUserEngineCircuitBreaker,
+  startUserEngine,
+  stopUserEngine,
+  tripUserEngineCircuitBreaker,
+} from "./engine-manager";
 import {
   backfillTradeFeatures,
   buildCalibrationReport,
@@ -36,7 +41,7 @@ import {
   normalizeWeights,
   sumWeights,
 } from "./analytics/weight-recommender";
-import { describeTripReason, getCircuitBreakerConfig } from "./risk/circuit-breaker";
+import { describeTripReason } from "./risk/circuit-breaker";
 import {
   computeKellySizing,
   resolveSectorForSymbol,
@@ -54,6 +59,13 @@ import {
   setSessionCookie,
   verifyPassword,
 } from "./auth/auth";
+import {
+  getDefaultUserTuningSettings,
+  parseStoredUserTuningSettings,
+  resolveEffectiveUserTuningSettings,
+  serializeUserTuningSettings,
+  userTuningSettingsSchema,
+} from "./tuning-config";
 
 const loginBodySchema = z.object({
   username: z.string().trim().min(1),
@@ -185,8 +197,19 @@ async function buildShadowSummaryPayload(userId = 1) {
 }
 
 async function buildCircuitBreakerPayload(_userId = 1) {
-  if (getActiveTradingEngineUserId() !== _userId) {
-    const config = getCircuitBreakerConfig();
+  const tuning = resolveEffectiveUserTuningSettings(
+    (await storage.getUserTuningConfig(_userId))?.settingsJson,
+  );
+  const config = {
+    dailyLossPct: tuning.circuitBreakerDailyLossPct,
+    consecutiveLosses: tuning.circuitBreakerConsecutiveLosses,
+    cooldownMinutes: tuning.circuitBreakerCooldownMinutes,
+    resetCooldownMinutes: tuning.breakerResetCooldownMinutes,
+    enabled: tuning.circuitBreakerEnabled,
+  };
+  const engine = getUserEngine(_userId);
+  const runtimeSnapshot = getUserEngineSnapshot(_userId);
+  if (!engine.running || !runtimeSnapshot?.circuitBreaker) {
     return {
       status: "inactive",
       tripReason: null,
@@ -213,12 +236,8 @@ async function buildCircuitBreakerPayload(_userId = 1) {
       },
     };
   }
-
-  const [status, entryGuard] = await Promise.all([
-    getCircuitBreakerStatus(),
-    getEntryGuardStatus(),
-  ]);
-  const config = getCircuitBreakerConfig();
+  const status = runtimeSnapshot.circuitBreaker;
+  const entryGuard = runtimeSnapshot.entryGuard;
   const startupWarmupActive = status.status === "active" && entryGuard.status === "warming_up";
   const resetCooldownActive = status.status === "active" && entryGuard.status === "cooldown";
   const mergedStatus = startupWarmupActive
@@ -261,6 +280,30 @@ function pruneLoginAttempts(ip: string, nowMs: number): number[] {
 
 function getRequestUserId(req: Request): number {
   return req.userId ?? 1;
+}
+
+function getRuntimeSnapshotForUser(userId: number) {
+  requestUserEngineSnapshot(userId);
+  return getUserEngineSnapshot(userId);
+}
+
+function getPrimaryRuntimeRegime(userId: number) {
+  return getRuntimeSnapshotForUser(userId)?.primaryMarketRegime ?? null;
+}
+
+function getRuntimeHistoricalPriceSeries(userId: number, symbol: string): number[] {
+  return getRuntimeSnapshotForUser(userId)?.historicalPriceSeries[symbol] ?? [];
+}
+
+function getRuntimeDynamicExitSnapshot(userId: number, symbol: string) {
+  return getRuntimeSnapshotForUser(userId)?.dynamicExitSnapshots[symbol] ?? null;
+}
+
+function getRuntimeSymbolPrice(userId: number, symbol: string) {
+  const snapshot = getRuntimeSnapshotForUser(userId);
+  if (!snapshot) return null;
+  const all = [...snapshot.marketData.stocks, ...snapshot.marketData.crypto];
+  return all.find((row) => row.symbol === symbol) ?? null;
 }
 
 export async function registerRoutes(httpServer: Server, app: Express): Promise<void> {
@@ -396,7 +439,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       alpacaSecretKey: parsed.data.apiSecretKey.trim(),
     });
     await alpaca.refreshAlpacaCredentials(userId);
-    if (getActiveTradingEngineUserId() === userId) {
+    if (getUserEngine(userId).running) {
       await restartUserEngine(userId);
     }
     res.json({ ok: true });
@@ -409,10 +452,70 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       alpacaSecretKey: "",
     });
     await alpaca.refreshAlpacaCredentials(userId);
-    if (getActiveTradingEngineUserId() === userId) {
-      stopUserEngine(userId);
+    if (getUserEngine(userId).running) {
+      await stopUserEngine(userId);
     }
     res.json({ ok: true });
+  });
+
+  app.get("/api/admin/tuning-config", async (req, res) => {
+    const userId = getRequestUserId(req);
+    const defaults = getDefaultUserTuningSettings();
+    const saved = await storage.getUserTuningConfig(userId);
+    const parsedSaved = parseStoredUserTuningSettings(saved?.settingsJson);
+    const settings = parsedSaved ?? defaults;
+    res.json({
+      settings,
+      defaults,
+      updatedAt: saved?.updatedAt ?? null,
+      source: parsedSaved ? "user" : "environment",
+      engine: getUserEngine(userId),
+    });
+  });
+
+  app.put("/api/admin/tuning-config", async (req, res) => {
+    const parsed = userTuningSettingsSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid tuning config",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    const userId = getRequestUserId(req);
+    const engine = getUserEngine(userId);
+    const row = await storage.saveUserTuningConfig(serializeUserTuningSettings(parsed.data), userId);
+    if (engine.running) {
+      await restartUserEngine(userId);
+    }
+
+    res.json({
+      ok: true,
+      restarted: engine.running,
+      updatedAt: row.updatedAt,
+      settings: parsed.data,
+      defaults: getDefaultUserTuningSettings(),
+      source: "user" as const,
+      engine: getUserEngine(userId),
+    });
+  });
+
+  app.delete("/api/admin/tuning-config", async (req, res) => {
+    const userId = getRequestUserId(req);
+    const engine = getUserEngine(userId);
+    await storage.clearUserTuningConfig(userId);
+    if (engine.running) {
+      await restartUserEngine(userId);
+    }
+    const defaults = getDefaultUserTuningSettings();
+    res.json({
+      ok: true,
+      restarted: engine.running,
+      settings: defaults,
+      defaults,
+      source: "environment" as const,
+      engine: getUserEngine(userId),
+    });
   });
 
   app.post("/api/admin/ml/backfill", async (req, res) => {
@@ -507,9 +610,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
-  app.get("/api/circuit-breaker", async (_req, res) => {
+  app.get("/api/circuit-breaker", async (req, res) => {
     try {
-      res.json(await buildCircuitBreakerPayload());
+      res.json(await buildCircuitBreakerPayload(getRequestUserId(req)));
     } catch (err) {
       console.error("[circuit-breaker]", err);
       res.status(500).json({
@@ -528,8 +631,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       });
     }
     try {
-      await tripCircuitBreakerManually(parsed.data.reason ?? "Manual trip");
-      res.json(await buildCircuitBreakerPayload());
+      tripUserEngineCircuitBreaker(getRequestUserId(req), parsed.data.reason ?? "Manual trip");
+      res.json(await buildCircuitBreakerPayload(getRequestUserId(req)));
     } catch (err) {
       console.error("[admin/circuit-breaker/trip]", err);
       res.status(500).json({
@@ -539,10 +642,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
-  app.post("/api/admin/circuit-breaker/reset", async (_req, res) => {
+  app.post("/api/admin/circuit-breaker/reset", async (req, res) => {
     try {
-      await resetCircuitBreakerManually();
-      res.json(await buildCircuitBreakerPayload());
+      resetUserEngineCircuitBreaker(getRequestUserId(req));
+      res.json(await buildCircuitBreakerPayload(getRequestUserId(req)));
     } catch (err) {
       console.error("[admin/circuit-breaker/reset]", err);
       res.status(500).json({
@@ -614,7 +717,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
       });
       const report = await buildAttributionReport(filteredTrades);
-      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentRegime = normalizeCurrentRegime(getPrimaryRuntimeRegime(getRequestUserId(req)));
       const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
       const suppressed = dismissedLogs
         .filter((row) => row.action === "dismissed")
@@ -815,7 +918,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
       });
       const report = await buildAttributionReport(filteredTrades);
-      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentRegime = normalizeCurrentRegime(getPrimaryRuntimeRegime(getRequestUserId(req)));
       const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
       const suppressed = dismissedLogs
         .filter((row) => row.action === "dismissed")
@@ -897,7 +1000,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
       });
       const report = await buildAttributionReport(filteredTrades);
-      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentRegime = normalizeCurrentRegime(getPrimaryRuntimeRegime(getRequestUserId(req)));
       const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
       const suppressed = dismissedLogs
         .filter((row) => row.action === "dismissed")
@@ -955,7 +1058,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return Number.isFinite(closedTime) && closedTime >= Date.now() - days * 24 * 60 * 60 * 1000;
       });
       const report = await buildAttributionReport(filteredTrades);
-      const currentRegime = normalizeCurrentRegime(getPrimaryMarketRegime());
+      const currentRegime = normalizeCurrentRegime(getPrimaryRuntimeRegime(getRequestUserId(req)));
       const currentWeights = parseStrategyWeights(agentReward?.strategyWeights);
       const suppressed = dismissedLogs
         .filter((row) => row.action === "dismissed")
@@ -1037,9 +1140,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       alpaca.getMarketClock(userId).catch(() => null),
     ]);
 
-    const marketData = getMarketData();
-    const marketRegime = getPrimaryMarketRegime();
-    const watchlistConfig = getWatchlistConfig();
+    const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+    const marketData = runtimeSnapshot?.marketData ?? { stocks: [], crypto: [] };
+    const marketRegime = runtimeSnapshot?.primaryMarketRegime ?? null;
+    const watchlistConfig = runtimeSnapshot?.watchlistConfig ?? getWatchlistConfig();
     const mlSummary = summarizeHistoricalMlPerformance(closedTrades.slice(0, 500));
     const mlTrainingReport = buildCalibrationReport(closedTrades.slice(0, 500), latestMlModel);
     const openBotBySymbol = new Map(
@@ -1063,7 +1167,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         : priorBot
           ? "recovered"
           : "external";
-      const dynamicExit = getDynamicExitSnapshot(pos.symbol);
+      const dynamicExit = getRuntimeDynamicExitSnapshot(userId, pos.symbol);
       const sector = resolveSectorForSymbol(pos.symbol);
       return {
         id: isBotLeg ? bot.id : 0,
@@ -1100,12 +1204,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     // Bot-open rows only when Alpaca has not listed the position yet (timing / sync lag)
     for (const trade of botOpenTrades) {
       if (alpacaSymbols.has(trade.symbol)) continue;
-      const priceData = getSymbolPrice(trade.symbol);
+      const priceData = getRuntimeSymbolPrice(userId, trade.symbol);
       if (!priceData) continue;
       const unrealizedPnl = trade.side === "buy"
         ? (priceData.price - trade.entryPrice) * trade.quantity
         : (trade.entryPrice - priceData.price) * trade.quantity;
-      const dynamicExit = getDynamicExitSnapshot(trade.symbol);
+      const dynamicExit = getRuntimeDynamicExitSnapshot(userId, trade.symbol);
       const sector = resolveSectorForSymbol(trade.symbol);
       positions.push({
         id: trade.id,
@@ -1158,11 +1262,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     );
     const botRiskSymbols = botOpenTrades
       .map((trade) => trade.symbol)
-      .filter((symbol) => getHistoricalPriceSeries(symbol).length >= 21);
+      .filter((symbol) => getRuntimeHistoricalPriceSeries(userId, symbol).length >= 21);
     const correlationSnapshot = summarizePortfolioCorrelation({
       symbols: botRiskSymbols,
       priceHistory: Object.fromEntries(
-        botRiskSymbols.map((symbol) => [symbol, getHistoricalPriceSeries(symbol)]),
+        botRiskSymbols.map((symbol) => [symbol, getRuntimeHistoricalPriceSeries(userId, symbol)]),
       ),
       lookback: 20,
       highCorrelationThreshold: 0.6,
@@ -1291,7 +1395,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   // Market data
   app.get("/api/market", async (_req, res) => {
-    const data = getMarketData();
+    const data = getRuntimeSnapshotForUser(getRequestUserId(_req))?.marketData ?? { stocks: [], crypto: [] };
     res.json(data);
   });
 
@@ -1335,7 +1439,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
 
   app.post("/api/engine/stop", async (req, res) => {
-    stopUserEngine(getRequestUserId(req));
+    await stopUserEngine(getRequestUserId(req));
     res.json({ status: "stopped", userId: getRequestUserId(req) });
   });
 

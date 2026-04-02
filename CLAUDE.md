@@ -1,7 +1,7 @@
 # TradeBot AI - Claude Development Notes
 
 ## Overview
-TradeBot AI is a paper-trading workspace built with React, Express, SQLite, and TypeScript. It supports stocks, crypto, and options-aware workflows on Alpaca, with strategy filtering, risk controls, analytics, and an auth-gated dashboard.
+TradeBot AI is an authenticated paper-trading workspace built with React, Express, SQLite, and TypeScript. It supports stocks, crypto, and options-aware workflows on Alpaca, with per-user sessions, per-user broker credentials, per-user tuning, risk controls, analytics, and a multi-user live runtime designed for a small controlled deployment.
 
 Primary product direction:
 - keep the trading workspace fast and operator-friendly
@@ -17,6 +17,7 @@ Primary product direction:
 - Alpaca REST + WebSocket integration
 - Trading engine in `server/trading-engine.ts`
 - Engine bootstrap/orchestration in `server/engine-manager.ts`
+- One engine worker process per active user via `server/engine-worker.ts`
 
 ### Frontend
 - React 18
@@ -35,12 +36,14 @@ Primary product direction:
   - `GET /api/auth/me`
 - Most `/api/*` routes are now protected by `requireAuth`
 - User management is CLI-driven only; there is no public signup flow
+- User Alpaca credentials are stored on the user row and resolved server-side
+- Active users auto-start their own engine workers on boot
 
-Important current limitation:
-- the data model and many route-level broker calls are user-scoped
-- runtime engine boot now starts from active users
-- but the live trading runtime still supports only one active trading engine loop at a time
-- if multiple active users exist, boot currently starts the first active user and logs a warning
+Important runtime note:
+- user data, broker/admin routes, and most trading state are user-scoped
+- live trading now runs concurrently through one worker process per active user
+- major trading/runtime tuning is loaded per user before that worker boots the engine
+- this is meant for a small controlled deployment, not a large horizontally scaled SaaS architecture
 
 ## Key Files
 
@@ -49,17 +52,20 @@ server/
   index.ts                 Express boot + startup sequencing
   routes.ts                API routes, auth, admin actions
   trading-engine.ts        Signal generation, execution, reconciliation
-  engine-manager.ts        Active-user engine bootstrap
+  engine-manager.ts        User engine process manager
+  engine-worker.ts         Per-user live trading worker bootstrap
   alpaca-client.ts         Alpaca REST helpers and credential resolution
   alpaca-market-stream.ts  Market data streaming
   storage.ts               Storage init + memory implementation
   db-storage.ts            SQLite implementation
   auth/auth.ts             Password hashing, session cookie, requireAuth
+  tuning-config.ts         Per-user tuning schema/defaults/validation
+  default-watchlists.ts    Shared default stock/crypto universes
   ml/model-training.ts     ML training and feature backfill
 client/src/
   App.tsx                  Auth gate + route shell
   pages/login.tsx          Login screen
-  pages/dashboard.tsx      Main operator dashboard
+  pages/dashboard.tsx      Main operator dashboard + Admin tuning UI
   pages/analytics.tsx      Performance analytics workspace
   lib/auth.tsx             Frontend auth bootstrap/context
 shared/
@@ -80,11 +86,19 @@ shared/
 3. Keep `/api/auth/*` responses minimal and safe
 4. If a route touches user data, storage calls should be scoped by user
 
+### Per-User Tuning Changes
+1. Add new tuning fields in `server/tuning-config.ts`
+2. Persist them through `shared/schema.ts` and storage interfaces
+3. Expose them through `/api/admin/tuning-config`
+4. Remember that tuning is applied inside `server/engine-worker.ts` before importing `trading-engine.ts`
+5. If a tuning change affects runtime behavior, restart only that user's worker
+
 ### Trading Runtime Changes
 1. Be careful with broker/DB reconciliation
 2. Do not mark trades closed on order acceptance alone
 3. Re-check broker state before sync-closing positions
 4. Avoid duplicate close submissions and repeated broker-error spam
+5. If you change engine boot behavior, think in terms of per-user workers rather than a single global loop
 
 ### Environment Variables
 - Add new vars to `.env.example`
@@ -107,6 +121,7 @@ Notes:
 - `create-user.ts` supports interactive prompts or positional args
 - first user creation is required before anyone can log in
 - user rows store Alpaca key/secret
+- active users currently auto-start their live engine workers on server boot
 - there is still some legacy Alpaca credential compatibility code in runtime paths, so keep that in mind before removing old credential storage behavior
 
 ## Current Trading/Runtime Notes
@@ -121,16 +136,17 @@ Notes:
 - startup warm-up before new entries
 - restart entry block window
 - circuit breaker persistence
+- per-user tuning bootstrap before engine startup
 - duplicate-close suppression
 - options close-intent handling
 - 0DTE option-entry guard
 - stock stream symbol cap to avoid Alpaca websocket limit errors
 
-### Known Runtime Limitation
-- multi-user isolation is in progress, not complete
-- route-level broker access is user-aware
-- engine startup is user-aware
-- full concurrent multi-engine execution is not implemented yet
+### Current Runtime Characteristics
+- concurrent live trading now runs through one worker process per active user
+- major trading knobs are per-user and saved through the Admin tuning UI
+- tuning is still env-backed at the worker-process boundary, so some infra-style settings remain process/global rather than user-specific
+- this runtime is appropriate for a small controlled deployment on a single host, not for large-scale or HA multi-tenant operations
 
 ## Analytics Page
 - Route: `/analytics`
@@ -145,6 +161,7 @@ Notes:
   - compact summary strip
   - more inspection-oriented trade log
   - recovered/external/bot-tracked source labeling on positions
+  - daily-report style review tooling layered on top of per-user analytics data
 
 ## Testing Commands
 

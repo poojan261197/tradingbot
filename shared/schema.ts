@@ -205,6 +205,12 @@ export const mlRuntimeConfig = sqliteTable("ml_runtime_config", {
   updatedAt: text("updated_at").notNull(),
 });
 
+export const userTuningConfig = sqliteTable("user_tuning_config", {
+  userId: integer("user_id").primaryKey().references(() => users.id),
+  settingsJson: text("settings_json").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
 export const circuitBreakerState = sqliteTable("circuit_breaker_state", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   userId: integer("user_id").notNull().default(1).references(() => users.id),
@@ -252,6 +258,7 @@ export type MlModelRow = typeof mlModels.$inferSelect;
 export type InsertMlModel = z.infer<typeof insertMlModelSchema>;
 export const insertShadowEvaluationSchema = createInsertSchema(shadowEvaluations).omit({ id: true });
 export const insertMlRuntimeConfigSchema = createInsertSchema(mlRuntimeConfig).omit({ id: true });
+export const insertUserTuningConfigSchema = createInsertSchema(userTuningConfig);
 export const insertCircuitBreakerStateSchema = createInsertSchema(circuitBreakerState).omit({ id: true });
 export const insertDeferredLiquidationSchema = createInsertSchema(deferredLiquidations).omit({ id: true });
 export const insertWeightRecommendationLogSchema = createInsertSchema(weightRecommendationLog).omit({ id: true });
@@ -259,6 +266,8 @@ export type ShadowEvaluationRow = typeof shadowEvaluations.$inferSelect;
 export type InsertShadowEvaluation = z.infer<typeof insertShadowEvaluationSchema>;
 export type MlRuntimeConfigRow = typeof mlRuntimeConfig.$inferSelect;
 export type InsertMlRuntimeConfig = z.infer<typeof insertMlRuntimeConfigSchema>;
+export type UserTuningConfigRow = typeof userTuningConfig.$inferSelect;
+export type InsertUserTuningConfig = z.infer<typeof insertUserTuningConfigSchema>;
 export type CircuitBreakerStateRow = typeof circuitBreakerState.$inferSelect;
 export type InsertCircuitBreakerState = z.infer<typeof insertCircuitBreakerStateSchema>;
 export type DeferredLiquidationRow = typeof deferredLiquidations.$inferSelect;

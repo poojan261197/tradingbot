@@ -26,6 +26,7 @@ import type {
   SessionRow,
   InsertSession,
   AlpacaCredentialsRow,
+  UserTuningConfigRow,
 } from "@shared/schema";
 
 export interface IStorage {
@@ -102,6 +103,9 @@ export interface IStorage {
 
   getMlRuntimeConfig(userId?: number): Promise<MlRuntimeConfigRow>;
   saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>, userId?: number): Promise<MlRuntimeConfigRow>;
+  getUserTuningConfig(userId?: number): Promise<UserTuningConfigRow | null>;
+  saveUserTuningConfig(settingsJson: string, userId?: number): Promise<UserTuningConfigRow>;
+  clearUserTuningConfig(userId?: number): Promise<void>;
 
   getCircuitBreakerState(date: string, userId?: number): Promise<CircuitBreakerStateRow | null>;
   upsertCircuitBreakerState(

@@ -2,6 +2,7 @@ import { storage } from "./storage";
 import type { Trade, InsertTrade, InsertSignal, MlRuntimeConfigRow } from "@shared/schema";
 import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
 import { torontoCalendarYmd, torontoTodayYmd } from "@shared/toronto-time";
+import { DEFAULT_CRYPTO_WATCHLIST, DEFAULT_STOCK_WATCHLIST } from "./default-watchlists";
 import * as alpaca from "./alpaca-client";
 import * as alpacaMarketStream from "./alpaca-market-stream";
 import { pickClosestAtmOption } from "./options-picker";
@@ -100,99 +101,27 @@ function parseEnvInt(
 // ============================================================
 // CONFIGURATION (env — see .env comments for defaults)
 // ============================================================
-const DEFAULT_WATCHLIST = [
-  "AAPL",
-  "MSFT",
-  "NVDA",
-  "AFRM",
-  "AMZN",
-  "TSLA",
-  "GOOGL",
-  "META",
-  "NFLX",
-  "SHOP",
-  "CRM",
-  "ORCL",
-  "ADBE",
-  "SNOW",
-  "NOW",
-  "PANW",
-  "CRWD",
-  "MU",
-  "TSM",
-  "QCOM",
-  "AVGO",
-  "AMAT",
-  "LRCX",
-  "KLAC",
-  "MRVL",
-  "ANET",
-  "SPY",
-  "QQQ",
-  "IWM",
-  "DIA",
-  "XLK",
-  "XLF",
-  "XLE",
-  "XLI",
-  "XLV",
-  "XLY",
-  "XLP",
-  "SMH",
-  "SOXL",
-  "AMD",
-  "PLTR",
-  "COIN",
-  "MSTR",
-  "HOOD",
-  "APP",
-  "JPM",
-  "BAC",
-  "GS",
-  "WMT",
-  "COST",
-  "HD",
-  "LOW",
-  "UNH",
-  "LLY",
-  "ABBV",
-  "XOM",
-  "CVX",
-  "CAT",
-  "DE",
-  "GE",
-  "UBER",
-];
 const ALPACA_STOCK_STREAM_MAX_SYMBOLS = parseEnvInt("ALPACA_STOCK_STREAM_MAX_SYMBOLS", 30, {
   min: 1,
   max: 500,
 });
 const _watchlistParsed = parseSymbolList(
   [process.env.TRADE_WATCHLIST, process.env.WATCHLIST_STOCKS],
-  DEFAULT_WATCHLIST,
+  [...DEFAULT_STOCK_WATCHLIST],
   "stock",
 );
-export const WATCHLIST_STOCKS = _watchlistParsed.length > 0 ? _watchlistParsed : DEFAULT_WATCHLIST;
+export const WATCHLIST_STOCKS = _watchlistParsed.length > 0 ? _watchlistParsed : [...DEFAULT_STOCK_WATCHLIST];
 
 /** Alpaca stock stream: trading watchlist + chart page symbols (e.g. PLTR). */
 const ALPACA_STOCK_STREAM_SYMBOLS = Array.from(
   new Set<string>([...WATCHLIST_STOCKS, ...CHART_PAGE_SYMBOLS]),
 ).slice(0, ALPACA_STOCK_STREAM_MAX_SYMBOLS);
-const DEFAULT_CRYPTO = [
-  "BTC/USD",
-  "ETH/USD",
-  "SOL/USD",
-  "LTC/USD",
-  "BCH/USD",
-  "DOGE/USD",
-  "LINK/USD",
-];
 const _cryptoParsed = parseSymbolList(
   [process.env.TRADE_CRYPTO_SYMBOLS, process.env.WATCHLIST_CRYPTO, process.env.CRYPTO_SYMBOLS],
-  DEFAULT_CRYPTO,
+  [...DEFAULT_CRYPTO_WATCHLIST],
   "crypto",
 );
-const CRYPTO_SYMBOLS = _cryptoParsed.length > 0 ? _cryptoParsed : DEFAULT_CRYPTO;
+const CRYPTO_SYMBOLS = _cryptoParsed.length > 0 ? _cryptoParsed : [...DEFAULT_CRYPTO_WATCHLIST];
 const MAX_POSITION_SIZE = parseEnvFloat("TRADE_MAX_POSITION_FRACTION", 0.05, {
   min: 0.0001,
   max: 1,
@@ -2795,6 +2724,18 @@ export function stopTradingEngine() {
 // PUBLIC API
 // ============================================================
 
+export interface EngineRuntimeSnapshot {
+  userId: number | null;
+  updatedAt: string;
+  marketData: { stocks: PriceData[]; crypto: PriceData[] };
+  primaryMarketRegime: MarketRegimeSnapshot | null;
+  watchlistConfig: ReturnType<typeof getWatchlistConfig>;
+  historicalPriceSeries: Record<string, number[]>;
+  dynamicExitSnapshots: Record<string, DynamicExitThresholds | null>;
+  entryGuard: EntryGuardSnapshot;
+  circuitBreaker: Awaited<ReturnType<typeof getCircuitBreakerStatus>>;
+}
+
 export function getMarketData(): { stocks: PriceData[]; crypto: PriceData[] } {
   return {
     stocks: WATCHLIST_STOCKS.map(s => cachedStockData[s]).filter(Boolean),
@@ -2856,6 +2797,33 @@ export function getWatchlistConfig() {
       process.env.CRYPTO_SYMBOLS?.trim()
         ? "environment"
         : "defaults",
+  };
+}
+
+export async function getEngineRuntimeSnapshot(): Promise<EngineRuntimeSnapshot> {
+  const symbols = Array.from(new Set([
+    ...WATCHLIST_STOCKS,
+    ...CRYPTO_SYMBOLS,
+    ...Object.keys(cachedOptionMarks),
+    ...Object.keys(historicalBars),
+  ]));
+  const historicalPriceSeries = Object.fromEntries(
+    symbols.map((symbol) => [symbol, getHistoricalPriceSeries(symbol)]),
+  );
+  const dynamicExitSnapshots = Object.fromEntries(
+    symbols.map((symbol) => [symbol, getDynamicExitSnapshot(symbol)]),
+  );
+
+  return {
+    userId: getActiveTradingEngineUserId(),
+    updatedAt: new Date().toISOString(),
+    marketData: getMarketData(),
+    primaryMarketRegime: getPrimaryMarketRegime(),
+    watchlistConfig: getWatchlistConfig(),
+    historicalPriceSeries,
+    dynamicExitSnapshots,
+    entryGuard: await getEntryGuardStatus(),
+    circuitBreaker: await getCircuitBreakerStatus(),
   };
 }
 

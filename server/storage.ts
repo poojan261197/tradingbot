@@ -17,6 +17,7 @@ import type {
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
   InsertMlRuntimeConfig,
+  UserTuningConfigRow,
   CircuitBreakerStateRow,
   InsertCircuitBreakerState,
   DeferredLiquidationRow,
@@ -48,6 +49,7 @@ export class MemStorage implements IStorage {
   private shadowEvaluations: Map<number, ShadowEvaluationRow> = new Map();
   private shadowEvaluationId = 1;
   private mlRuntimeConfigByUser: Map<number, MlRuntimeConfigRow> = new Map();
+  private userTuningConfigByUser: Map<number, UserTuningConfigRow> = new Map();
   private circuitBreakerByDate: Map<string, CircuitBreakerStateRow> = new Map();
   private deferredLiquidations: Map<string, DeferredLiquidationRow> = new Map();
   private weightRecommendationLog: WeightRecommendationLogRow[] = [];
@@ -182,6 +184,7 @@ export class MemStorage implements IStorage {
     this.agentRewards.delete(userId);
     this.latestMlModelByUser.delete(userId);
     this.mlRuntimeConfigByUser.delete(userId);
+    this.userTuningConfigByUser.delete(userId);
     this.users.delete(userId);
     return true;
   }
@@ -600,6 +603,24 @@ export class MemStorage implements IStorage {
     };
     this.mlRuntimeConfigByUser.set(userId, next);
     return next;
+  }
+
+  async getUserTuningConfig(userId = 1): Promise<UserTuningConfigRow | null> {
+    return this.userTuningConfigByUser.get(userId) ?? null;
+  }
+
+  async saveUserTuningConfig(settingsJson: string, userId = 1): Promise<UserTuningConfigRow> {
+    const row: UserTuningConfigRow = {
+      userId,
+      settingsJson,
+      updatedAt: new Date().toISOString(),
+    };
+    this.userTuningConfigByUser.set(userId, row);
+    return row;
+  }
+
+  async clearUserTuningConfig(userId = 1): Promise<void> {
+    this.userTuningConfigByUser.delete(userId);
   }
 
   async getCircuitBreakerState(date: string, userId = 1): Promise<CircuitBreakerStateRow | null> {

@@ -17,6 +17,7 @@ import {
   mlModels,
   shadowEvaluations,
   mlRuntimeConfig,
+  userTuningConfig,
   circuitBreakerState,
   deferredLiquidations,
   weightRecommendationLog,
@@ -44,6 +45,7 @@ import type {
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
   InsertMlRuntimeConfig,
+  UserTuningConfigRow,
   CircuitBreakerStateRow,
   InsertCircuitBreakerState,
   DeferredLiquidationRow,
@@ -237,6 +239,7 @@ export class DbStorage implements IStorage {
       this.db.delete(deferredLiquidations).where(eq(deferredLiquidations.userId, userId)).run();
       this.db.delete(circuitBreakerState).where(eq(circuitBreakerState.userId, userId)).run();
       this.db.delete(mlRuntimeConfig).where(eq(mlRuntimeConfig.userId, userId)).run();
+      this.db.delete(userTuningConfig).where(eq(userTuningConfig.userId, userId)).run();
       this.db.delete(shadowEvaluations).where(eq(shadowEvaluations.userId, userId)).run();
       this.db.delete(mlModels).where(eq(mlModels.userId, userId)).run();
       this.db.delete(newsSentiment).where(eq(newsSentiment.userId, userId)).run();
@@ -867,6 +870,44 @@ export class DbStorage implements IStorage {
       .where(eq(mlRuntimeConfig.userId, userId))
       .returning()
       .get() ?? current;
+  }
+
+  async getUserTuningConfig(userId = 1): Promise<UserTuningConfigRow | null> {
+    await this.init();
+    return (
+      this.db
+        .select()
+        .from(userTuningConfig)
+        .where(eq(userTuningConfig.userId, userId))
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
+  async saveUserTuningConfig(settingsJson: string, userId = 1): Promise<UserTuningConfigRow> {
+    await this.init();
+    const now = new Date().toISOString();
+    return this.db
+      .insert(userTuningConfig)
+      .values({
+        userId,
+        settingsJson,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: userTuningConfig.userId,
+        set: {
+          settingsJson,
+          updatedAt: now,
+        },
+      })
+      .returning()
+      .get();
+  }
+
+  async clearUserTuningConfig(userId = 1): Promise<void> {
+    await this.init();
+    this.db.delete(userTuningConfig).where(eq(userTuningConfig.userId, userId)).run();
   }
 
   async getCircuitBreakerState(date: string, userId = 1): Promise<CircuitBreakerStateRow | null> {
