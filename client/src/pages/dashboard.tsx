@@ -389,6 +389,11 @@ interface UserTuningSettings {
   tradeMinSignalStrength: number;
   tradeEntryProbability: number;
   tradeMinEffectiveConfidence: number;
+  tradeMinDailyTarget: number;
+  tradeTargetEntryProbability: number;
+  tradeTargetMinEffectiveConfidence: number;
+  tradeTargetMlExplorationRate: number;
+  tradeTargetMlUncertainExplorationRate: number;
   tradeCorrelationLookback: number;
   tradeMaxOrderFractionOfBuyingPower: number;
   tradeCorrelationReduceAt: number;
@@ -478,6 +483,17 @@ const TUNING_SECTIONS: Array<{
       { key: "tradeMaxCorrelation", label: "Max correlation", description: "Block new trades above this pair correlation.", kind: "number", step: "0.01", min: 0.2, max: 0.99 },
       { key: "kellyFraction", label: "Kelly fraction", description: "Fraction of Kelly sizing allowed in live sizing.", kind: "number", step: "0.01", min: 0, max: 1 },
       { key: "maxSectorExposure", label: "Max sector exposure", description: "Max portfolio weight per sector.", kind: "number", step: "0.01", min: 0.05, max: 1 },
+    ],
+  },
+  {
+    title: "Daily Trade Floor",
+    description: "Temporarily loosen the engine until it reaches a minimum number of entries for the Toronto trading day.",
+    fields: [
+      { key: "tradeMinDailyTarget", label: "Min daily trades", description: "Target number of trades to reach before normal throttles fully resume.", kind: "integer", step: "1", min: 0, max: 100 },
+      { key: "tradeTargetEntryProbability", label: "Target entry probability", description: "Temporary entry throttle used while still below the daily target.", kind: "number", step: "0.01", min: 0, max: 1 },
+      { key: "tradeTargetMinEffectiveConfidence", label: "Target min effective confidence", description: "Temporary effective-confidence gate used while below the daily target.", kind: "number", step: "0.005", min: 0, max: 1 },
+      { key: "tradeTargetMlExplorationRate", label: "Target ML exploration rate", description: "Temporary normal-regime exploration rate while below the daily target.", kind: "number", step: "0.01", min: 0, max: 0.5 },
+      { key: "tradeTargetMlUncertainExplorationRate", label: "Target uncertain exploration rate", description: "Temporary uncertain-regime exploration rate while below the daily target.", kind: "number", step: "0.01", min: 0, max: 0.5 },
     ],
   },
   {

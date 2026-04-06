@@ -167,6 +167,42 @@ const TRADE_ENTRY_PROBABILITY = parseEnvFloat("TRADE_ENTRY_PROBABILITY", 0.4, {
   min: 0,
   max: 1,
 });
+const TRADE_MIN_DAILY_TARGET = parseEnvInt("TRADE_MIN_DAILY_TARGET", 10, {
+  min: 0,
+  max: 100,
+});
+const TRADE_DAILY_TARGET_ENTRY_PROBABILITY = parseEnvFloat(
+  "TRADE_DAILY_TARGET_ENTRY_PROBABILITY",
+  0.8,
+  {
+    min: 0,
+    max: 1,
+  },
+);
+const TRADE_DAILY_TARGET_MIN_EFFECTIVE_CONFIDENCE = parseEnvFloat(
+  "TRADE_DAILY_TARGET_MIN_EFFECTIVE_CONFIDENCE",
+  0.05,
+  {
+    min: 0,
+    max: 1,
+  },
+);
+const TRADE_DAILY_TARGET_ML_EXPLORATION_RATE = parseEnvFloat(
+  "TRADE_DAILY_TARGET_ML_EXPLORATION_RATE",
+  0.12,
+  {
+    min: 0,
+    max: 0.5,
+  },
+);
+const TRADE_DAILY_TARGET_ML_UNCERTAIN_EXPLORATION_RATE = parseEnvFloat(
+  "TRADE_DAILY_TARGET_ML_UNCERTAIN_EXPLORATION_RATE",
+  0.25,
+  {
+    min: 0,
+    max: 0.5,
+  },
+);
 const TRADE_CORRELATION_LOOKBACK = parseEnvInt("TRADE_CORRELATION_LOOKBACK", 20, {
   min: 10,
   max: 60,
@@ -897,12 +933,61 @@ function buildSignalSnapshotFields(
   };
 }
 
+type DailyTradeTargetState = {
+  date: string;
+  actualTrades: number;
+  targetTrades: number;
+  entryProbability: number;
+  minEffectiveConfidence: number;
+  explorationRate: number;
+  uncertainExplorationRate: number;
+};
+
+let lastDailyTradeTargetLogKey: string | null = null;
+
+function buildDailyTradeTargetState(todayTradeCount: number): DailyTradeTargetState | null {
+  if (TRADE_MIN_DAILY_TARGET <= 0 || todayTradeCount >= TRADE_MIN_DAILY_TARGET) return null;
+  return {
+    date: torontoTodayYmd(),
+    actualTrades: todayTradeCount,
+    targetTrades: TRADE_MIN_DAILY_TARGET,
+    entryProbability: Math.max(TRADE_ENTRY_PROBABILITY, TRADE_DAILY_TARGET_ENTRY_PROBABILITY),
+    minEffectiveConfidence: Math.min(
+      TRADE_MIN_EFFECTIVE_CONFIDENCE,
+      TRADE_DAILY_TARGET_MIN_EFFECTIVE_CONFIDENCE,
+    ),
+    explorationRate: Math.max(ML_EXPLORATION_RATE, TRADE_DAILY_TARGET_ML_EXPLORATION_RATE),
+    uncertainExplorationRate: Math.max(
+      ML_UNCERTAIN_EXPLORATION_RATE,
+      TRADE_DAILY_TARGET_ML_UNCERTAIN_EXPLORATION_RATE,
+    ),
+  };
+}
+
+function maybeLogDailyTradeTargetState(state: DailyTradeTargetState | null): void {
+  if (!state) {
+    lastDailyTradeTargetLogKey = null;
+    return;
+  }
+  const key = `${state.date}:${state.actualTrades}`;
+  if (key === lastDailyTradeTargetLogKey) return;
+  lastDailyTradeTargetLogKey = key;
+  console.log(
+    `[TRADE TARGET] Active ${state.actualTrades}/${state.targetTrades} trades for ${state.date}; ` +
+      `entry probability=${state.entryProbability.toFixed(2)}, ` +
+      `effective gate=${(state.minEffectiveConfidence * 100).toFixed(1)}%, ` +
+      `exploration=${(state.explorationRate * 100).toFixed(0)}%/` +
+      `${(state.uncertainExplorationRate * 100).toFixed(0)}%`,
+  );
+}
+
 function assessImmediateExecutionFeasibility(params: {
   signal: StrategySignal;
   marketRegime: MarketRegimeSnapshot | null;
   strategyWeights: Record<string, number>;
   recentClosedTrades?: Trade[];
   nowIso?: string;
+  minEffectiveConfidenceOverride?: number;
 }): { allowed: boolean; reason?: string; effectiveConfidence: number } {
   const strategyWeight = getRegimeAdjustedWeight(
     params.strategyWeights[params.signal.strategy] || 0.25,
@@ -910,6 +995,8 @@ function assessImmediateExecutionFeasibility(params: {
     params.marketRegime,
   );
   const effectiveConfidence = params.signal.strength * strategyWeight;
+  const minEffectiveConfidence =
+    params.minEffectiveConfidenceOverride ?? TRADE_MIN_EFFECTIVE_CONFIDENCE;
   const cooldownTrade = findRecentSymbolCooldownTrade(
     params.recentClosedTrades ?? [],
     params.signal.symbol,
@@ -927,10 +1014,10 @@ function assessImmediateExecutionFeasibility(params: {
       effectiveConfidence,
     };
   }
-  if (effectiveConfidence < TRADE_MIN_EFFECTIVE_CONFIDENCE) {
+  if (effectiveConfidence < minEffectiveConfidence) {
     return {
       allowed: false,
-      reason: `Effective confidence ${(effectiveConfidence * 100).toFixed(1)}% below ${(TRADE_MIN_EFFECTIVE_CONFIDENCE * 100).toFixed(1)}% gate`,
+      reason: `Effective confidence ${(effectiveConfidence * 100).toFixed(1)}% below ${(minEffectiveConfidence * 100).toFixed(1)}% gate`,
       effectiveConfidence,
     };
   }
@@ -2493,6 +2580,12 @@ export async function startTradingEngine(userId = 1) {
       const agentState = await storage.getAgentReward(currentEngineUserId());
       const strategyWeights = agentState ? JSON.parse(agentState.strategyWeights) : {};
       const recentClosedTrades = await storage.getClosedTrades(currentEngineUserId());
+      const todayTrades = await storage.getTradesForTorontoDay(
+        torontoTodayYmd(),
+        currentEngineUserId(),
+      );
+      const dailyTradeTargetState = buildDailyTradeTargetState(todayTrades.length);
+      maybeLogDailyTradeTargetState(dailyTradeTargetState);
 
       const symbols: string[] = [
         ...(isOpen ? WATCHLIST_STOCKS : []),
@@ -2545,8 +2638,8 @@ export async function startTradingEngine(userId = 1) {
           let explorationTrade = false;
           const explorationRate =
             marketRegime?.regime === "uncertain"
-              ? ML_UNCERTAIN_EXPLORATION_RATE
-              : ML_EXPLORATION_RATE;
+              ? dailyTradeTargetState?.uncertainExplorationRate ?? ML_UNCERTAIN_EXPLORATION_RATE
+              : dailyTradeTargetState?.explorationRate ?? ML_EXPLORATION_RATE;
           if (
             runtimeConfig.liveModel === "logistic-v1" &&
             shadowSnapshot.logisticDecision === "skip" &&
@@ -2588,6 +2681,7 @@ export async function startTradingEngine(userId = 1) {
               strategyWeights,
               recentClosedTrades,
               nowIso: new Date().toISOString(),
+              minEffectiveConfidenceOverride: dailyTradeTargetState?.minEffectiveConfidence,
             });
             if (!executionFeasibility.allowed) {
               return {
@@ -2692,14 +2786,15 @@ export async function startTradingEngine(userId = 1) {
           }
         }
 
-        // Execute if strong enough (with throttle — ~40% chance to prevent overtrading)
+        // Execute if strong enough; the throttle can temporarily relax until the daily trade floor is met.
         if (
           openBotCount < MAX_OPEN_TRADES &&
           bestSignal &&
           bestSignal.strength > TRADE_MIN_SIGNAL_STRENGTH &&
           bestSignal.direction !== "neutral"
         ) {
-          if (Math.random() < TRADE_ENTRY_PROBABILITY) {
+          const entryProbability = dailyTradeTargetState?.entryProbability ?? TRADE_ENTRY_PROBABILITY;
+          if (Math.random() < entryProbability) {
             const created = await executeTrade(bestSignal, priceData);
             if (created) openBotCount += 1;
           }

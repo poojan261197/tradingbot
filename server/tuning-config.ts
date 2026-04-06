@@ -50,6 +50,11 @@ export const userTuningSettingsSchema = z.object({
   tradeMinSignalStrength: z.number().min(0).max(1),
   tradeEntryProbability: z.number().min(0).max(1),
   tradeMinEffectiveConfidence: z.number().min(0).max(1),
+  tradeMinDailyTarget: z.number().int().min(0).max(100),
+  tradeTargetEntryProbability: z.number().min(0).max(1),
+  tradeTargetMinEffectiveConfidence: z.number().min(0).max(1),
+  tradeTargetMlExplorationRate: z.number().min(0).max(0.5),
+  tradeTargetMlUncertainExplorationRate: z.number().min(0).max(0.5),
   tradeCorrelationLookback: z.number().int().min(10).max(60),
   tradeMaxOrderFractionOfBuyingPower: z.number().min(0.01).max(1),
   tradeCorrelationReduceAt: z.number().min(0.1).max(0.99),
@@ -112,6 +117,27 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
     tradeMinSignalStrength: parseFloatEnv("TRADE_MIN_SIGNAL_STRENGTH", 0.35, { min: 0, max: 1 }),
     tradeEntryProbability: parseFloatEnv("TRADE_ENTRY_PROBABILITY", 0.4, { min: 0, max: 1 }),
     tradeMinEffectiveConfidence: parseFloatEnv("TRADE_MIN_EFFECTIVE_CONFIDENCE", 0.08, { min: 0, max: 1 }),
+    tradeMinDailyTarget: parseIntEnv("TRADE_MIN_DAILY_TARGET", 10, { min: 0, max: 100 }),
+    tradeTargetEntryProbability: parseFloatEnv("TRADE_DAILY_TARGET_ENTRY_PROBABILITY", 0.8, {
+      min: 0,
+      max: 1,
+    }),
+    tradeTargetMinEffectiveConfidence: parseFloatEnv("TRADE_DAILY_TARGET_MIN_EFFECTIVE_CONFIDENCE", 0.05, {
+      min: 0,
+      max: 1,
+    }),
+    tradeTargetMlExplorationRate: parseFloatEnv("TRADE_DAILY_TARGET_ML_EXPLORATION_RATE", 0.12, {
+      min: 0,
+      max: 0.5,
+    }),
+    tradeTargetMlUncertainExplorationRate: parseFloatEnv(
+      "TRADE_DAILY_TARGET_ML_UNCERTAIN_EXPLORATION_RATE",
+      0.25,
+      {
+        min: 0,
+        max: 0.5,
+      },
+    ),
     tradeCorrelationLookback: parseIntEnv("TRADE_CORRELATION_LOOKBACK", 20, {
       min: 10,
       max: 60,
@@ -197,6 +223,13 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.TRADE_MIN_SIGNAL_STRENGTH = String(settings.tradeMinSignalStrength);
   process.env.TRADE_ENTRY_PROBABILITY = String(settings.tradeEntryProbability);
   process.env.TRADE_MIN_EFFECTIVE_CONFIDENCE = String(settings.tradeMinEffectiveConfidence);
+  process.env.TRADE_MIN_DAILY_TARGET = String(settings.tradeMinDailyTarget);
+  process.env.TRADE_DAILY_TARGET_ENTRY_PROBABILITY = String(settings.tradeTargetEntryProbability);
+  process.env.TRADE_DAILY_TARGET_MIN_EFFECTIVE_CONFIDENCE = String(settings.tradeTargetMinEffectiveConfidence);
+  process.env.TRADE_DAILY_TARGET_ML_EXPLORATION_RATE = String(settings.tradeTargetMlExplorationRate);
+  process.env.TRADE_DAILY_TARGET_ML_UNCERTAIN_EXPLORATION_RATE = String(
+    settings.tradeTargetMlUncertainExplorationRate,
+  );
   process.env.TRADE_CORRELATION_LOOKBACK = String(settings.tradeCorrelationLookback);
   process.env.TRADE_MAX_ORDER_FRACTION_OF_BUYING_POWER = String(settings.tradeMaxOrderFractionOfBuyingPower);
   process.env.TRADE_CORRELATION_REDUCE_AT = String(settings.tradeCorrelationReduceAt);
