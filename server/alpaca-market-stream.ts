@@ -49,9 +49,32 @@ let stockBackoffMs = 2000;
 let cryptoBackoffMs = 2000;
 let stockReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let cryptoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let stockSuspendUntil = 0;
+let cryptoSuspendUntil = 0;
+let stockSuspendReason: string | null = null;
+let cryptoSuspendReason: string | null = null;
+
+const CONNECTION_LIMIT_COOLDOWN_MS = clampInt(
+  process.env.ALPACA_WS_CONNECTION_LIMIT_COOLDOWN_MS,
+  5 * 60_000,
+  15_000,
+  30 * 60_000,
+);
+const AUTH_TIMEOUT_COOLDOWN_MS = clampInt(
+  process.env.ALPACA_WS_AUTH_TIMEOUT_COOLDOWN_MS,
+  60_000,
+  5_000,
+  10 * 60_000,
+);
 
 function clearTimer(t: ReturnType<typeof setTimeout> | null) {
   if (t) clearTimeout(t);
+}
+
+function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const parsed = parseInt(raw ?? "", 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
 }
 
 function parseMessages(raw: WebSocket.RawData): unknown[] {
@@ -77,12 +100,87 @@ function mergeTick(
   };
 }
 
+function pauseStreamReconnect(
+  stream: "stocks" | "crypto",
+  reason: string,
+  cooldownMs: number,
+): void {
+  const now = Date.now();
+  const nextUntil = now + cooldownMs;
+  const alreadySuspended = stream === "stocks" ? stockSuspendUntil > now : cryptoSuspendUntil > now;
+  const previousReason = stream === "stocks" ? stockSuspendReason : cryptoSuspendReason;
+
+  if (stream === "stocks") {
+    stockSubscribed = false;
+    stockSuspendUntil = Math.max(stockSuspendUntil, nextUntil);
+    stockSuspendReason = reason;
+    const ws = stockWs;
+    stockWs = null;
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!alreadySuspended || previousReason !== reason) {
+      console.warn(
+        `[alpaca-ws stocks] ${reason}; pausing reconnect for ${Math.ceil((stockSuspendUntil - now) / 1000)}s and falling back to REST`,
+      );
+    }
+    scheduleStockReconnect();
+    return;
+  }
+
+  cryptoSubscribed = false;
+  cryptoSuspendUntil = Math.max(cryptoSuspendUntil, nextUntil);
+  cryptoSuspendReason = reason;
+  const ws = cryptoWs;
+  cryptoWs = null;
+  if (ws) {
+    try {
+      ws.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  if (!alreadySuspended || previousReason !== reason) {
+    console.warn(
+      `[alpaca-ws crypto] ${reason}; pausing reconnect for ${Math.ceil((cryptoSuspendUntil - now) / 1000)}s and falling back to REST`,
+    );
+  }
+  scheduleCryptoReconnect();
+}
+
+function handleStreamControlError(
+  stream: "stocks" | "crypto",
+  message: Record<string, unknown>,
+): boolean {
+  const code = Number(message.code);
+  const rawMsg = String(message.msg ?? "").toLowerCase();
+
+  if (code === 406 || rawMsg.includes("connection limit exceeded")) {
+    pauseStreamReconnect(stream, "connection limit exceeded", CONNECTION_LIMIT_COOLDOWN_MS);
+    return true;
+  }
+
+  if (code === 404 && rawMsg.includes("auth timeout")) {
+    pauseStreamReconnect(stream, "auth timeout", AUTH_TIMEOUT_COOLDOWN_MS);
+    return true;
+  }
+
+  return false;
+}
+
 function handleStockMessages(raw: WebSocket.RawData) {
   for (const msg of parseMessages(raw)) {
     if (!msg || typeof msg !== "object") continue;
     const m = msg as Record<string, unknown>;
     const T = m.T as string | undefined;
     if (T === "error") {
+      if (handleStreamControlError("stocks", m)) {
+        continue;
+      }
       console.error("[alpaca-ws stocks]", JSON.stringify(m));
       continue;
     }
@@ -122,6 +220,9 @@ function handleCryptoMessages(raw: WebSocket.RawData) {
     const m = msg as Record<string, unknown>;
     const T = m.T as string | undefined;
     if (T === "error") {
+      if (handleStreamControlError("crypto", m)) {
+        continue;
+      }
       console.error("[alpaca-ws crypto]", JSON.stringify(m));
       continue;
     }
@@ -183,25 +284,41 @@ function subscribeCrypto() {
 function scheduleStockReconnect() {
   if (stopped) return;
   clearTimer(stockReconnectTimer);
+  const suspendedDelayMs =
+    stockSuspendUntil > Date.now() ? Math.max(1000, stockSuspendUntil - Date.now()) : null;
+  const delayMs = suspendedDelayMs ?? stockBackoffMs;
   stockReconnectTimer = setTimeout(() => {
     stockReconnectTimer = null;
     connectStockSocket();
-  }, stockBackoffMs);
-  stockBackoffMs = Math.min(60_000, Math.floor(stockBackoffMs * 1.7));
+  }, delayMs);
+  if (suspendedDelayMs == null) {
+    stockBackoffMs = Math.min(60_000, Math.floor(stockBackoffMs * 1.7));
+  }
 }
 
 function scheduleCryptoReconnect() {
   if (stopped) return;
   clearTimer(cryptoReconnectTimer);
+  const suspendedDelayMs =
+    cryptoSuspendUntil > Date.now() ? Math.max(1000, cryptoSuspendUntil - Date.now()) : null;
+  const delayMs = suspendedDelayMs ?? cryptoBackoffMs;
   cryptoReconnectTimer = setTimeout(() => {
     cryptoReconnectTimer = null;
     connectCryptoSocket();
-  }, cryptoBackoffMs);
-  cryptoBackoffMs = Math.min(60_000, Math.floor(cryptoBackoffMs * 1.7));
+  }, delayMs);
+  if (suspendedDelayMs == null) {
+    cryptoBackoffMs = Math.min(60_000, Math.floor(cryptoBackoffMs * 1.7));
+  }
 }
 
 function connectStockSocket() {
   if (stopped || !WS_ENABLED || stockSymbols.length === 0) return;
+  if (stockSuspendUntil > Date.now()) {
+    scheduleStockReconnect();
+    return;
+  }
+  stockSuspendUntil = 0;
+  stockSuspendReason = null;
 
   try {
     getAlpacaCredentialsOrThrow();
@@ -238,10 +355,21 @@ function connectStockSocket() {
   ws.on("message", (data) => handleStockMessages(data));
 
   ws.on("close", (code, reason) => {
+    if (stockWs === ws) {
+      stockWs = null;
+    }
     if (!stopped) {
-      console.warn(
-        `[alpaca-ws stocks] closed code=${code} reason=${reason.toString()} — reconnect in ${stockBackoffMs}ms`,
-      );
+      const cooldownMs =
+        stockSuspendUntil > Date.now() ? Math.max(1000, stockSuspendUntil - Date.now()) : 0;
+      if (cooldownMs > 0) {
+        console.warn(
+          `[alpaca-ws stocks] closed code=${code} reason=${reason.toString()} - reconnect paused for ${cooldownMs}ms (${stockSuspendReason ?? "cooldown active"})`,
+        );
+      } else {
+        console.warn(
+          `[alpaca-ws stocks] closed code=${code} reason=${reason.toString()} - reconnect in ${stockBackoffMs}ms`,
+        );
+      }
       scheduleStockReconnect();
     }
   });
@@ -253,6 +381,12 @@ function connectStockSocket() {
 
 function connectCryptoSocket() {
   if (stopped || !WS_ENABLED || cryptoSymbols.length === 0) return;
+  if (cryptoSuspendUntil > Date.now()) {
+    scheduleCryptoReconnect();
+    return;
+  }
+  cryptoSuspendUntil = 0;
+  cryptoSuspendReason = null;
 
   try {
     getAlpacaCredentialsOrThrow();
@@ -289,10 +423,21 @@ function connectCryptoSocket() {
   ws.on("message", (data) => handleCryptoMessages(data));
 
   ws.on("close", (code, reason) => {
+    if (cryptoWs === ws) {
+      cryptoWs = null;
+    }
     if (!stopped) {
-      console.warn(
-        `[alpaca-ws crypto] closed code=${code} reason=${reason.toString()} — reconnect in ${cryptoBackoffMs}ms`,
-      );
+      const cooldownMs =
+        cryptoSuspendUntil > Date.now() ? Math.max(1000, cryptoSuspendUntil - Date.now()) : 0;
+      if (cooldownMs > 0) {
+        console.warn(
+          `[alpaca-ws crypto] closed code=${code} reason=${reason.toString()} - reconnect paused for ${cooldownMs}ms (${cryptoSuspendReason ?? "cooldown active"})`,
+        );
+      } else {
+        console.warn(
+          `[alpaca-ws crypto] closed code=${code} reason=${reason.toString()} - reconnect in ${cryptoBackoffMs}ms`,
+        );
+      }
       scheduleCryptoReconnect();
     }
   });
@@ -320,6 +465,10 @@ export function stopMarketDataStreams(): void {
   clearTimer(cryptoReconnectTimer);
   stockReconnectTimer = null;
   cryptoReconnectTimer = null;
+  stockSuspendUntil = 0;
+  cryptoSuspendUntil = 0;
+  stockSuspendReason = null;
+  cryptoSuspendReason = null;
   stockSubscribed = false;
   cryptoSubscribed = false;
   if (stockWs) {
