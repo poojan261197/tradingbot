@@ -2820,7 +2820,6 @@ export async function startTradingEngine(userId = 1) {
       const entryGuard = await getEntryGuardStatus();
       if (!entryGuard.allowed) {
         maybeLogEntryGuard(entryGuard);
-        return;
       }
       const runtimeConfig = await storage.getMlRuntimeConfig(currentEngineUserId());
       const configuredLogisticModelVersion = resolveConfiguredLogisticModelVersion(runtimeConfig);
@@ -3002,8 +3001,25 @@ export async function startTradingEngine(userId = 1) {
           };
         });
 
+        const signalsToPersist = !entryGuard.allowed
+          ? evaluatedSignals.map((evaluated) => {
+            if (evaluated.status !== "candidate") {
+              return evaluated;
+            }
+            return {
+              ...evaluated,
+              allowed: false,
+              status: "execution_blocked" as const,
+              reason: appendRegimeContext(
+                `EXECUTION BLOCKED: Entry guard active [${entryGuard.reason}]. ${evaluated.reason}`,
+                marketRegime,
+              ),
+            };
+          })
+          : evaluatedSignals;
+
         // Always persist signals (do not skip when max open trades — that hid all signals)
-        for (const evaluated of evaluatedSignals) {
+        for (const evaluated of signalsToPersist) {
           try {
             const entryTime = new Date().toISOString();
             const shadowEvaluation = await storage.createShadowEvaluation({
@@ -3063,6 +3079,7 @@ export async function startTradingEngine(userId = 1) {
 
         // Execute if strong enough; the throttle can temporarily relax until the daily trade floor is met.
         if (
+          entryGuard.allowed &&
           openBotCount < MAX_OPEN_TRADES &&
           bestSignal &&
           bestSignal.strength > TRADE_MIN_SIGNAL_STRENGTH &&

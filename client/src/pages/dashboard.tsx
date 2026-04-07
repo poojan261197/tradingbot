@@ -587,7 +587,6 @@ const TUNING_SECTIONS: Array<{
       { key: "circuitBreakerDailyLossPct", label: "Daily loss %", description: "Trip the breaker when daily loss exceeds this percentage.", kind: "number", step: "0.001", min: 0.001, max: 0.25 },
       { key: "circuitBreakerConsecutiveLosses", label: "Consecutive losses", description: "Trip after this many consecutive non-exploration losses.", kind: "integer", step: "1", min: 1, max: 20 },
       { key: "circuitBreakerCooldownMinutes", label: "Breaker cooldown (min)", description: "Minutes to wait after a breaker trip.", kind: "integer", step: "1", min: 1, max: 1440 },
-      { key: "breakerResetCooldownMinutes", label: "Manual reset cooldown (min)", description: "Post-reset entry pause after a manual breaker reset.", kind: "integer", step: "1", min: 0, max: 240 },
       { key: "startupWarmupSeconds", label: "Startup warmup (sec)", description: "Delay new entries after worker start or restart.", kind: "integer", step: "1", min: 0, max: 1800 },
       { key: "restartEntryBlockMinutes", label: "Restart entry block (min)", description: "Longer entry block after a restart for sync safety.", kind: "integer", step: "1", min: 0, max: 240 },
     ],
@@ -1887,9 +1886,7 @@ export default function Dashboard() {
                 {resetCircuitBreaker.isPending ? "Resetting…" : "Reset"}
               </Button>
               <span className="text-[10px] text-muted-foreground">
-                {circuitBreaker.resetCooldown.active
-                  ? `Post-reset cooldown active for ${Math.ceil(circuitBreaker.resetCooldown.remainingSeconds / 60)} more min.`
-                  : `Auto-resume after ${circuitBreaker.config.cooldownMinutes} minutes unless reset manually.`}
+                Reset resumes entries immediately. Trip cooldown remains {circuitBreaker.config.cooldownMinutes} minutes.
               </span>
             </div>
           </CardContent>

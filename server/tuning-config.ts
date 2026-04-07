@@ -183,7 +183,7 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       min: 1,
       max: 1440,
     }),
-    breakerResetCooldownMinutes: parseIntEnv("BREAKER_RESET_COOLDOWN_MINUTES", 10, {
+    breakerResetCooldownMinutes: parseIntEnv("BREAKER_RESET_COOLDOWN_MINUTES", 0, {
       min: 0,
       max: 240,
     }),
@@ -208,7 +208,11 @@ export function serializeUserTuningSettings(settings: UserTuningSettings): strin
 }
 
 export function resolveEffectiveUserTuningSettings(settingsJson: string | null | undefined): UserTuningSettings {
-  return parseStoredUserTuningSettings(settingsJson) ?? getDefaultUserTuningSettings();
+  const base = parseStoredUserTuningSettings(settingsJson) ?? getDefaultUserTuningSettings();
+  return {
+    ...base,
+    breakerResetCooldownMinutes: 0,
+  };
 }
 
 export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void {

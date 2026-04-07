@@ -565,7 +565,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const defaults = getDefaultUserTuningSettings();
     const saved = await storage.getUserTuningConfig(userId);
     const parsedSaved = parseStoredUserTuningSettings(saved?.settingsJson);
-    const settings = parsedSaved ?? defaults;
+    const settings = resolveEffectiveUserTuningSettings(saved?.settingsJson);
     res.json({
       settings,
       defaults,
@@ -586,7 +586,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     const userId = getRequestUserId(req);
     const engine = getUserEngine(userId);
-    const row = await storage.saveUserTuningConfig(serializeUserTuningSettings(parsed.data), userId);
+    const normalizedSettings = {
+      ...parsed.data,
+      breakerResetCooldownMinutes: 0,
+    };
+    const row = await storage.saveUserTuningConfig(serializeUserTuningSettings(normalizedSettings), userId);
     if (engine.running) {
       await restartUserEngine(userId);
     }
@@ -595,7 +599,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       ok: true,
       restarted: engine.running,
       updatedAt: row.updatedAt,
-      settings: parsed.data,
+      settings: normalizedSettings,
       defaults: getDefaultUserTuningSettings(),
       source: "user" as const,
       engine: getUserEngine(userId),
