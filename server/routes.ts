@@ -24,6 +24,13 @@ import {
   summarizeHistoricalMlPerformance,
   trainLogisticModel,
 } from "./ml/model-training";
+import {
+  buildSignalLearningSummary,
+  buildSignalReplayDetail,
+  buildSignalReplayPage,
+  labelPendingSignalOutcomes,
+  trainSignalOpportunityModel,
+} from "./ml/signal-learning";
 import { summarizeShadowEvaluations } from "./ml/shadow-evaluation";
 import { buildAttributionReport } from "./analytics/strategy-attribution";
 import {
@@ -41,6 +48,7 @@ import {
   normalizeWeights,
   sumWeights,
 } from "./analytics/weight-recommender";
+import { getRSRankings } from "./market/relative-strength";
 import { describeTripReason } from "./risk/circuit-breaker";
 import {
   computeKellySizing,
@@ -84,6 +92,14 @@ const mlBackfillBodySchema = z.object({
 });
 
 const mlTrainBodySchema = z.object({
+  persist: z.boolean().optional(),
+});
+
+const signalOutcomeBackfillBodySchema = z.object({
+  limit: z.number().int().positive().max(5000).optional(),
+});
+
+const signalModelTrainBodySchema = z.object({
   persist: z.boolean().optional(),
 });
 
@@ -306,6 +322,35 @@ function getRuntimeSymbolPrice(userId: number, symbol: string) {
   return all.find((row) => row.symbol === symbol) ?? null;
 }
 
+function parseReconciliationDetails(raw: string | null | undefined) {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function mapReconciliationEntry(row: Awaited<ReturnType<typeof storage.getLatestReconciliation>>) {
+  if (!row) return null;
+  const checkedAtMs = new Date(row.checkedAt).getTime();
+  const minutesAgo = Number.isFinite(checkedAtMs)
+    ? Math.max(0, Math.round(((Date.now() - checkedAtMs) / 60_000) * 100) / 100)
+    : 0;
+  return {
+    checkedAt: row.checkedAt,
+    status: row.status as "clean" | "diverged" | "error",
+    brokerPositions: row.brokerPositionCount,
+    dbPositions: row.dbPositionCount,
+    divergenceCount: row.divergenceCount,
+    divergenceDetails: parseReconciliationDetails(row.divergenceDetails),
+    resolvedCount: row.resolvedCount ?? 0,
+    errorMessage: row.errorMessage ?? undefined,
+    minutesAgo,
+  };
+}
+
 export async function registerRoutes(httpServer: Server, app: Express): Promise<void> {
   attachChartWebSocket(httpServer);
 
@@ -384,6 +429,63 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       return next();
     }
     return requireAuth(req, res, next);
+  });
+
+  app.get("/api/health", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const [user, latestReconciliation, circuitBreakerStatus, openTrades, todayTrades] = await Promise.all([
+        storage.getUserById(userId),
+        storage.getLatestReconciliation(userId),
+        buildCircuitBreakerPayload(userId),
+        storage.getOpenTrades(userId),
+        storage.getTradesForTorontoDay(torontoTodayYmd(), userId),
+      ]);
+      const engine = getUserEngine(userId);
+      const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+      const mappedReconciliation = mapReconciliationEntry(latestReconciliation);
+
+      const engineStatus: "running" | "stopped" | "warming_up" | "error" =
+        !engine.running
+          ? "stopped"
+          : mappedReconciliation?.status === "error"
+            ? "error"
+            : runtimeSnapshot?.entryGuard.status === "warming_up"
+              ? "warming_up"
+              : "running";
+
+      res.json({
+        userId,
+        username: user?.username ?? req.user?.username ?? "unknown",
+        serverUptime: Math.floor(process.uptime()),
+        engineStatus,
+        lastReconciliation: mappedReconciliation,
+        circuitBreakerStatus: circuitBreakerStatus.status,
+        openTradeCount: openTrades.length,
+        todayTradeCount: todayTrades.length,
+      });
+    } catch (err) {
+      console.error("[health]", err);
+      res.status(500).json({
+        error: "Failed to build health payload",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/reconciliation/history", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const limit = parsePositiveIntQuery(req.query.limit, 20) ?? 20;
+      const rows = await storage.getReconciliationHistory(userId, limit);
+      res.json(rows.map((row) => mapReconciliationEntry(row)));
+    } catch (err) {
+      console.error("[reconciliation/history]", err);
+      res.status(500).json({
+        error: "Failed to fetch reconciliation history",
+        message: (err as Error).message,
+      });
+    }
   });
 
   app.get("/api/charts/bars", async (req, res) => {
@@ -562,6 +664,52 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  app.post("/api/admin/ml/backfill-signal-outcomes", async (req, res) => {
+    const parsed = signalOutcomeBackfillBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const report = await labelPendingSignalOutcomes(getRequestUserId(req), {
+        limit: parsed.data.limit,
+      });
+      res.json(report);
+    } catch (err) {
+      console.error("[admin/ml/backfill-signal-outcomes]", err);
+      res.status(500).json({
+        error: "Signal outcome labeling failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/admin/ml/train-signal-model", async (req, res) => {
+    const parsed = signalModelTrainBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const report = await trainSignalOpportunityModel(getRequestUserId(req), {
+        persist: parsed.data.persist !== false,
+      });
+      res.json(report);
+    } catch (err) {
+      console.error("[admin/ml/train-signal-model]", err);
+      res.status(500).json({
+        error: "Signal model training failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
   app.post("/api/admin/ml/promote", async (req, res) => {
     const parsed = mlPromoteBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -699,6 +847,82 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("[analytics/shadow-evaluation]", err);
       res.status(500).json({
         error: "Failed to build shadow summary",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/signal-learning/summary", async (req, res) => {
+    try {
+      res.json(await buildSignalLearningSummary(getRequestUserId(req)));
+    } catch (err) {
+      console.error("[analytics/signal-learning/summary]", err);
+      res.status(500).json({
+        error: "Failed to build signal learning summary",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/signal-replay", async (req, res) => {
+    try {
+      const page = parsePositiveIntQuery(req.query.page, 1) ?? 1;
+      const limit = parsePositiveIntQuery(req.query.limit, 50) ?? 50;
+      const symbol =
+        typeof req.query.symbol === "string" && req.query.symbol.trim().length > 0
+          ? req.query.symbol.trim()
+          : null;
+      const strategy =
+        typeof req.query.strategy === "string" && req.query.strategy.trim().length > 0
+          ? req.query.strategy.trim()
+          : null;
+      const verdict =
+        req.query.verdict === "correct" ||
+        req.query.verdict === "incorrect" ||
+        req.query.verdict === "mixed" ||
+        req.query.verdict === "neutral" ||
+        req.query.verdict === "all"
+          ? req.query.verdict
+          : null;
+      const day =
+        typeof req.query.day === "string" && isValidCalendarDayParam(req.query.day)
+          ? req.query.day
+          : null;
+      res.json(
+        await buildSignalReplayPage({
+          userId: getRequestUserId(req),
+          page,
+          limit,
+          symbol,
+          strategy,
+          verdict,
+          day,
+        }),
+      );
+    } catch (err) {
+      console.error("[analytics/signal-replay]", err);
+      res.status(500).json({
+        error: "Failed to build signal replay page",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/analytics/signal-replay/:id", async (req, res) => {
+    try {
+      const signalId = parseInt(String(req.params.id ?? ""), 10);
+      if (!Number.isFinite(signalId) || signalId <= 0) {
+        return res.status(400).json({ error: "Invalid signal id" });
+      }
+      const detail = await buildSignalReplayDetail(getRequestUserId(req), signalId);
+      if (!detail) {
+        return res.status(404).json({ error: "Signal replay not found" });
+      }
+      res.json(detail);
+    } catch (err) {
+      console.error("[analytics/signal-replay/:id]", err);
+      res.status(500).json({
+        error: "Failed to build signal replay detail",
         message: (err as Error).message,
       });
     }
@@ -873,11 +1097,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/analytics/daily-report", async (req, res) => {
     try {
       const calendarDay = resolveQueryCalendarDay(req.query.date ?? req.query.day);
-      const [trades, signals, circuitBreakerState, runtimeConfig] = await Promise.all([
+      const [trades, signals, circuitBreakerState, runtimeConfig, reconciliationHistory] = await Promise.all([
         storage.getTradesForTorontoDay(calendarDay, getRequestUserId(req)),
         storage.getSignalsForTorontoDay(calendarDay, 100000, getRequestUserId(req)),
         storage.getCircuitBreakerState(calendarDay, getRequestUserId(req)),
         storage.getMlRuntimeConfig(getRequestUserId(req)),
+        storage.getReconciliationHistory(getRequestUserId(req), 5000),
       ]);
       res.json(
         buildDailyReport({
@@ -886,6 +1111,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           signals,
           circuitBreakerState,
           liveModel: runtimeConfig.liveModel,
+          reconciliationChecks: reconciliationHistory.filter((row) => row.checkedAt.startsWith(calendarDay)),
         }),
       );
     } catch (err) {
@@ -1144,6 +1370,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const marketData = runtimeSnapshot?.marketData ?? { stocks: [], crypto: [] };
     const marketRegime = runtimeSnapshot?.primaryMarketRegime ?? null;
     const watchlistConfig = runtimeSnapshot?.watchlistConfig ?? getWatchlistConfig();
+    const rsRankings = await getRSRankings(watchlistConfig.stocks, userId).catch(() => new Map());
     const mlSummary = summarizeHistoricalMlPerformance(closedTrades.slice(0, 500));
     const mlTrainingReport = buildCalibrationReport(closedTrades.slice(0, 500), latestMlModel);
     const openBotBySymbol = new Map(
@@ -1310,6 +1537,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       mlDecision: normalizeMlDecision(signal.mlDecision),
       mlThreshold: signal.mlThreshold ?? null,
       mlModel: signal.mlModel ?? null,
+      relativeStrengthTier: rsRankings.get(signal.symbol)?.tier ?? "neutral",
+      relativeStrengthDelta: rsRankings.get(signal.symbol)?.vsSpyDelta ?? null,
     }));
 
     res.json({
@@ -1467,7 +1696,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       // Import watchlist from trading-engine
       const { WATCHLIST_STOCKS } = await import("./trading-engine");
-      const sentiments = await getBatchSentiment(WATCHLIST_STOCKS);
+      const sentiments = await getBatchSentiment(WATCHLIST_STOCKS, getRequestUserId(_req));
       res.json(sentiments);
     } catch (err) {
       console.error("[sentiment] Failed to fetch batch sentiment:", err);
@@ -1486,7 +1715,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     try {
       const { symbol } = req.params;
-      const sentiment = await getBatchSentiment([symbol]);
+      const sentiment = await getBatchSentiment([symbol], getRequestUserId(req));
       res.json(sentiment[symbol] || null);
     } catch (err) {
       console.error("[sentiment] Failed to fetch sentiment:", err);
@@ -1519,7 +1748,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     try {
       const { symbol, direction } = parsed.data;
-      const sentiments = await getBatchSentiment([symbol]);
+      const sentiments = await getBatchSentiment([symbol], getRequestUserId(req));
       const sentiment = sentiments[symbol];
 
       if (!sentiment || sentiment.confidence < 0.3) {

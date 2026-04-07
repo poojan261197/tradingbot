@@ -13,6 +13,8 @@ import type {
   ExternalApiKeysRow,
   MlModelRow,
   InsertMlModel,
+  SignalMlModelRow,
+  InsertSignalMlModel,
   ShadowEvaluationRow,
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
@@ -23,6 +25,8 @@ import type {
   DeferredLiquidationRow,
   WeightRecommendationLogRow,
   InsertWeightRecommendationLog,
+  ReconciliationLogRow,
+  InsertReconciliationLog,
   UserRow,
   InsertUser,
   SessionRow,
@@ -46,6 +50,7 @@ export class MemStorage implements IStorage {
   private portfolioByUser: Map<number, Portfolio> = new Map();
   private equityCurveByUser: Map<number, { timestamp: string; value: number }[]> = new Map();
   private latestMlModelByUser: Map<number, MlModelRow> = new Map();
+  private latestSignalMlModelByUser: Map<number, SignalMlModelRow> = new Map();
   private shadowEvaluations: Map<number, ShadowEvaluationRow> = new Map();
   private shadowEvaluationId = 1;
   private mlRuntimeConfigByUser: Map<number, MlRuntimeConfigRow> = new Map();
@@ -53,6 +58,7 @@ export class MemStorage implements IStorage {
   private circuitBreakerByDate: Map<string, CircuitBreakerStateRow> = new Map();
   private deferredLiquidations: Map<string, DeferredLiquidationRow> = new Map();
   private weightRecommendationLog: WeightRecommendationLogRow[] = [];
+  private reconciliationHistoryByUser: Map<number, ReconciliationLogRow[]> = new Map();
 
   constructor() {
     const now = new Date().toISOString();
@@ -178,11 +184,13 @@ export class MemStorage implements IStorage {
     for (const key of Array.from(this.sentimentCache.keys())) {
       if (key.startsWith(`${userId}:`)) this.sentimentCache.delete(key);
     }
+    this.reconciliationHistoryByUser.delete(userId);
 
     this.portfolioByUser.delete(userId);
     this.equityCurveByUser.delete(userId);
     this.agentRewards.delete(userId);
     this.latestMlModelByUser.delete(userId);
+    this.latestSignalMlModelByUser.delete(userId);
     this.mlRuntimeConfigByUser.delete(userId);
     this.userTuningConfigByUser.delete(userId);
     this.users.delete(userId);
@@ -314,12 +322,20 @@ export class MemStorage implements IStorage {
       .slice(0, limit);
   }
 
+  async getSignalById(id: number, userId = 1): Promise<Signal | undefined> {
+    const signal = this.signals.get(id);
+    if (!signal || signal.userId !== userId) return undefined;
+    return signal;
+  }
+
   async createSignal(signal: InsertSignal, userId = 1): Promise<Signal> {
     const id = this.signalId++;
     const newSignal: Signal = {
       ...signal,
       id,
       userId,
+      baseSymbol: signal.baseSymbol ?? null,
+      assetType: signal.assetType ?? null,
       rawDirection: signal.rawDirection ?? null,
       rawStrength: signal.rawStrength ?? null,
       status: signal.status ?? "candidate",
@@ -328,9 +344,66 @@ export class MemStorage implements IStorage {
       mlDecision: signal.mlDecision ?? null,
       mlThreshold: signal.mlThreshold ?? null,
       mlModel: signal.mlModel ?? null,
+      referencePrice: signal.referencePrice ?? null,
+      featureSnapshotJson: signal.featureSnapshotJson ?? null,
+      shadowSnapshotJson: signal.shadowSnapshotJson ?? null,
+      outcomeSummaryJson: signal.outcomeSummaryJson ?? null,
+      outcomePrimaryLabel: signal.outcomePrimaryLabel ?? null,
+      outcomePrimaryReturnPct: signal.outcomePrimaryReturnPct ?? null,
+      mfePct: signal.mfePct ?? null,
+      maePct: signal.maePct ?? null,
+      outcomeResolvedAt: signal.outcomeResolvedAt ?? null,
     };
     this.signals.set(id, newSignal);
     return newSignal;
+  }
+
+  async updateSignal(id: number, updates: Partial<Signal>, userId = 1): Promise<Signal | undefined> {
+    const existing = this.signals.get(id);
+    if (!existing || existing.userId !== userId) return undefined;
+    const next: Signal = { ...existing, ...updates, id: existing.id, userId: existing.userId };
+    this.signals.set(id, next);
+    return next;
+  }
+
+  async getSignalsPendingOutcomeResolution(beforeIso: string, limit = 100, userId = 1): Promise<Signal[]> {
+    const beforeMs = new Date(beforeIso).getTime();
+    return Array.from(this.signals.values())
+      .filter((signal) => {
+        if (signal.userId !== userId) return false;
+        if (signal.outcomeResolvedAt) return false;
+        const signalMs = new Date(signal.timestamp).getTime();
+        return Number.isFinite(signalMs) && signalMs <= beforeMs;
+      })
+      .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
+      .slice(0, limit);
+  }
+
+  async getResolvedSignals(limit = 250, userId = 1): Promise<Signal[]> {
+    return Array.from(this.signals.values())
+      .filter((signal) => signal.userId === userId && signal.outcomeResolvedAt != null)
+      .sort((a, b) => new Date(b.outcomeResolvedAt ?? b.timestamp).getTime() - new Date(a.outcomeResolvedAt ?? a.timestamp).getTime())
+      .slice(0, limit);
+  }
+
+  async getSignalLearningStats(userId = 1): Promise<{
+    totalSignals: number;
+    resolvedSignals: number;
+    correctSignals: number;
+    incorrectSignals: number;
+    mixedSignals: number;
+    neutralSignals: number;
+  }> {
+    const userSignals = Array.from(this.signals.values()).filter((signal) => signal.userId === userId);
+    const resolvedSignals = userSignals.filter((signal) => signal.outcomeResolvedAt != null);
+    return {
+      totalSignals: userSignals.length,
+      resolvedSignals: resolvedSignals.length,
+      correctSignals: resolvedSignals.filter((signal) => signal.outcomePrimaryLabel === "correct").length,
+      incorrectSignals: resolvedSignals.filter((signal) => signal.outcomePrimaryLabel === "incorrect").length,
+      mixedSignals: resolvedSignals.filter((signal) => signal.outcomePrimaryLabel === "mixed").length,
+      neutralSignals: resolvedSignals.filter((signal) => signal.outcomePrimaryLabel === "neutral").length,
+    };
   }
 
   async getPortfolio(userId = 1): Promise<Portfolio> {
@@ -417,6 +490,11 @@ export class MemStorage implements IStorage {
       id,
       userId,
       articleCount: sentiment.articleCount ?? 0,
+      direction: sentiment.direction ?? null,
+      reasoning: sentiment.reasoning ?? null,
+      catalysts: sentiment.catalysts ?? null,
+      timeHorizon: sentiment.timeHorizon ?? null,
+      modelUsed: sentiment.modelUsed ?? null,
     };
     this.sentimentCache.set(`${userId}:${sentiment.symbol}`, result);
     return result;
@@ -433,6 +511,34 @@ export class MemStorage implements IStorage {
       .sort(
       (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
     );
+  }
+
+  async upsertReconciliationStatus(userId: number, entry: InsertReconciliationLog): Promise<void> {
+    const history = this.reconciliationHistoryByUser.get(userId) ?? [];
+    const row: ReconciliationLogRow = {
+      id: history.length + 1,
+      userId,
+      checkedAt: entry.checkedAt,
+      brokerPositionCount: entry.brokerPositionCount,
+      dbPositionCount: entry.dbPositionCount,
+      divergenceCount: entry.divergenceCount,
+      divergenceDetails: entry.divergenceDetails ?? null,
+      status: entry.status,
+      resolvedCount: entry.resolvedCount ?? 0,
+      errorMessage: entry.errorMessage ?? null,
+    };
+    history.push(row);
+    this.reconciliationHistoryByUser.set(userId, history);
+  }
+
+  async getLatestReconciliation(userId: number): Promise<ReconciliationLogRow | null> {
+    const history = this.reconciliationHistoryByUser.get(userId) ?? [];
+    return history.length > 0 ? history[history.length - 1] : null;
+  }
+
+  async getReconciliationHistory(userId: number, limit: number): Promise<ReconciliationLogRow[]> {
+    const history = this.reconciliationHistoryByUser.get(userId) ?? [];
+    return history.slice(-Math.max(1, limit)).reverse();
   }
 
   // ============================================================
@@ -491,6 +597,43 @@ export class MemStorage implements IStorage {
       trainedAt: model.trainedAt,
     };
     this.latestMlModelByUser.set(userId, row);
+    return row;
+  }
+
+  async getLatestSignalMlModel(userId = 1): Promise<SignalMlModelRow | undefined> {
+    return this.latestSignalMlModelByUser.get(userId);
+  }
+
+  async getSignalMlModel(version: string, userId = 1): Promise<SignalMlModelRow | undefined> {
+    const row = this.latestSignalMlModelByUser.get(userId);
+    if (row?.version === version) return row;
+    return undefined;
+  }
+
+  async saveSignalMlModel(model: InsertSignalMlModel, userId = 1): Promise<SignalMlModelRow> {
+    const current = this.latestSignalMlModelByUser.get(userId);
+    const nextId = (current?.id ?? 0) + 1;
+    const row: SignalMlModelRow = {
+      id: nextId,
+      userId,
+      version: model.version,
+      modelType: model.modelType,
+      featureNamesJson: model.featureNamesJson,
+      droppedFeatureNamesJson: model.droppedFeatureNamesJson,
+      coefficientsJson: model.coefficientsJson,
+      intercept: model.intercept,
+      normalizationJson: model.normalizationJson,
+      trainSampleCount: model.trainSampleCount,
+      holdoutSampleCount: model.holdoutSampleCount,
+      trainAuc: model.trainAuc ?? null,
+      holdoutAuc: model.holdoutAuc ?? null,
+      trainBrier: model.trainBrier ?? null,
+      holdoutBrier: model.holdoutBrier ?? null,
+      metadataJson: model.metadataJson ?? null,
+      reportJson: model.reportJson ?? null,
+      trainedAt: model.trainedAt,
+    };
+    this.latestSignalMlModelByUser.set(userId, row);
     return row;
   }
 

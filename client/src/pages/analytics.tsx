@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { Fragment, useMemo, useState } from "react";
+﻿import type { ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { DISPLAY_TIMEZONE } from "@shared/toronto-time";
 import { cn } from "@/lib/utils";
@@ -55,6 +55,7 @@ type RangeOption = "30" | "90" | "365" | "all";
 type TradeSortBy = "entryTime" | "profitLoss" | "holdMinutes";
 type TradeSortDir = "asc" | "desc";
 type TradeOutcomeFilter = "all" | "win" | "loss" | "breakeven";
+type SignalActionKind = "backfill" | "train";
 
 interface PerformanceSummary {
   totalTrades: number;
@@ -151,6 +152,130 @@ interface TradeLogResponse {
   page: number;
 }
 
+type SignalVerdictFilter = "all" | "correct" | "incorrect" | "mixed" | "neutral";
+
+interface SignalLearningSummary {
+  primaryHorizon: string;
+  totalSignals: number;
+  resolvedSignals: number;
+  clearSignals: number;
+  correctSignals: number;
+  incorrectSignals: number;
+  mixedSignals: number;
+  neutralSignals: number;
+  correctRate: number | null;
+  latestModel: {
+    version: string;
+    trainedAt: string;
+    holdoutAuc: number | null;
+    holdoutBrier: number | null;
+    sampleSize: number;
+    clearSignals: number;
+  } | null;
+}
+
+interface SignalReplayRow {
+  id: number;
+  symbol: string;
+  baseSymbol: string;
+  assetType: string;
+  strategy: string;
+  direction: "bullish" | "bearish" | "neutral";
+  status: string;
+  strength: number;
+  timestamp: string;
+  referencePrice: number | null;
+  mlProbability: number | null;
+  mlConfidence: number | null;
+  mlModel: string | null;
+  primaryOutcome: {
+    verdict: SignalVerdictFilter | null;
+    forwardReturnPct: number | null;
+    directionalReturnPct: number | null;
+    maxFavorableExcursionPct: number | null;
+    maxAdverseExcursionPct: number | null;
+  };
+  shadowSnapshot: {
+    liveModel: string;
+    liveProbability: number;
+    liveDecision: string;
+    heuristicProbability: number;
+    heuristicDecision: string;
+    logisticProbability: number | null;
+    logisticDecision: string | null;
+    agreedOnDecision: boolean;
+    opportunityModel?: string | null;
+    opportunityProbability?: number | null;
+    opportunityConfidence?: number | null;
+    opportunityDecision?: "promising" | "weak" | null;
+    opportunityThreshold?: number | null;
+    opportunitySummary?: string | null;
+    bypassReason?: string;
+  } | null;
+}
+
+interface SignalReplayPage {
+  signals: SignalReplayRow[];
+  total: number;
+  page: number;
+  limit: number;
+}
+
+interface SignalReplayDetail extends SignalReplayRow {
+  reason: string;
+  outcomes: Array<{
+    horizon: "5m" | "15m" | "30m" | "60m" | "eod";
+    minutes: number | null;
+    targetTime: string;
+    endPrice: number;
+    forwardReturnPct: number;
+    directionalReturnPct: number;
+    maxFavorableExcursionPct: number;
+    maxAdverseExcursionPct: number;
+    verdict: SignalVerdictFilter;
+  }>;
+  featureSnapshot: Record<string, unknown> | null;
+  chart: Array<{
+    timestamp: string;
+    price: number;
+    relativeReturnPct: number;
+  }>;
+  chartWindow: {
+    start: string;
+    end: string;
+  };
+}
+
+interface SignalOutcomeBackfillResponse {
+  scanned: number;
+  resolved: number;
+}
+
+interface SignalOpportunityTrainingReport {
+  status: "not_ready" | "trained";
+  model: string | null;
+  primaryHorizon: string;
+  sampleSize: number;
+  clearSignals: number;
+  mixedSignals: number;
+  neutralSignals: number;
+  trainSampleCount: number;
+  holdoutSampleCount: number;
+  baselineHitRate: number | null;
+  candidateAuc: number | null;
+  candidateBrier: number | null;
+  candidateAccuracy: number | null;
+  featureCoefficients: Array<{
+    feature: string;
+    coefficient: number | null;
+    status: "used" | "dropped";
+    note?: string;
+  }>;
+  droppedFeatures: string[];
+  trainedAt: string | null;
+  note?: string;
+}
+
 interface CumulativeTradePoint {
   tradeNumber: number;
   cumulativePnL: number;
@@ -170,9 +295,24 @@ const RANGE_LABELS: Record<RangeOption, string> = {
 
 const STRATEGY_OPTIONS = ["all", "momentum", "sentiment", "mean_reversion", "options"] as const;
 const OUTCOME_OPTIONS: TradeOutcomeFilter[] = ["all", "win", "loss", "breakeven"];
+const SIGNAL_VERDICT_OPTIONS: SignalVerdictFilter[] = ["all", "correct", "incorrect", "mixed", "neutral"];
 
 async function fetchJson<T>(url: string): Promise<T> {
   const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(await response.text());
+  }
+  return response.json() as Promise<T>;
+}
+
+async function postJson<T>(url: string, body: unknown): Promise<T> {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
   if (!response.ok) {
     throw new Error(await response.text());
   }
@@ -232,6 +372,7 @@ function formatStrategyLabel(strategy: string): string {
   if (strategy === "options") return "Options";
   return strategy;
 }
+
 function formatHoldMinutes(value: number): string {
   const rounded = Math.round(value);
   if (rounded >= 60) {
@@ -240,6 +381,23 @@ function formatHoldMinutes(value: number): string {
     return minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
   }
   return `${rounded}m`;
+}
+
+function formatVerdictLabel(verdict: SignalVerdictFilter | null | undefined): string {
+  if (!verdict) return "pending";
+  return verdict.replace("_", " ");
+}
+
+function formatMinutesAgo(value: string | null | undefined): string {
+  if (!value) return "-";
+  const timestamp = new Date(value).getTime();
+  if (!Number.isFinite(timestamp)) return "-";
+  const diffMinutes = Math.max(0, Math.round((Date.now() - timestamp) / 60000));
+  if (diffMinutes < 1) return "<1m ago";
+  if (diffMinutes < 60) return `${diffMinutes}m ago`;
+  const hours = Math.floor(diffMinutes / 60);
+  const minutes = diffMinutes % 60;
+  return minutes === 0 ? `${hours}h ago` : `${hours}h ${minutes}m ago`;
 }
 
 function getDateFromRange(range: RangeOption): string | null {
@@ -326,6 +484,28 @@ function getStrategyColor(strategy: string): string {
   if (strategy === "sentiment") return "#f59e0b";
   if (strategy === "options") return "#10b981";
   return "#94a3b8";
+}
+
+function getSignalVerdictTone(verdict: SignalVerdictFilter | null | undefined): string {
+  if (verdict === "correct") return "border-emerald-500/25 text-emerald-300";
+  if (verdict === "incorrect") return "border-rose-500/25 text-rose-300";
+  if (verdict === "mixed") return "border-amber-500/25 text-amber-300";
+  if (verdict === "neutral") return "border-slate-700 text-slate-300";
+  return "border-slate-800 text-slate-500";
+}
+
+function getSignalVerdictTextTone(verdict: SignalVerdictFilter | null | undefined): string {
+  if (verdict === "correct") return "text-emerald-300";
+  if (verdict === "incorrect") return "text-rose-300";
+  if (verdict === "mixed") return "text-amber-300";
+  if (verdict === "neutral") return "text-slate-300";
+  return "text-slate-500";
+}
+
+function getSignalDirectionTone(direction: SignalReplayRow["direction"]): string {
+  if (direction === "bullish") return "border-emerald-500/25 text-emerald-300";
+  if (direction === "bearish") return "border-rose-500/25 text-rose-300";
+  return "border-slate-700 text-slate-300";
 }
 
 function SectionTitle(props: {
@@ -471,6 +651,14 @@ export default function AnalyticsPage() {
   const [sortBy, setSortBy] = useState<TradeSortBy>("entryTime");
   const [sortDir, setSortDir] = useState<TradeSortDir>("desc");
   const [expandedTradeId, setExpandedTradeId] = useState<number | null>(null);
+  const [signalPage, setSignalPage] = useState(1);
+  const [signalStrategyFilter, setSignalStrategyFilter] = useState<string>("all");
+  const [signalVerdictFilter, setSignalVerdictFilter] = useState<SignalVerdictFilter>("all");
+  const [signalSymbolFilter, setSignalSymbolFilter] = useState("");
+  const [signalDayFilter, setSignalDayFilter] = useState("");
+  const [selectedSignalId, setSelectedSignalId] = useState<number | null>(null);
+  const [signalActionBusy, setSignalActionBusy] = useState<SignalActionKind | null>(null);
+  const [signalActionFeedback, setSignalActionFeedback] = useState<string | null>(null);
 
   const summaryQuery = useQuery({
     queryKey: ["performance-summary"],
@@ -543,12 +731,50 @@ export default function AnalyticsPage() {
       ),
   });
 
+  const signalSummaryQuery = useQuery({
+    queryKey: ["signal-learning-summary"],
+    queryFn: () => fetchJson<SignalLearningSummary>("/api/analytics/signal-learning/summary"),
+  });
+
+  const signalReplayQuery = useQuery({
+    queryKey: [
+      "signal-replay",
+      signalPage,
+      signalStrategyFilter,
+      signalVerdictFilter,
+      signalSymbolFilter,
+      signalDayFilter,
+    ],
+    queryFn: () =>
+      fetchJson<SignalReplayPage>(
+        `/api/analytics/signal-replay${buildQueryString({
+          page: signalPage,
+          limit: 25,
+          strategy: signalStrategyFilter === "all" ? null : signalStrategyFilter,
+          verdict: signalVerdictFilter === "all" ? null : signalVerdictFilter,
+          symbol: signalSymbolFilter || null,
+          day: signalDayFilter || null,
+        })}`,
+      ),
+  });
+
+  const signalDetailQuery = useQuery({
+    queryKey: ["signal-replay-detail", selectedSignalId],
+    enabled: selectedSignalId != null,
+    queryFn: () => fetchJson<SignalReplayDetail>(`/api/analytics/signal-replay/${selectedSignalId}`),
+  });
+
   const summary = summaryQuery.data;
   const dailyRows = dailyQuery.data ?? [];
   const strategyRows = strategyQuery.data ?? [];
   const tradeRows = tradeLogQuery.data?.trades ?? [];
   const totalTrades = tradeLogQuery.data?.total ?? 0;
   const totalTradePages = Math.max(1, Math.ceil(totalTrades / 50));
+  const signalLearningSummary = signalSummaryQuery.data;
+  const signalRows = signalReplayQuery.data?.signals ?? [];
+  const totalSignals = signalReplayQuery.data?.total ?? 0;
+  const totalSignalPages = Math.max(1, Math.ceil(totalSignals / (signalReplayQuery.data?.limit ?? 25)));
+  const selectedSignal = signalDetailQuery.data ?? null;
 
   const cumulativeRows = useMemo(
     () => buildCumulativeTrades(cumulativeTradesQuery.data?.trades ?? []),
@@ -590,6 +816,44 @@ export default function AnalyticsPage() {
     setSortDir(nextSortBy === "entryTime" ? "desc" : "asc");
   };
 
+  useEffect(() => {
+    if (!signalRows.length) {
+      setSelectedSignalId(null);
+      return;
+    }
+    if (selectedSignalId == null || !signalRows.some((row) => row.id === selectedSignalId)) {
+      setSelectedSignalId(signalRows[0]!.id);
+    }
+  }, [signalRows, selectedSignalId]);
+
+  async function runSignalAction(kind: SignalActionKind) {
+    setSignalActionBusy(kind);
+    setSignalActionFeedback(null);
+    try {
+      if (kind === "backfill") {
+        const result = await postJson<SignalOutcomeBackfillResponse>("/api/admin/ml/backfill-signal-outcomes", {});
+        setSignalActionFeedback(`Resolved ${result.resolved} of ${result.scanned} pending signals.`);
+      } else {
+        const result = await postJson<SignalOpportunityTrainingReport>("/api/admin/ml/train-signal-model", {});
+        const modelLabel = result.model ?? "not-ready";
+        setSignalActionFeedback(
+          result.status === "trained"
+            ? `Trained ${modelLabel} on ${result.clearSignals} clear signals.`
+            : result.note ?? `Signal model ${modelLabel} is not ready yet.`,
+        );
+      }
+      await Promise.all([
+        signalSummaryQuery.refetch(),
+        signalReplayQuery.refetch(),
+        selectedSignalId != null ? signalDetailQuery.refetch() : Promise.resolve(),
+      ]);
+    } catch (error) {
+      setSignalActionFeedback(error instanceof Error ? error.message : "Signal action failed.");
+    } finally {
+      setSignalActionBusy(null);
+    }
+  }
+
   return (
     <div className="min-h-screen bg-[#050816] text-slate-100">
       <TopNav
@@ -598,9 +862,9 @@ export default function AnalyticsPage() {
       >
         <Badge
           variant="outline"
-          className="border-emerald-900 bg-emerald-950/40 font-mono text-[10px] uppercase tracking-[0.18em] text-emerald-300"
+          className="border-sky-900 bg-sky-950/40 font-mono text-[10px] uppercase tracking-[0.18em] text-sky-300"
         >
-          Read-only
+          Replay + Training
         </Badge>
       </TopNav>
 
@@ -716,7 +980,7 @@ export default function AnalyticsPage() {
                     contentStyle={{ backgroundColor: "#020617", borderColor: "rgba(51,65,85,0.8)", borderRadius: "8px", fontSize: "11px" }}
                     formatter={(value: number, _name, item) => [
                       formatSignedCurrency(Number(value)),
-                      `P&L � ${item.payload.tradeCount} trades � ${formatRatioPct(item.payload.winRate)}`,
+                      `P&L · ${item.payload.tradeCount} trades · ${formatRatioPct(item.payload.winRate)}`,
                     ]}
                     labelFormatter={(label) => `Toronto ${formatDateLabel(label)}`}
                   />
@@ -909,6 +1173,500 @@ export default function AnalyticsPage() {
           </TerminalPanel>
         </section>
 
+        <section className="grid gap-4 xl:grid-cols-[0.92fr_1.08fr]">
+          <TerminalPanel
+            header={
+              <CardHeader className="border-b border-slate-900 px-3 py-3">
+                <SectionTitle
+                  kicker="Opportunity Model"
+                  title="Signal Replay"
+                  description="Every labeled signal, what the model thought at the time, and how the underlying moved after the call."
+                  right={
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={signalActionBusy != null}
+                        className="border-slate-800 bg-slate-950 text-xs text-slate-300 hover:bg-slate-900"
+                        onClick={() => runSignalAction("backfill")}
+                      >
+                        {signalActionBusy === "backfill" ? "Resolving..." : "Resolve labels"}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={signalActionBusy != null}
+                        className="border-slate-800 bg-slate-950 text-xs text-slate-300 hover:bg-slate-900"
+                        onClick={() => runSignalAction("train")}
+                      >
+                        {signalActionBusy === "train" ? "Training..." : "Train model"}
+                      </Button>
+                    </div>
+                  }
+                />
+              </CardHeader>
+            }
+          >
+            <div className="mb-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+              <StatBlock
+                label="Signals"
+                value={signalLearningSummary ? String(signalLearningSummary.totalSignals) : "-"}
+                tone="text-slate-100"
+              />
+              <StatBlock
+                label="Resolved"
+                value={
+                  signalLearningSummary
+                    ? `${signalLearningSummary.resolvedSignals} / ${signalLearningSummary.totalSignals}`
+                    : "-"
+                }
+              />
+              <StatBlock
+                label="Correct Rate"
+                value={
+                  signalLearningSummary?.correctRate != null
+                    ? formatRatioPct(signalLearningSummary.correctRate, 1)
+                    : "-"
+                }
+                tone={
+                  signalLearningSummary?.correctRate != null
+                    ? getWinRateTone(signalLearningSummary.correctRate)
+                    : undefined
+                }
+              />
+              <StatBlock
+                label="Latest Model"
+                value={signalLearningSummary?.latestModel?.version ?? "-"}
+                tone="text-sky-300"
+              />
+            </div>
+
+            {signalLearningSummary?.latestModel ? (
+              <div className="mb-3 rounded-md border border-slate-900 bg-slate-950/70 p-3 text-[11px] text-slate-400">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span>Trained {formatMinutesAgo(signalLearningSummary.latestModel.trainedAt)}</span>
+                  <span>AUC {signalLearningSummary.latestModel.holdoutAuc?.toFixed(3) ?? "-"}</span>
+                  <span>Brier {signalLearningSummary.latestModel.holdoutBrier?.toFixed(3) ?? "-"}</span>
+                  <span>{signalLearningSummary.latestModel.clearSignals} clear signals</span>
+                </div>
+              </div>
+            ) : null}
+
+            {signalActionFeedback ? (
+              <div className="mb-3 rounded-md border border-slate-900 bg-slate-950/70 px-3 py-2 text-[11px] text-slate-300">
+                {signalActionFeedback}
+              </div>
+            ) : null}
+
+            <div className="mb-3 rounded-md border border-slate-900 bg-slate-950/70 p-3">
+              <div className="mb-3 flex items-center gap-2 text-[10px] uppercase tracking-[0.18em] text-slate-500">
+                <Filter className="h-3.5 w-3.5" />
+                Replay filters
+              </div>
+              <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-5">
+                <Select
+                  value={signalStrategyFilter}
+                  onValueChange={(value) => {
+                    setSignalStrategyFilter(value);
+                    setSignalPage(1);
+                  }}
+                >
+                  <SelectTrigger className="h-8 border-slate-800 bg-slate-950 text-xs">
+                    <SelectValue placeholder="Strategy" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {STRATEGY_OPTIONS.map((option) => (
+                      <SelectItem key={option} value={option}>
+                        {option === "all" ? "All strategies" : formatStrategyLabel(option)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+
+                <Select
+                  value={signalVerdictFilter}
+                  onValueChange={(value) => {
+                    setSignalVerdictFilter(value as SignalVerdictFilter);
+                    setSignalPage(1);
+                  }}
+                >
+                  <SelectTrigger className="h-8 border-slate-800 bg-slate-950 text-xs">
+                    <SelectValue placeholder="Verdict" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {SIGNAL_VERDICT_OPTIONS.map((option) => (
+                      <SelectItem key={option} value={option}>
+                        {option === "all" ? "All verdicts" : formatVerdictLabel(option)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+
+                <Input
+                  value={signalSymbolFilter}
+                  onChange={(event) => {
+                    setSignalSymbolFilter(event.target.value.toUpperCase());
+                    setSignalPage(1);
+                  }}
+                  placeholder="Symbol"
+                  className="h-8 border-slate-800 bg-slate-950 text-xs placeholder:text-slate-600"
+                />
+                <Input
+                  type="date"
+                  value={signalDayFilter}
+                  onChange={(event) => {
+                    setSignalDayFilter(event.target.value);
+                    setSignalPage(1);
+                  }}
+                  className="h-8 border-slate-800 bg-slate-950 text-xs"
+                />
+                <Button
+                  variant="outline"
+                  className="h-8 border-slate-800 bg-slate-950 text-xs text-slate-300 hover:bg-slate-900"
+                  onClick={() => {
+                    setSignalStrategyFilter("all");
+                    setSignalVerdictFilter("all");
+                    setSignalSymbolFilter("");
+                    setSignalDayFilter("");
+                    setSignalPage(1);
+                  }}
+                >
+                  Reset filters
+                </Button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto rounded-md border border-slate-900">
+              <Table>
+                <TableHeader>
+                  <TableRow className="border-slate-900 bg-slate-950/80 hover:bg-slate-950/80">
+                    <TableHead className="h-9 text-[10px] uppercase tracking-[0.18em] text-slate-500">Time</TableHead>
+                    <TableHead className="h-9 text-[10px] uppercase tracking-[0.18em] text-slate-500">Symbol</TableHead>
+                    <TableHead className="h-9 text-[10px] uppercase tracking-[0.18em] text-slate-500">Strategy</TableHead>
+                    <TableHead className="h-9 text-[10px] uppercase tracking-[0.18em] text-slate-500">Direction</TableHead>
+                    <TableHead className="h-9 text-[10px] uppercase tracking-[0.18em] text-slate-500">Live ML</TableHead>
+                    <TableHead className="h-9 text-[10px] uppercase tracking-[0.18em] text-slate-500">30m Verdict</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {signalRows.length ? (
+                    signalRows.map((signal) => {
+                      const selected = signal.id === selectedSignalId;
+                      return (
+                        <TableRow
+                          key={signal.id}
+                          className={cn(
+                            "cursor-pointer border-slate-900/80 hover:bg-slate-900/55",
+                            selected ? "bg-slate-900/70" : "bg-transparent",
+                          )}
+                          onClick={() => setSelectedSignalId(signal.id)}
+                        >
+                          <TableCell className="py-2 font-mono text-[11px] text-slate-300">
+                            {formatDateTime(signal.timestamp)}
+                          </TableCell>
+                          <TableCell className="py-2 font-medium text-slate-100">
+                            <div>{signal.symbol}</div>
+                            <div className="text-[10px] uppercase tracking-[0.14em] text-slate-500">
+                              {signal.assetType}
+                            </div>
+                          </TableCell>
+                          <TableCell className="py-2 text-[11px] text-slate-300">
+                            {formatStrategyLabel(signal.strategy)}
+                          </TableCell>
+                          <TableCell className="py-2">
+                            <Badge
+                              variant="outline"
+                              className={cn("font-mono text-[10px] uppercase tracking-[0.16em]", getSignalDirectionTone(signal.direction))}
+                            >
+                              {signal.direction}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="py-2 font-mono text-[11px] text-slate-300">
+                            {signal.shadowSnapshot ? (
+                              <div className="space-y-0.5">
+                                <div>{signal.shadowSnapshot.liveModel} · {formatRatioPct(signal.shadowSnapshot.liveProbability, 1)}</div>
+                                {signal.shadowSnapshot.opportunityProbability != null ? (
+                                  <div className="text-[10px] text-sky-300">
+                                    Opp {formatRatioPct(signal.shadowSnapshot.opportunityProbability, 1)}
+                                  </div>
+                                ) : null}
+                              </div>
+                            ) : signal.mlProbability != null ? (
+                              formatRatioPct(signal.mlProbability, 1)
+                            ) : (
+                              "-"
+                            )}
+                          </TableCell>
+                          <TableCell className="py-2">
+                            <Badge
+                              variant="outline"
+                              className={cn("font-mono text-[10px] uppercase tracking-[0.16em]", getSignalVerdictTone(signal.primaryOutcome.verdict))}
+                            >
+                              {formatVerdictLabel(signal.primaryOutcome.verdict)}
+                            </Badge>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })
+                  ) : (
+                    <TableRow className="border-slate-900">
+                      <TableCell colSpan={6} className="py-10 text-center text-sm text-slate-500">
+                        No labeled signals match the current filters.
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-900 pt-3">
+              <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                <ScanSearch className="h-4 w-4" />
+                Page {signalReplayQuery.data?.page ?? signalPage} of {totalSignalPages} · {totalSignals} resolved signals
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={signalPage <= 1}
+                  className="border-slate-800 bg-slate-950 text-xs text-slate-300 hover:bg-slate-900"
+                  onClick={() => setSignalPage((current) => Math.max(1, current - 1))}
+                >
+                  Previous
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={signalPage >= totalSignalPages}
+                  className="border-slate-800 bg-slate-950 text-xs text-slate-300 hover:bg-slate-900"
+                  onClick={() => setSignalPage((current) => Math.min(totalSignalPages, current + 1))}
+                >
+                  Next
+                </Button>
+              </div>
+            </div>
+          </TerminalPanel>
+
+          <TerminalPanel
+            header={
+              <CardHeader className="border-b border-slate-900 px-3 py-3">
+                <SectionTitle
+                  kicker="Replay Detail"
+                  title={selectedSignal ? `${selectedSignal.symbol} · ${formatStrategyLabel(selectedSignal.strategy)}` : "Select a signal"}
+                  description={
+                    selectedSignal
+                      ? `${formatDateTime(selectedSignal.timestamp)} · ${selectedSignal.baseSymbol} · ${formatMinutesAgo(selectedSignal.timestamp)}`
+                      : "Choose a replay row to inspect the model thought, price path, and outcome labels."
+                  }
+                />
+              </CardHeader>
+            }
+          >
+            {selectedSignal ? (
+              <>
+                <div className="mb-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
+                  <StatBlock
+                    label="30m Verdict"
+                    value={formatVerdictLabel(selectedSignal.primaryOutcome.verdict)}
+                    tone={getSignalVerdictTextTone(selectedSignal.primaryOutcome.verdict)}
+                  />
+                  <StatBlock
+                    label="30m Return"
+                    value={
+                      selectedSignal.primaryOutcome.forwardReturnPct != null
+                        ? formatSignedPct(selectedSignal.primaryOutcome.forwardReturnPct, 2)
+                        : "-"
+                    }
+                    tone={
+                      selectedSignal.primaryOutcome.forwardReturnPct != null
+                        ? getMetricTone(selectedSignal.primaryOutcome.forwardReturnPct)
+                        : undefined
+                    }
+                  />
+                  <StatBlock
+                    label="Directional"
+                    value={
+                      selectedSignal.primaryOutcome.directionalReturnPct != null
+                        ? formatSignedPct(selectedSignal.primaryOutcome.directionalReturnPct, 2)
+                        : "-"
+                    }
+                    tone={
+                      selectedSignal.primaryOutcome.directionalReturnPct != null
+                        ? getMetricTone(selectedSignal.primaryOutcome.directionalReturnPct)
+                        : undefined
+                    }
+                  />
+                  <StatBlock
+                    label="MFE / MAE"
+                    value={
+                      selectedSignal.primaryOutcome.maxFavorableExcursionPct != null &&
+                      selectedSignal.primaryOutcome.maxAdverseExcursionPct != null
+                        ? `${formatSignedPct(selectedSignal.primaryOutcome.maxFavorableExcursionPct, 2)} / ${formatSignedPct(selectedSignal.primaryOutcome.maxAdverseExcursionPct, 2)}`
+                        : "-"
+                    }
+                  />
+                  <StatBlock
+                    label="Reference"
+                    value={selectedSignal.referencePrice != null ? `$${selectedSignal.referencePrice.toFixed(2)}` : "-"}
+                  />
+                </div>
+
+                <div className="mb-3 rounded-md border border-slate-900 bg-slate-950/70 p-3">
+                  <div className="mb-2 text-[10px] uppercase tracking-[0.18em] text-slate-500">
+                    Price path vs signal reference
+                  </div>
+                  <div className="h-[260px]">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <AreaChart data={selectedSignal.chart}>
+                        <defs>
+                          <linearGradient id="signal-replay-fill" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stopColor="rgba(96,165,250,0.26)" />
+                            <stop offset="100%" stopColor="rgba(96,165,250,0.02)" />
+                          </linearGradient>
+                        </defs>
+                        <CartesianGrid strokeDasharray="2 6" vertical={false} stroke="rgba(148,163,184,0.12)" />
+                        <XAxis
+                          dataKey="timestamp"
+                          minTickGap={32}
+                          tick={{ fill: "#64748b", fontSize: 10 }}
+                          axisLine={false}
+                          tickLine={false}
+                          tickFormatter={(value) =>
+                            new Date(value).toLocaleTimeString("en-CA", {
+                              timeZone: DISPLAY_TIMEZONE,
+                              hour: "2-digit",
+                              minute: "2-digit",
+                              hour12: false,
+                            })
+                          }
+                        />
+                        <YAxis
+                          tick={{ fill: "#64748b", fontSize: 10 }}
+                          axisLine={false}
+                          tickLine={false}
+                          width={60}
+                          tickFormatter={(value) => `${Number(value * 100).toFixed(1)}%`}
+                        />
+                        <Tooltip
+                          contentStyle={{ backgroundColor: "#020617", borderColor: "rgba(51,65,85,0.8)", borderRadius: "8px", fontSize: "11px" }}
+                          labelFormatter={(label) => formatDateTime(String(label))}
+                          formatter={(value: number, _name, item) => [
+                            `${(Number(value) * 100).toFixed(2)}%`,
+                            `Return · price $${Number(item.payload.price).toFixed(2)}`,
+                          ]}
+                        />
+                        <ReferenceLine y={0} stroke="rgba(148,163,184,0.18)" />
+                        <Area
+                          type="monotone"
+                          dataKey="relativeReturnPct"
+                          stroke="rgba(96,165,250,0.95)"
+                          strokeWidth={1.8}
+                          fill="url(#signal-replay-fill)"
+                        />
+                      </AreaChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="mt-2 text-[11px] text-slate-500">
+                    Window {formatDateTime(selectedSignal.chartWindow.start)} to {formatDateTime(selectedSignal.chartWindow.end)}
+                  </div>
+                </div>
+
+                <div className="mb-3 grid gap-3 xl:grid-cols-[0.95fr_1.05fr]">
+                  <DetailPanel title="Decision Snapshot">
+                    <div className="space-y-1 text-[11px] text-slate-300">
+                      <div>Reason: <span className="font-medium text-slate-100">{selectedSignal.reason}</span></div>
+                      <div>Direction: <span className="font-medium text-slate-100">{selectedSignal.direction}</span></div>
+                      <div>Strength: <span className="font-medium text-slate-100">{formatRatioPct(selectedSignal.strength, 1)}</span></div>
+                      <div>Status: <span className="font-medium text-slate-100">{selectedSignal.status}</span></div>
+                    </div>
+
+                    {selectedSignal.shadowSnapshot ? (
+                      <div className="mt-3 space-y-1 border-t border-slate-900 pt-3 text-[11px] text-slate-300">
+                        <div>Live: <span className="font-medium text-slate-100">{selectedSignal.shadowSnapshot.liveModel} · {formatRatioPct(selectedSignal.shadowSnapshot.liveProbability, 1)} / {selectedSignal.shadowSnapshot.liveDecision}</span></div>
+                        <div>Heuristic: <span className="font-medium text-slate-100">{formatRatioPct(selectedSignal.shadowSnapshot.heuristicProbability, 1)} / {selectedSignal.shadowSnapshot.heuristicDecision}</span></div>
+                        <div>Logistic: <span className="font-medium text-slate-100">{selectedSignal.shadowSnapshot.logisticProbability == null ? "-" : `${formatRatioPct(selectedSignal.shadowSnapshot.logisticProbability, 1)} / ${selectedSignal.shadowSnapshot.logisticDecision}`}</span></div>
+                        <div>Opportunity: <span className="font-medium text-slate-100">{selectedSignal.shadowSnapshot.opportunityProbability == null ? "-" : `${selectedSignal.shadowSnapshot.opportunityModel ?? "signal-model"} · ${formatRatioPct(selectedSignal.shadowSnapshot.opportunityProbability, 1)} / ${selectedSignal.shadowSnapshot.opportunityDecision ?? "n/a"}`}</span></div>
+                        {selectedSignal.shadowSnapshot.opportunitySummary ? (
+                          <div>Opportunity note: <span className="font-medium text-slate-100">{selectedSignal.shadowSnapshot.opportunitySummary}</span></div>
+                        ) : null}
+                        <div>Agreement: <span className="font-medium text-slate-100">{selectedSignal.shadowSnapshot.agreedOnDecision ? "Yes" : "No"}</span></div>
+                        {selectedSignal.shadowSnapshot.bypassReason ? (
+                          <div>Bypass: <span className="font-medium text-slate-100">{selectedSignal.shadowSnapshot.bypassReason}</span></div>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <div className="mt-3 border-t border-slate-900 pt-3 text-[11px] text-slate-500">
+                        No shadow snapshot stored for this signal.
+                      </div>
+                    )}
+                  </DetailPanel>
+
+                  <DetailPanel title="Feature Snapshot">
+                    {selectedSignal.featureSnapshot ? (
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {Object.entries(selectedSignal.featureSnapshot).slice(0, 16).map(([key, value]) => (
+                          <div key={key} className="rounded border border-slate-900 bg-[#030712] px-2 py-2">
+                            <div className="text-[10px] uppercase tracking-[0.14em] text-slate-500">{key}</div>
+                            <div className="mt-1 font-mono text-[11px] text-slate-200">
+                              {typeof value === "number" ? value.toFixed(4) : String(value)}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-slate-500">
+                        No feature snapshot was stored for this signal.
+                      </div>
+                    )}
+                  </DetailPanel>
+                </div>
+
+                <DetailPanel title="Outcome Ladder">
+                  <Table>
+                    <TableHeader>
+                      <TableRow className="border-slate-900 hover:bg-transparent">
+                        <TableHead className="h-9 text-[10px] uppercase tracking-[0.16em] text-slate-500">Horizon</TableHead>
+                        <TableHead className="h-9 text-[10px] uppercase tracking-[0.16em] text-slate-500">Target</TableHead>
+                        <TableHead className="h-9 text-[10px] uppercase tracking-[0.16em] text-slate-500">Price</TableHead>
+                        <TableHead className="h-9 text-[10px] uppercase tracking-[0.16em] text-slate-500">Forward</TableHead>
+                        <TableHead className="h-9 text-[10px] uppercase tracking-[0.16em] text-slate-500">Directional</TableHead>
+                        <TableHead className="h-9 text-[10px] uppercase tracking-[0.16em] text-slate-500">MFE / MAE</TableHead>
+                        <TableHead className="h-9 text-[10px] uppercase tracking-[0.16em] text-slate-500">Verdict</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {selectedSignal.outcomes.map((outcome) => (
+                        <TableRow key={outcome.horizon} className="border-slate-900/80 hover:bg-slate-900/40">
+                          <TableCell className="py-2 font-mono text-[11px] text-slate-300">{outcome.horizon}</TableCell>
+                          <TableCell className="py-2 font-mono text-[11px] text-slate-400">{formatDateTime(outcome.targetTime)}</TableCell>
+                          <TableCell className="py-2 font-mono text-[11px] text-slate-400">${outcome.endPrice.toFixed(2)}</TableCell>
+                          <TableCell className={cn("py-2 font-mono text-[11px]", getMetricTone(outcome.forwardReturnPct))}>{formatSignedPct(outcome.forwardReturnPct, 2)}</TableCell>
+                          <TableCell className={cn("py-2 font-mono text-[11px]", getMetricTone(outcome.directionalReturnPct))}>{formatSignedPct(outcome.directionalReturnPct, 2)}</TableCell>
+                          <TableCell className="py-2 font-mono text-[11px] text-slate-300">
+                            {formatSignedPct(outcome.maxFavorableExcursionPct, 2)} / {formatSignedPct(outcome.maxAdverseExcursionPct, 2)}
+                          </TableCell>
+                          <TableCell className="py-2">
+                            <Badge
+                              variant="outline"
+                              className={cn("font-mono text-[10px] uppercase tracking-[0.16em]", getSignalVerdictTone(outcome.verdict))}
+                            >
+                              {formatVerdictLabel(outcome.verdict)}
+                            </Badge>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </DetailPanel>
+              </>
+            ) : (
+              <div className="py-16 text-center text-sm text-slate-500">
+                No signal selected yet. Pick a row from the replay table once resolved signals are available.
+              </div>
+            )}
+          </TerminalPanel>
+        </section>
+
         <TerminalPanel
           header={
             <CardHeader className="border-b border-slate-900 px-3 py-3">
@@ -1065,7 +1823,7 @@ export default function AnalyticsPage() {
                               <DetailPanel title="Shadow Evaluation">
                                 {trade.shadowEvaluation ? (
                                   <div className="space-y-1 text-[11px] text-slate-300">
-                                    <div>Live: <span className="font-medium text-slate-100">{trade.shadowEvaluation.liveModel} � {formatRatioPct(trade.shadowEvaluation.liveProbability, 1)}</span></div>
+                                    <div>Live: <span className="font-medium text-slate-100">{trade.shadowEvaluation.liveModel} · {formatRatioPct(trade.shadowEvaluation.liveProbability, 1)}</span></div>
                                     <div>Heuristic: <span className="font-medium text-slate-100">{formatRatioPct(trade.shadowEvaluation.heuristicProbability, 1)} / {trade.shadowEvaluation.heuristicDecision}</span></div>
                                     <div>Logistic: <span className="font-medium text-slate-100">{trade.shadowEvaluation.logisticProbability == null ? "-" : `${formatRatioPct(trade.shadowEvaluation.logisticProbability, 1)} / ${trade.shadowEvaluation.logisticDecision}`}</span></div>
                                     <div>Agreement: <span className="font-medium text-slate-100">{trade.shadowEvaluation.agreedOnDecision ? "Yes" : "No"}</span></div>
@@ -1111,7 +1869,7 @@ export default function AnalyticsPage() {
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-900 pt-3">
             <div className="flex items-center gap-2 text-[11px] text-slate-500">
               <LineChartIcon className="h-4 w-4" />
-              Page {tradeLogQuery.data?.page ?? page} of {totalTradePages} � {totalTrades} total trades
+              Page {tradeLogQuery.data?.page ?? page} of {totalTradePages} · {totalTrades} total trades
             </div>
             <div className="flex items-center gap-2">
               <Button variant="outline" size="sm" disabled={page <= 1} className="border-slate-800 bg-slate-950 text-xs text-slate-300 hover:bg-slate-900" onClick={() => setPage((current) => Math.max(1, current - 1))}>
@@ -1127,3 +1885,4 @@ export default function AnalyticsPage() {
     </div>
   );
 }
+

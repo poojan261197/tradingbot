@@ -1,5 +1,6 @@
 import type {
   CircuitBreakerStateRow,
+  ReconciliationLogRow,
   Signal,
   ShadowEvaluationRow,
   Trade,
@@ -122,6 +123,16 @@ export interface DailyReport {
   regimeSummary: { dominant: string; switchCount: number };
   circuitBreaker: { tripped: boolean; finalStatus: string; dailyLossPct: number | null };
   equityChange: { open: number | null; close: number | null; changePct: number | null };
+  reconciliationSummary: {
+    totalChecks: number;
+    cleanChecks: number;
+    divergedChecks: number;
+    errorChecks: number;
+    maxDivergenceCount: number;
+    hadUnresolvedDivergence: boolean;
+    reliable: boolean;
+  };
+  warningNote: string | null;
 }
 
 export interface TradeLogFilters {
@@ -402,6 +413,7 @@ export function buildDailyReport(params: {
   trades: Trade[];
   signals: Signal[];
   circuitBreakerState?: CircuitBreakerStateRow | null;
+  reconciliationChecks?: ReconciliationLogRow[];
   liveModel: string;
 }): DailyReport {
   const orderedTrades = sortTradesAscending(params.trades);
@@ -428,6 +440,10 @@ export function buildDailyReport(params: {
     dailyStartEquity != null && currentEquity != null && dailyStartEquity !== 0
       ? round(((currentEquity - dailyStartEquity) / dailyStartEquity) * 100, 2)
       : null;
+  const reconciliationSummary = summarizeReconciliationChecks(params.reconciliationChecks ?? []);
+  const warningNote = reconciliationSummary.reliable
+    ? null
+    : "P&L figures may be incomplete - reconciliation divergence detected during this session.";
 
   return {
     date: params.date,
@@ -467,6 +483,29 @@ export function buildDailyReport(params: {
       close: currentEquity == null ? null : round(currentEquity, 2),
       changePct: equityChangePct,
     },
+    reconciliationSummary,
+    warningNote,
+  };
+}
+
+function summarizeReconciliationChecks(checks: ReconciliationLogRow[]) {
+  const totalChecks = checks.length;
+  const cleanChecks = checks.filter((row) => row.status === "clean").length;
+  const divergedChecks = checks.filter((row) => row.status === "diverged").length;
+  const errorChecks = checks.filter((row) => row.status === "error").length;
+  const maxDivergenceCount = checks.reduce(
+    (max, row) => Math.max(max, row.divergenceCount ?? 0),
+    0,
+  );
+  const hadUnresolvedDivergence = checks.some((row) => (row.divergenceCount ?? 0) > 0);
+  return {
+    totalChecks,
+    cleanChecks,
+    divergedChecks,
+    errorChecks,
+    maxDivergenceCount,
+    hadUnresolvedDivergence,
+    reliable: divergedChecks === 0 && errorChecks === 0,
   };
 }
 

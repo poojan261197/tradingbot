@@ -63,6 +63,8 @@ export const signals = sqliteTable("signals", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   userId: integer("user_id").notNull().default(1).references(() => users.id),
   symbol: text("symbol").notNull(),
+  baseSymbol: text("base_symbol"),
+  assetType: text("asset_type"),
   strategy: text("strategy").notNull(),
   direction: text("direction").notNull(),
   strength: real("strength").notNull(),
@@ -75,6 +77,15 @@ export const signals = sqliteTable("signals", {
   mlDecision: text("ml_decision"),
   mlThreshold: real("ml_threshold"),
   mlModel: text("ml_model"),
+  referencePrice: real("reference_price"),
+  featureSnapshotJson: text("feature_snapshot_json"),
+  shadowSnapshotJson: text("shadow_snapshot_json"),
+  outcomeSummaryJson: text("outcome_summary_json"),
+  outcomePrimaryLabel: text("outcome_primary_label"),
+  outcomePrimaryReturnPct: real("outcome_primary_return_pct"),
+  mfePct: real("mfe_pct"),
+  maePct: real("mae_pct"),
+  outcomeResolvedAt: text("outcome_resolved_at"),
   timestamp: text("timestamp").notNull(),
 });
 
@@ -135,6 +146,11 @@ export const newsSentiment = sqliteTable("news_sentiment", {
   score: real("score").notNull(),
   confidence: real("confidence").notNull(),
   articleCount: integer("article_count").notNull().default(0),
+  direction: text("direction"),
+  reasoning: text("reasoning"),
+  catalysts: text("catalysts"),
+  timeHorizon: text("time_horizon"),
+  modelUsed: text("model_used"),
   timestamp: text("timestamp").notNull(),
 });
 
@@ -153,6 +169,27 @@ export const externalApiKeys = sqliteTable("external_api_keys", {
 });
 
 export const mlModels = sqliteTable("ml_models", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().default(1).references(() => users.id),
+  version: text("version").notNull(),
+  modelType: text("model_type").notNull(),
+  featureNamesJson: text("feature_names_json").notNull(),
+  droppedFeatureNamesJson: text("dropped_feature_names_json").notNull(),
+  coefficientsJson: text("coefficients_json").notNull(),
+  intercept: real("intercept").notNull(),
+  normalizationJson: text("normalization_json").notNull(),
+  trainSampleCount: integer("train_sample_count").notNull(),
+  holdoutSampleCount: integer("holdout_sample_count").notNull(),
+  trainAuc: real("train_auc"),
+  holdoutAuc: real("holdout_auc"),
+  trainBrier: real("train_brier"),
+  holdoutBrier: real("holdout_brier"),
+  metadataJson: text("metadata_json"),
+  reportJson: text("report_json"),
+  trainedAt: text("trained_at").notNull(),
+});
+
+export const signalMlModels = sqliteTable("signal_ml_models", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   userId: integer("user_id").notNull().default(1).references(() => users.id),
   version: text("version").notNull(),
@@ -252,16 +289,33 @@ export const weightRecommendationLog = sqliteTable("weight_recommendation_log", 
   winRateInRegime: real("win_rate_in_regime").notNull(),
 });
 
+export const reconciliationLog = sqliteTable("reconciliation_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().references(() => users.id),
+  checkedAt: text("checked_at").notNull(),
+  brokerPositionCount: integer("broker_position_count").notNull(),
+  dbPositionCount: integer("db_position_count").notNull(),
+  divergenceCount: integer("divergence_count").notNull(),
+  divergenceDetails: text("divergence_details"),
+  status: text("status").notNull(),
+  resolvedCount: integer("resolved_count").notNull().default(0),
+  errorMessage: text("error_message"),
+});
+
 export type ExternalApiKeysRow = typeof externalApiKeys.$inferSelect;
 export const insertMlModelSchema = createInsertSchema(mlModels).omit({ id: true });
+export const insertSignalMlModelSchema = createInsertSchema(signalMlModels).omit({ id: true });
 export type MlModelRow = typeof mlModels.$inferSelect;
 export type InsertMlModel = z.infer<typeof insertMlModelSchema>;
+export type SignalMlModelRow = typeof signalMlModels.$inferSelect;
+export type InsertSignalMlModel = z.infer<typeof insertSignalMlModelSchema>;
 export const insertShadowEvaluationSchema = createInsertSchema(shadowEvaluations).omit({ id: true });
 export const insertMlRuntimeConfigSchema = createInsertSchema(mlRuntimeConfig).omit({ id: true });
 export const insertUserTuningConfigSchema = createInsertSchema(userTuningConfig);
 export const insertCircuitBreakerStateSchema = createInsertSchema(circuitBreakerState).omit({ id: true });
 export const insertDeferredLiquidationSchema = createInsertSchema(deferredLiquidations).omit({ id: true });
 export const insertWeightRecommendationLogSchema = createInsertSchema(weightRecommendationLog).omit({ id: true });
+export const insertReconciliationLogSchema = createInsertSchema(reconciliationLog).omit({ id: true });
 export type ShadowEvaluationRow = typeof shadowEvaluations.$inferSelect;
 export type InsertShadowEvaluation = z.infer<typeof insertShadowEvaluationSchema>;
 export type MlRuntimeConfigRow = typeof mlRuntimeConfig.$inferSelect;
@@ -274,3 +328,5 @@ export type DeferredLiquidationRow = typeof deferredLiquidations.$inferSelect;
 export type InsertDeferredLiquidation = z.infer<typeof insertDeferredLiquidationSchema>;
 export type WeightRecommendationLogRow = typeof weightRecommendationLog.$inferSelect;
 export type InsertWeightRecommendationLog = z.infer<typeof insertWeightRecommendationLogSchema>;
+export type ReconciliationLogRow = typeof reconciliationLog.$inferSelect;
+export type InsertReconciliationLog = z.infer<typeof insertReconciliationLogSchema>;

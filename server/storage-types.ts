@@ -12,6 +12,8 @@ import type {
   ExternalApiKeysRow,
   MlModelRow,
   InsertMlModel,
+  SignalMlModelRow,
+  InsertSignalMlModel,
   ShadowEvaluationRow,
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
@@ -21,6 +23,8 @@ import type {
   DeferredLiquidationRow,
   WeightRecommendationLogRow,
   InsertWeightRecommendationLog,
+  ReconciliationLogRow,
+  InsertReconciliationLog,
   UserRow,
   InsertUser,
   SessionRow,
@@ -61,6 +65,18 @@ export interface IStorage {
   /** Signals whose timestamp falls on this Toronto calendar day (newest first). */
   getSignalsForTorontoDay(dayYmd: string, limit?: number, userId?: number): Promise<Signal[]>;
   createSignal(signal: InsertSignal, userId?: number): Promise<Signal>;
+  updateSignal(id: number, updates: Partial<Signal>, userId?: number): Promise<Signal | undefined>;
+  getSignalById(id: number, userId?: number): Promise<Signal | undefined>;
+  getSignalsPendingOutcomeResolution(beforeIso: string, limit?: number, userId?: number): Promise<Signal[]>;
+  getResolvedSignals(limit?: number, userId?: number): Promise<Signal[]>;
+  getSignalLearningStats(userId?: number): Promise<{
+    totalSignals: number;
+    resolvedSignals: number;
+    correctSignals: number;
+    incorrectSignals: number;
+    mixedSignals: number;
+    neutralSignals: number;
+  }>;
 
   getPortfolio(userId?: number): Promise<Portfolio>;
   updatePortfolio(updates: Partial<InsertPortfolio>, userId?: number): Promise<Portfolio>;
@@ -86,6 +102,9 @@ export interface IStorage {
   getLatestMlModel(userId?: number): Promise<MlModelRow | undefined>;
   getMlModel(version: string, userId?: number): Promise<MlModelRow | undefined>;
   saveMlModel(model: InsertMlModel, userId?: number): Promise<MlModelRow>;
+  getLatestSignalMlModel(userId?: number): Promise<SignalMlModelRow | undefined>;
+  getSignalMlModel(version: string, userId?: number): Promise<SignalMlModelRow | undefined>;
+  saveSignalMlModel(model: InsertSignalMlModel, userId?: number): Promise<SignalMlModelRow>;
 
   getRecentShadowEvaluations(limit?: number, userId?: number): Promise<ShadowEvaluationRow[]>;
   getResolvedShadowEvaluations(limit?: number, userId?: number): Promise<ShadowEvaluationRow[]>;
@@ -123,4 +142,8 @@ export interface IStorage {
     userId?: number,
   ): Promise<WeightRecommendationLogRow>;
   getWeightRecommendationLogSince(sinceIso: string, userId?: number): Promise<WeightRecommendationLogRow[]>;
+
+  upsertReconciliationStatus(userId: number, entry: InsertReconciliationLog): Promise<void>;
+  getLatestReconciliation(userId: number): Promise<ReconciliationLogRow | null>;
+  getReconciliationHistory(userId: number, limit: number): Promise<ReconciliationLogRow[]>;
 }
