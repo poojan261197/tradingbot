@@ -1,136 +1,33 @@
 // ============================================================
-// SENTIMENT SCORER - Keyword-based sentiment analysis
-// Calculates sentiment score from news headlines and summaries
-// Score range: -1 (very bearish) to +1 (very bullish)
+// SENTIMENT SCORER - Claude-backed sentiment analysis with
+// keyword fallback. External consumers still use
+// getSymbolSentiment/getBatchSentiment/isSentimentAligned.
 // ============================================================
 
+import { storage } from "../storage";
 import { fetchRecentNews, type NewsItem } from "./news-aggregator.js";
 
-// Bullish keywords (positive sentiment)
 const BULLISH_WORDS = new Set([
-  // Gains & Growth
-  "surge",
-  "surges",
-  "surged",
-  "rally",
-  "rallies",
-  "rallied",
-  "jump",
-  "jumps",
-  "jumped",
-  " soar",
-  "soars",
-  "soared",
-  "rocket",
-  "rockets",
-  "rocketed",
-  "moon",
-  "breakout",
-  "breaks out",
-  // Strong performance
-  "beats",
-  "beat",
-  "smash",
-  "smashes",
-  "crush",
-  "crushes",
-  "outperform",
-  "outperforms",
-  "exceed",
-  "exceeds",
-  "strong",
-  "strength",
-  "growth",
-  "growing",
-  "expand",
-  "expansion",
-  // Positive events
-  "upgrade",
-  "upgrades",
-  "buy",
-  "bullish",
-  "positive",
-  "optimistic",
-  "confidence",
-  "partnership",
-  "deal",
-  "contract",
-  "acquisition",
-  "merger",
-  // Recovery
-  "recover",
-  "recovery",
-  "bounce",
-  "bounces",
-  "rebound",
-  "rebounds",
+  "surge", "surges", "surged", "rally", "rallies", "rallied", "jump", "jumps", "jumped",
+  "soar", "soars", "soared", "rocket", "rockets", "rocketed", "moon", "breakout", "breaksout",
+  "beats", "beat", "smash", "smashes", "crush", "crushes", "outperform", "outperforms",
+  "exceed", "exceeds", "strong", "strength", "growth", "growing", "expand", "expansion",
+  "upgrade", "upgrades", "buy", "bullish", "positive", "optimistic", "confidence",
+  "partnership", "deal", "contract", "acquisition", "merger", "recover", "recovery",
+  "bounce", "bounces", "rebound", "rebounds",
 ]);
 
-// Bearish keywords (negative sentiment)
 const BEARISH_WORDS = new Set([
-  // Losses & Declines
-  "drop",
-  "drops",
-  "dropped",
-  "fall",
-  "falls",
-  "fell",
-  "plunge",
-  "plunges",
-  "plunged",
-  "crash",
-  "crashes",
-  "crashed",
-  "collapse",
-  "collapses",
-  "slide",
-  "slides",
-  "sliding",
-  "tank",
-  "tanks",
-  "tanked",
-  "sink",
-  "sinks",
-  "sank",
-  // Weak performance
-  "miss",
-  "misses",
-  "missed",
-  "underperform",
-  "underperforms",
-  "weak",
-  "weakness",
-  "decline",
-  "declining",
-  "slowdown",
-  "stagnant",
-  "struggle",
-  "struggles",
-  // Negative events
-  "downgrade",
-  "downgrades",
-  "sell",
-  "bearish",
-  "negative",
-  "pessimistic",
-  "concern",
-  "warning",
-  "risk",
-  "investigation",
-  "lawsuit",
-  "layoff",
-  "layoffs",
-  "cut",
-  "cuts",
-  // Volatility
-  "volatility",
-  "volatile",
-  "uncertainty",
-  "uncertain",
+  "drop", "drops", "dropped", "fall", "falls", "fell", "plunge", "plunges", "plunged",
+  "crash", "crashes", "crashed", "collapse", "collapses", "slide", "slides", "sliding",
+  "tank", "tanks", "tanked", "sink", "sinks", "sank", "miss", "misses", "missed",
+  "underperform", "underperforms", "weak", "weakness", "decline", "declining", "slowdown",
+  "stagnant", "struggle", "struggles", "downgrade", "downgrades", "sell", "bearish",
+  "negative", "pessimistic", "concern", "warning", "risk", "investigation", "lawsuit",
+  "layoff", "layoffs", "cut", "cuts", "volatility", "volatile", "uncertainty", "uncertain",
   "instability",
 ]);
 
-// Weight modifiers (stronger sentiment)
 const STRONG_MODIFIERS = new Set([
   "massive",
   "huge",
@@ -145,10 +42,38 @@ const STRONG_MODIFIERS = new Set([
   "large",
 ]);
 
-/**
- * Count sentiment matches in text
- * Returns { bullish, bearish } counts with modifier weighting
- */
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const CLAUDE_CACHE_TTL_MS = 10 * 60 * 1000;
+const CLAUDE_SENTIMENT_RPM = Math.max(1, parseInt(process.env.CLAUDE_SENTIMENT_RPM ?? "30", 10));
+const ANTHROPIC_MODEL = "claude-haiku-4-5-20251001";
+
+export interface SentimentResult {
+  symbol: string;
+  score: number;
+  confidence: number;
+  articleCount: number;
+  scoredAt: string;
+  lastUpdated: string;
+  direction: "bullish" | "bearish" | "neutral";
+  reasoning: string;
+  catalysts: string[];
+  timeHorizon: "intraday" | "swing" | "unclear";
+  modelUsed: "claude" | "keyword";
+  fallbackReason?: string;
+}
+
+const sentimentCache = new Map<
+  string,
+  { result: SentimentResult; timestamp: number }
+>();
+
+const claudeScoreCache = new Map<
+  string,
+  { articleCount: number; result: SentimentResult; timestamp: number }
+>();
+
+const claudeRequestTimestamps: number[] = [];
+
 function analyzeText(text: string): { bullish: number; bearish: number } {
   const lowerText = text.toLowerCase();
   const words = lowerText.split(/\s+/);
@@ -156,18 +81,12 @@ function analyzeText(text: string): { bullish: number; bearish: number } {
   let bullish = 0;
   let bearish = 0;
 
-  // Check for sentiment words
   for (const word of words) {
     const cleanWord = word.replace(/[^a-z]/g, "");
-    if (BULLISH_WORDS.has(cleanWord) || BULLISH_WORDS.has(word)) {
-      bullish++;
-    }
-    if (BEARISH_WORDS.has(cleanWord) || BEARISH_WORDS.has(word)) {
-      bearish++;
-    }
+    if (BULLISH_WORDS.has(cleanWord) || BULLISH_WORDS.has(word.replace(/\s+/g, ""))) bullish++;
+    if (BEARISH_WORDS.has(cleanWord) || BEARISH_WORDS.has(word.replace(/\s+/g, ""))) bearish++;
   }
 
-  // Check for strong modifiers (apply 1.5x weight)
   let modifierBoost = 1;
   for (const mod of Array.from(STRONG_MODIFIERS)) {
     if (lowerText.includes(mod)) {
@@ -182,170 +101,288 @@ function analyzeText(text: string): { bullish: number; bearish: number } {
   };
 }
 
-/**
- * Calculate sentiment score from headline and summary
- * @param headline - News headline
- * @param summary - News summary text
- * @returns Sentiment score (-1 to +1)
- */
-export function analyzeSentiment(
-  headline: string,
-  summary: string
-): number {
+export function analyzeSentiment(headline: string, summary: string): number {
   if (!headline && !summary) return 0;
-
-  // Weight: headlines matter more (0.6) than summary (0.4)
-  const headlineWeight = 0.6;
-  const summaryWeight = 0.4;
 
   const headlineScore = analyzeText(headline);
   const summaryScore = analyzeText(summary);
-
-  // Calculate weighted sentiment
-  const totalBullish =
-    headlineScore.bullish * headlineWeight +
-    summaryScore.bullish * summaryWeight;
-  const totalBearish =
-    headlineScore.bearish * headlineWeight +
-    summaryScore.bearish * summaryWeight;
-
+  const totalBullish = headlineScore.bullish * 0.6 + summaryScore.bullish * 0.4;
+  const totalBearish = headlineScore.bearish * 0.6 + summaryScore.bearish * 0.4;
   const totalMentions = totalBullish + totalBearish;
+
   if (totalMentions === 0) return 0;
 
-  // Normalize to -1 to +1 range
   const rawScore = (totalBullish - totalBearish) / totalMentions;
-
-  // Apply dampening for single mentions (reduce noise)
   if (totalMentions < 2) {
-    return rawScore * 0.7;
+    return Math.max(-1, Math.min(1, rawScore * 0.7));
   }
-
   return Math.max(-1, Math.min(1, rawScore));
 }
 
-/**
- * Get aggregated sentiment for a symbol from recent news
- * @param symbol - Stock symbol
- * @returns Object with score and metadata
- */
-export interface SentimentResult {
-  symbol: string;
-  score: number; // -1 to +1
-  confidence: number; // 0 to 1 based on article count
-  articleCount: number;
-  lastUpdated: string;
+function roundScore(value: number): number {
+  return Math.round(value * 100) / 100;
 }
 
-/**
- * Cache for sentiment results (TTL: 5 minutes)
- */
-const sentimentCache = new Map<
-  string,
-  { result: SentimentResult; timestamp: number }
->();
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
 
-/**
- * Get cached sentiment or fetch fresh data
- */
-export async function getSymbolSentiment(
-  symbol: string
-): Promise<SentimentResult> {
-  const now = Date.now();
-  const cached = sentimentCache.get(symbol);
+function resolveDirection(score: number): "bullish" | "bearish" | "neutral" {
+  if (score > 0.15) return "bullish";
+  if (score < -0.15) return "bearish";
+  return "neutral";
+}
 
-  if (cached && now - cached.timestamp < CACHE_TTL_MS) {
-    return cached.result;
-  }
-
-  // Fetch recent news (last 3 days for speed)
-  const news = await fetchRecentNews(symbol, 3);
-
-  if (news.length === 0) {
-    const result: SentimentResult = {
-      symbol,
-      score: 0,
-      confidence: 0,
-      articleCount: 0,
-      lastUpdated: new Date().toISOString(),
-    };
-    sentimentCache.set(symbol, { result, timestamp: now });
-    return result;
-  }
-
-  // Calculate weighted average sentiment
-  // More recent articles get higher weight
+function buildKeywordSentiment(
+  symbol: string,
+  articles: NewsItem[],
+  fallbackReason?: string,
+): SentimentResult {
+  const nowTimestamp = Math.floor(Date.now() / 1000);
   let weightedScoreSum = 0;
   let totalWeight = 0;
 
-  const nowTimestamp = Math.floor(Date.now() / 1000);
-  const threeDaysAgo = nowTimestamp - 3 * 24 * 60 * 60;
-
-  for (const article of news) {
+  for (const article of articles) {
     const sentiment = analyzeSentiment(article.headline, article.summary);
-
-    // Time decay: articles from today weight 1.0, 3 days ago weight 0.5
-    const articleAge = nowTimestamp - article.datetime;
-    const maxAge = threeDaysAgo - nowTimestamp;
-    const timeWeight = Math.max(0.3, 1 - articleAge / maxAge);
-
+    const articleAgeSeconds = Math.max(0, nowTimestamp - (article.datetime || nowTimestamp));
+    const timeWeight = Math.max(0.3, 1 - articleAgeSeconds / (3 * 24 * 60 * 60));
     weightedScoreSum += sentiment * timeWeight;
     totalWeight += timeWeight;
   }
 
   const avgScore = totalWeight > 0 ? weightedScoreSum / totalWeight : 0;
+  const confidence = articles.length > 0 ? Math.min(1, articles.length / 10) : 0;
+  const scoredAt = new Date().toISOString();
+  const score = roundScore(avgScore);
 
-  // Confidence based on article count (max at 10+ articles)
-  const confidence = Math.min(1, news.length / 10);
+  return {
+    symbol,
+    score,
+    confidence: roundScore(confidence),
+    articleCount: articles.length,
+    scoredAt,
+    lastUpdated: scoredAt,
+    direction: resolveDirection(score),
+    reasoning:
+      articles.length === 0
+        ? "No recent articles were available for scoring."
+        : `Keyword sentiment derived from ${articles.length} recent article${articles.length === 1 ? "" : "s"}.`,
+    catalysts: [],
+    timeHorizon: "unclear",
+    modelUsed: "keyword",
+    fallbackReason,
+  };
+}
 
+function pruneClaudeRateWindow(now: number): void {
+  while (claudeRequestTimestamps.length > 0 && now - claudeRequestTimestamps[0]! >= 60_000) {
+    claudeRequestTimestamps.shift();
+  }
+}
+
+function reserveClaudeCapacity(): void {
+  const now = Date.now();
+  pruneClaudeRateWindow(now);
+  if (claudeRequestTimestamps.length >= CLAUDE_SENTIMENT_RPM) {
+    throw new Error("claude_rate_limit");
+  }
+  claudeRequestTimestamps.push(now);
+}
+
+function extractStructuredText(payload: any): string {
+  if (!payload || !Array.isArray(payload.content)) return "";
+  const textPart = payload.content.find((part: any) => part?.type === "text");
+  return typeof textPart?.text === "string" ? textPart.text : "";
+}
+
+function parseClaudeJson(text: string): any {
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error("empty_claude_response");
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      return JSON.parse(trimmed.slice(start, end + 1));
+    }
+    throw new Error("invalid_claude_json");
+  }
+}
+
+async function persistSentiment(result: SentimentResult, userId: number): Promise<void> {
+  try {
+    await storage.saveSentiment({
+      symbol: result.symbol,
+      score: result.score,
+      confidence: result.confidence,
+      articleCount: result.articleCount,
+      direction: result.direction,
+      reasoning: result.reasoning,
+      catalysts: JSON.stringify(result.catalysts ?? []),
+      timeHorizon: result.timeHorizon,
+      modelUsed: result.modelUsed,
+      timestamp: result.scoredAt,
+      userId,
+    }, userId);
+  } catch (error) {
+    console.warn(`[SENTIMENT] Failed to persist sentiment for ${result.symbol}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+async function scoreWithClaude(symbol: string, articles: NewsItem[]): Promise<SentimentResult> {
+  const cached = claudeScoreCache.get(symbol);
+  const now = Date.now();
+  if (cached && cached.articleCount === articles.length && now - cached.timestamp < CLAUDE_CACHE_TTL_MS) {
+    return {
+      ...cached.result,
+      scoredAt: new Date().toISOString(),
+      lastUpdated: new Date().toISOString(),
+    };
+  }
+
+  if (!process.env.ANTHROPIC_API_KEY?.trim()) {
+    throw new Error("no_api_key");
+  }
+
+  reserveClaudeCapacity();
+
+  const digest = articles
+    .slice(0, 5)
+    .map((article) => {
+      const summary = article.summary?.split(/[.!?]/)[0]?.trim() ?? "";
+      return `- ${article.headline}${summary ? `: ${summary.slice(0, 120)}` : ""}`;
+    })
+    .join("\n");
+
+  const prompt = `You are a quantitative trading sentiment analyst. Analyze the following news for ${symbol} and return a structured JSON verdict.
+
+News digest:
+${digest}
+
+Return ONLY valid JSON in this exact shape, no other text:
+{
+  "direction": "bullish" | "bearish" | "neutral",
+  "score": <float from -1.0 to 1.0>,
+  "confidence": <float from 0.0 to 1.0>,
+  "reasoning": "<one sentence explaining the verdict>",
+  "catalysts": ["<factor1>", "<factor2>"],
+  "timeHorizon": "intraday" | "swing" | "unclear"
+}
+
+Rules:
+- score > 0.3 means meaningfully bullish
+- score < -0.3 means meaningfully bearish
+- confidence < 0.4 means the news is ambiguous or contradictory
+- catalysts should be specific (e.g. "earnings beat", "product recall", "analyst upgrade")
+- timeHorizon is your best read on how long the sentiment is likely to matter`;
+
+  const response = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.ANTHROPIC_API_KEY,
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model: ANTHROPIC_MODEL,
+      max_tokens: 300,
+      messages: [{ role: "user", content: prompt }],
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`anthropic_${response.status}`);
+  }
+
+  const payload = await response.json();
+  const parsed = parseClaudeJson(extractStructuredText(payload));
+  const scoredAt = new Date().toISOString();
   const result: SentimentResult = {
     symbol,
-    score: Math.round(avgScore * 100) / 100, // Round to 2 decimals
-    confidence: Math.round(confidence * 100) / 100,
-    articleCount: news.length,
-    lastUpdated: new Date().toISOString(),
+    score: roundScore(clamp(Number(parsed.score ?? 0), -1, 1)),
+    confidence: roundScore(clamp(Number(parsed.confidence ?? 0), 0, 1)),
+    articleCount: articles.length,
+    scoredAt,
+    lastUpdated: scoredAt,
+    direction:
+      parsed.direction === "bullish" || parsed.direction === "bearish" || parsed.direction === "neutral"
+        ? parsed.direction
+        : resolveDirection(Number(parsed.score ?? 0)),
+    reasoning: typeof parsed.reasoning === "string" && parsed.reasoning.trim().length > 0
+      ? parsed.reasoning.trim()
+      : `Claude analyzed ${articles.length} recent article${articles.length === 1 ? "" : "s"} for ${symbol}.`,
+    catalysts: Array.isArray(parsed.catalysts)
+      ? parsed.catalysts.filter((item: unknown): item is string => typeof item === "string").slice(0, 4)
+      : [],
+    timeHorizon:
+      parsed.timeHorizon === "intraday" || parsed.timeHorizon === "swing" || parsed.timeHorizon === "unclear"
+        ? parsed.timeHorizon
+        : "unclear",
+    modelUsed: "claude",
   };
 
-  sentimentCache.set(symbol, { result, timestamp: now });
+  claudeScoreCache.set(symbol, { articleCount: articles.length, result, timestamp: now });
   return result;
 }
 
-/**
- * Quick sentiment check for multiple symbols
- * Returns map of symbol to sentiment score
- */
-export async function getBatchSentiment(
-  symbols: string[]
-): Promise<Record<string, SentimentResult>> {
-  const results: Record<string, SentimentResult> = {};
-
-  // Process sequentially to respect rate limits
-  for (const symbol of symbols) {
-    results[symbol] = await getSymbolSentiment(symbol);
+export async function scoreSentiment(
+  symbol: string,
+  articles: NewsItem[],
+  userId = 1,
+): Promise<SentimentResult> {
+  if (!process.env.ANTHROPIC_API_KEY?.trim()) {
+    const keyword = buildKeywordSentiment(symbol, articles, "no_api_key");
+    await persistSentiment(keyword, userId);
+    return keyword;
   }
 
+  try {
+    const result = await scoreWithClaude(symbol, articles);
+    await persistSentiment(result, userId);
+    return result;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[SENTIMENT] Claude scoring failed for ${symbol}, falling back to keyword: ${message}`);
+    const keyword = buildKeywordSentiment(symbol, articles, message);
+    await persistSentiment(keyword, userId);
+    return keyword;
+  }
+}
+
+export async function getSymbolSentiment(symbol: string, userId = 1): Promise<SentimentResult> {
+  const cacheKey = `${userId}:${symbol}`;
+  const now = Date.now();
+  const cached = sentimentCache.get(cacheKey);
+  if (cached && now - cached.timestamp < CACHE_TTL_MS) {
+    return cached.result;
+  }
+
+  const news = await fetchRecentNews(symbol, 3);
+  const result = await scoreSentiment(symbol, news, userId);
+  sentimentCache.set(cacheKey, { result, timestamp: now });
+  return result;
+}
+
+export async function getBatchSentiment(
+  symbols: string[],
+  userId = 1,
+): Promise<Record<string, SentimentResult>> {
+  const results: Record<string, SentimentResult> = {};
+  for (const symbol of symbols) {
+    results[symbol] = await getSymbolSentiment(symbol, userId);
+  }
   return results;
 }
 
-/**
- * Check if sentiment aligns with trade direction
- * @param sentimentScore - Sentiment from getSymbolSentiment
- * @param tradeDirection - "buy" (bullish) or "sell" (bearish)
- * @returns true if sentiment supports the trade
- */
 export function isSentimentAligned(
   sentimentScore: number,
   tradeDirection: "buy" | "sell",
-  minConfidence: number = 0.3
+  minConfidence: number = 0.3,
 ): boolean {
-  // Low confidence sentiment doesn't block trades
-  if (Math.abs(sentimentScore) < minConfidence) {
-    return true;
-  }
-
+  if (Math.abs(sentimentScore) < minConfidence) return true;
   if (tradeDirection === "buy") {
-    return sentimentScore > -0.3; // Allow slightly negative, block strongly negative
-  } else {
-    return sentimentScore < 0.3; // Allow slightly positive, block strongly positive
+    return sentimentScore > -0.3;
   }
+  return sentimentScore < 0.3;
 }

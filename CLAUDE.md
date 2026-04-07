@@ -45,6 +45,18 @@ Important runtime note:
 - major trading/runtime tuning is loaded per user before that worker boots the engine
 - this is meant for a small controlled deployment, not a large horizontally scaled SaaS architecture
 
+## Phase Status
+
+**Signal Quality (Complete)**
+- LLM sentiment scoring via Claude Haiku with keyword fallback ✓
+- Earnings calendar blocking via Finnhub ✓
+- Relative strength pre-filter vs SPY ✓
+
+**Observability (Complete)**
+- Reconciliation health indicator on dashboard ✓
+- `/api/health` endpoint ✓
+- Daily report reconciliation reliability flag ✓
+
 ## Key Files
 
 ```text
@@ -92,6 +104,7 @@ shared/
 3. Expose them through `/api/admin/tuning-config`
 4. Remember that tuning is applied inside `server/engine-worker.ts` before importing `trading-engine.ts`
 5. If a tuning change affects runtime behavior, restart only that user's worker
+6. Daily trade floor tuning is also per-user; it can temporarily loosen entry/exploration gates until the Toronto-day target count is reached
 
 ### Trading Runtime Changes
 1. Be careful with broker/DB reconciliation
@@ -137,6 +150,7 @@ Notes:
 - restart entry block window
 - circuit breaker persistence
 - per-user tuning bootstrap before engine startup
+- per-user daily trade floor with temporary entry/exploration relaxation until the user reaches the day's target count
 - duplicate-close suppression
 - options close-intent handling
 - 0DTE option-entry guard
@@ -145,8 +159,54 @@ Notes:
 ### Current Runtime Characteristics
 - concurrent live trading now runs through one worker process per active user
 - major trading knobs are per-user and saved through the Admin tuning UI
+- the Admin tuning surface includes a daily trade floor so a user can target a minimum daily trade count without permanently loosening the whole engine
 - tuning is still env-backed at the worker-process boundary, so some infra-style settings remain process/global rather than user-specific
 - this runtime is appropriate for a small controlled deployment on a single host, not for large-scale or HA multi-tenant operations
+
+## Recent Additions (April 6, 2026)
+
+### Reconciliation Visibility
+- `reconciliation_log` table persists every sync pass result per user
+- `GET /api/health` returns per-user engine status + last reconciliation summary
+- `GET /api/reconciliation/history` returns recent sync history
+- Dashboard top-nav shows a live sync pill (CLEAN / DIVERGED / ERROR / UNKNOWN)
+  with a popover showing broker vs DB position counts and diverged symbols
+- Daily report now includes `reconciliationSummary` with a P&L reliability warning
+  if divergence was detected during the session
+
+### LLM Sentiment Scoring
+- `server/sentiment/sentiment-scorer.ts` now prefers Claude (claude-haiku) over
+  keyword scoring
+- Falls back to keyword scorer silently if API key missing, rate limit hit, or
+  Claude call fails - never blocks trade evaluation
+- New fields persisted to `news_sentiment`: direction, reasoning, catalysts,
+  timeHorizon, modelUsed
+- Dashboard shows direction label, reasoning, and model badge on sentiment rows
+- Rate limit: `CLAUDE_SENTIMENT_RPM=30` (configurable)
+- Per-symbol cache: skips Claude call if same symbol scored within 10 minutes
+  with same article count
+
+### Earnings Guard
+- `server/sentiment/earnings-guard.ts` blocks entries within N hours of earnings
+- Uses Finnhub earnings calendar endpoint, cached 6 hours per symbol
+- Controlled by `EARNINGS_GUARD_ENABLED` and `EARNINGS_GUARD_HOURS`
+- Logged as: `[EARNINGS GUARD] {symbol} blocked - earnings {date}`
+
+### Relative Strength Pre-filter
+- `server/market/relative-strength.ts` ranks watchlist symbols vs SPY intraday
+- Refreshes every 5 minutes during market hours
+- Leaders (top 20%): confidence threshold lowered by `RS_LEADER_THRESHOLD_BONUS`
+- Laggards (bottom 20%): confidence threshold raised by `RS_LAGGARD_THRESHOLD_PENALTY`
+- Signal rows show LEADER / NEUTRAL / LAGGARD badge in dashboard
+
+### New .env.example keys added
+- `ANTHROPIC_API_KEY`
+- `CLAUDE_SENTIMENT_RPM`
+- `EARNINGS_GUARD_ENABLED`
+- `EARNINGS_GUARD_HOURS`
+- `RS_FILTER_ENABLED`
+- `RS_LEADER_THRESHOLD_BONUS`
+- `RS_LAGGARD_THRESHOLD_PENALTY`
 
 ## Analytics Page
 - Route: `/analytics`

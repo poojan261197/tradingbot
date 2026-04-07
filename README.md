@@ -70,6 +70,7 @@ Copy `.env.example` to `.env` and adjust as needed.
 |----------|---------|
 | `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` | Legacy/global Alpaca credentials fallback |
 | `FINNHUB_API_KEY` | Finnhub news API key for real sentiment ingestion |
+| `ANTHROPIC_API_KEY` | Optional Claude API key for upgraded sentiment scoring |
 | `SQLITE_PATH` | Optional SQLite file path, defaults to `data/trading-agent.db` |
 | `STORAGE=memory` | Optional in-memory mode, no persistence |
 | `PORT` | HTTP port, default `5000` |
@@ -80,6 +81,19 @@ The preferred credential path is now per-user Alpaca keys stored on the authenti
 ### Per-user tuning
 
 Most live trading knobs can now be overridden per user from the Admin tab. These overrides are stored in SQLite and applied only to that user's engine worker at startup/restart.
+
+The Admin tuning UI now also supports a per-user **daily trade floor**:
+- set a minimum number of trades for the Toronto trading day
+- while the user is below that floor, the worker can temporarily use a higher entry probability
+- it can also temporarily lower the effective-confidence gate and raise exploration rates
+- once the trade floor is reached, the engine falls back to the user's normal tuning profile
+
+Recent signal-quality and observability additions:
+- reconciliation health is now persisted per user and surfaced through `/api/health`
+- the dashboard top bar now shows a live sync pill with broker-vs-DB reconciliation status
+- daily reports now flag sessions where reconciliation divergence may make P&L less reliable
+- sentiment scoring now prefers Claude with a silent keyword fallback
+- earnings-risk blocking and relative-strength filtering are now part of the live pre-trade flow
 
 Environment variables still matter because they provide:
 - global defaults for users who have no saved override
@@ -150,10 +164,20 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | `ML_EXPLORATION_RATE` | Fraction of logistic-skipped trades allowed through for data collection |
 | `ML_UNCERTAIN_EXPLORATION_RATE` | Higher exploration rate used while regime is uncertain |
 | `TRADE_MIN_EFFECTIVE_CONFIDENCE` | Final post-weight execution gate after ML/regime approval |
+| `TRADE_MIN_DAILY_TARGET` | Minimum number of trades to reach before temporary daily-target relaxations are disabled |
+| `TRADE_DAILY_TARGET_ENTRY_PROBABILITY` | Temporary entry probability while still below the daily trade target |
+| `TRADE_DAILY_TARGET_MIN_EFFECTIVE_CONFIDENCE` | Temporary effective-confidence gate while still below the daily trade target |
+| `TRADE_DAILY_TARGET_ML_EXPLORATION_RATE` | Temporary normal-regime exploration rate while still below the daily trade target |
+| `TRADE_DAILY_TARGET_ML_UNCERTAIN_EXPLORATION_RATE` | Temporary uncertain-regime exploration rate while still below the daily trade target |
 | `MOMENTUM_OVERRIDE_THRESHOLD` | Lets very strong momentum signals bypass uncertain-regime blocking |
 | `OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH` | Minimum signal strength required to allow options during uncertain regime |
 | `SYMBOL_COOLDOWN_MINUTES` | Cooldown before re-entering the same underlying |
 | `BLOCK_MEAN_REVERSION_IN_UNCERTAIN` | Hard block mean reversion while regime is uncertain |
+| `CLAUDE_SENTIMENT_RPM` | Global cap for Claude sentiment requests per minute |
+| `EARNINGS_GUARD_ENABLED` / `EARNINGS_GUARD_HOURS` | Block new entries close to earnings |
+| `RS_FILTER_ENABLED` | Enable relative-strength ranking vs SPY |
+| `RS_LEADER_THRESHOLD_BONUS` | Lower effective-confidence gate for leaders |
+| `RS_LAGGARD_THRESHOLD_PENALTY` | Raise effective-confidence gate for laggards |
 | `ML_TRAINING_TARGET_TRADES` | Feature-rich trades needed before ML is train-ready |
 | `ML_LOGISTIC_EPOCHS` / `ML_LOGISTIC_LEARNING_RATE` / `ML_LOGISTIC_L2_PENALTY` | Logistic training knobs |
 | `WEIGHT_REDUCE_THRESHOLD` / `WEIGHT_BOOST_THRESHOLD` | Weight recommendation thresholds |
@@ -180,12 +204,17 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 - One live engine worker per active user for concurrent small-scale multi-user trading
 - Per-user Alpaca credentials stored on the user record
 - Per-user trading tuning from the Admin page, persisted in SQLite
+- Per-user daily trade floor that can temporarily relax entry throttles until a minimum daily trade count is reached
 - Alpaca paper trading for stocks, crypto, and options-aware workflows
 - Multiple strategies: momentum, sentiment, mean reversion, options
 - Real news sentiment via Finnhub
+- Claude-backed sentiment scoring with automatic keyword fallback
+- Earnings guard blocking near-term earnings exposure
+- Relative-strength prefilter vs SPY with signal-tier badges
 - Market regime detection with ATR/ADX context
 - Portfolio risk controls: Kelly sizing, sector caps, correlation checks, ATR exits
 - Drawdown circuit breaker with cooldown protection
+- Reconciliation health logging, `/api/health`, and dashboard sync visibility
 - Deferred liquidation sweep at next market open for after-hours option flatten cases
 - ML telemetry, feature snapshots, heuristic + logistic models, and shadow mode
 - Uncertain-regime live safeguards: heuristic fallback, exploration sampling, momentum override, and strength-aware options pause
@@ -229,6 +258,8 @@ trading-agent/
 | GET | `/api/signals` | Signal log for a Toronto calendar day |
 | GET | `/api/sentiment` | Batch sentiment snapshot |
 | GET | `/api/sentiment/:symbol` | Sentiment history for one symbol |
+| GET | `/api/health` | Per-user engine health and latest reconciliation summary |
+| GET | `/api/reconciliation/history` | Recent reconciliation history for the signed-in user |
 | GET | `/api/circuit-breaker` | Current circuit breaker status |
 | GET | `/api/analytics/attribution` | Strategy x regime attribution report |
 | GET | `/api/analytics/performance/summary` | Closed-trade summary strip metrics |
@@ -283,6 +314,15 @@ This distinction matters because `candidate` no longer implies "guaranteed to pl
 - No real sentiment data
   Set `FINNHUB_API_KEY`. Without it, sentiment behavior is much more limited.
 
+- Claude sentiment never appears and everything says keyword fallback
+  Make sure `ANTHROPIC_API_KEY` is set in the server environment so engine workers inherit it at startup.
+
+- Finnhub rate-limit errors appear near market open
+  Check earnings-guard and sentiment load. Both now use caching, but an invalid or rate-limited Finnhub key can still degrade startup-time signal quality.
+
+- Reconciliation pill shows `UNKNOWN` or stale data
+  Check `/api/health`. Grey means the engine is stopped, the sync is stale, or no reconciliation pass has been written yet.
+
 - `Port 127.0.0.1:5000 is already in use`
   Another dev server is already running. Stop it before launching another `npm run dev`.
 
@@ -291,6 +331,9 @@ This distinction matters because `candidate` no longer implies "guaranteed to pl
 
 - Lots of candidates but no trades
   Check whether the Signals tab shows `Execution Blocked` rows. Common reasons are bearish crypto in Alpaca paper long-only mode or a post-weight effective confidence below `TRADE_MIN_EFFECTIVE_CONFIDENCE`.
+
+- The bot is trading too conservatively for this user
+  Use the Admin tuning page to raise `tradeEntryProbability`, lower `tradeMinEffectiveConfidence`, or set a `tradeMinDailyTarget` with daily-target overrides so the worker temporarily loosens up until it reaches the floor.
 
 - Strong stocks move but options/equities still do not fire
   Check uncertain-regime behavior: the engine can now use `ML_UNCERTAIN_EXPLORATION_RATE`, `MOMENTUM_OVERRIDE_THRESHOLD`, and `OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH` to keep strong moves tradable while regime confidence is low.
@@ -325,6 +368,7 @@ This distinction matters because `candidate` no longer implies "guaranteed to pl
 - If you save secrets in SQLite via the dashboard, protect the local machine and filesystem accordingly
 - This is now suitable for a small controlled multi-user deployment: each active user gets a dedicated engine worker process
 - Per-user tuning overrides are stored in SQLite and applied only to that user's worker
+- The daily trade floor is also per-user and only relaxes that user's worker until the target count is met for the Toronto day
 - Active users auto-start their engine workers on server boot
 - This is still a lightweight single-host architecture using SQLite and worker processes, not a high-scale SaaS control plane
 

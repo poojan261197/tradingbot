@@ -11,6 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TopNav } from "@/components/top-nav";
 import {
@@ -321,6 +322,8 @@ interface DashboardData {
     mlDecision: "allow" | "block" | "unknown";
     mlThreshold: number | null;
     mlModel: string | null;
+    relativeStrengthTier: "leader" | "neutral" | "laggard";
+    relativeStrengthDelta: number | null;
   }>;
   equityCurve: Array<{ timestamp: string; value: number }>;
   marketData: {
@@ -437,6 +440,50 @@ interface TuningConfigResponse {
     pid: number | null;
     lastSnapshotAt: string | null;
   };
+}
+
+interface ReconciliationDivergence {
+  symbol: string;
+  brokerQty: number;
+  dbQty: number;
+}
+
+interface ReconciliationHealth {
+  checkedAt: string;
+  status: "clean" | "diverged" | "error";
+  brokerPositions: number;
+  dbPositions: number;
+  divergenceCount: number;
+  divergenceDetails: ReconciliationDivergence[];
+  resolvedCount: number;
+  errorMessage?: string;
+  minutesAgo: number;
+}
+
+interface HealthResponse {
+  userId: number;
+  username: string;
+  serverUptime: number;
+  engineStatus: "running" | "stopped" | "warming_up" | "error";
+  lastReconciliation: ReconciliationHealth | null;
+  circuitBreakerStatus: string;
+  openTradeCount: number;
+  todayTradeCount: number;
+}
+
+interface DashboardSentimentRow {
+  symbol: string;
+  score: number;
+  confidence: number;
+  articleCount: number;
+  scoredAt: string;
+  lastUpdated: string;
+  direction: "bullish" | "bearish" | "neutral";
+  reasoning: string;
+  catalysts: string[];
+  timeHorizon: "intraday" | "swing" | "unclear";
+  modelUsed: "claude" | "keyword";
+  fallbackReason?: string;
 }
 
 type TuningFieldKey = keyof UserTuningSettings;
@@ -729,6 +776,48 @@ function formatMinutesUntil(ts: string | null): string {
   return `${Math.ceil(diffMs / 60000)} min`;
 }
 
+function formatReconciliationAge(minutesAgo: number): string {
+  if (!Number.isFinite(minutesAgo) || minutesAgo < 0) return "unknown";
+  if (minutesAgo < 1) {
+    return `${Math.max(1, Math.round(minutesAgo * 60))}s ago`;
+  }
+  return `${Math.round(minutesAgo)}m ago`;
+}
+
+function getReconciliationPillState(health: HealthResponse | undefined): {
+  label: string;
+  detail: string | null;
+  className: string;
+} {
+  const latest = health?.lastReconciliation;
+  if (!latest || !health || health.engineStatus === "stopped" || latest.minutesAgo > 5) {
+    return {
+      label: "SYNC UNKNOWN",
+      detail: null,
+      className: "border-border/50 text-muted-foreground",
+    };
+  }
+  if (latest.status === "error") {
+    return {
+      label: "SYNC ERROR",
+      detail: null,
+      className: "border-red-500/30 text-red-500",
+    };
+  }
+  if (latest.status === "diverged") {
+    return {
+      label: "SYNC DIVERGED",
+      detail: `${latest.divergenceCount} ${latest.divergenceCount === 1 ? "position" : "positions"}`,
+      className: "border-amber-500/30 text-amber-500",
+    };
+  }
+  return {
+    label: "SYNC CLEAN",
+    detail: formatReconciliationAge(latest.minutesAgo),
+    className: latest.minutesAgo < 2 ? "border-green-500/30 text-green-500" : "border-border/50 text-muted-foreground",
+  };
+}
+
 function getCircuitBreakerTone(circuitBreaker: DashboardData["circuitBreaker"]): string {
   if (circuitBreaker.status === "tripped") return "border-red-500/40 bg-red-500/10";
   if (circuitBreaker.status === "warming_up" || circuitBreaker.status === "cooldown") {
@@ -860,6 +949,12 @@ function getSignalStatusLabel(status: DashboardData["signals"][number]["status"]
   return "Candidate";
 }
 
+function getRelativeStrengthBadgeClass(tier: DashboardData["signals"][number]["relativeStrengthTier"]): string {
+  if (tier === "leader") return "border-green-500/30 bg-green-500/10 text-green-500";
+  if (tier === "laggard") return "border-red-500/30 bg-red-500/10 text-red-500";
+  return "border-border/50 bg-muted/20 text-muted-foreground";
+}
+
 function getAttributionCellClass(winRate: number | null, tradeCount: number): string {
   if (tradeCount < 5 || winRate == null) {
     return "border-border/50 bg-muted/20 text-muted-foreground";
@@ -926,6 +1021,7 @@ export default function Dashboard() {
   const queryClient = useQueryClient();
   const [apiKeyId, setApiKeyId] = useState("");
   const [apiSecretKey, setApiSecretKey] = useState("");
+  const [reconciliationOpen, setReconciliationOpen] = useState(false);
   const [tuningForm, setTuningForm] = useState<TuningFormState | null>(null);
   const [activeTab, setActiveTab] = useState("positions");
   const [signalsTradesDay, setSignalsTradesDay] = useState(() => torontoTodayYmd());
@@ -969,6 +1065,36 @@ export default function Dashboard() {
       return res.json();
     },
     enabled: activeTab === "admin",
+  });
+
+  const { data: health } = useQuery<HealthResponse>({
+    queryKey: ["/api/health"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/health");
+      return res.json();
+    },
+    refetchInterval: 30000,
+  });
+
+  const { data: reconciliationHistory } = useQuery<ReconciliationHealth[]>({
+    queryKey: ["/api/reconciliation/history", 20],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/reconciliation/history?limit=20");
+      return res.json();
+    },
+    enabled: reconciliationOpen,
+    refetchInterval: reconciliationOpen ? 30000 : false,
+  });
+
+  const { data: watchlistSentiment } = useQuery<Record<string, DashboardSentimentRow>>({
+    queryKey: ["/api/sentiment"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/sentiment");
+      return res.json();
+    },
+    enabled: activeTab === "signals",
+    retry: false,
+    refetchInterval: activeTab === "signals" ? 300000 : false,
   });
 
   useEffect(() => {
@@ -1400,6 +1526,11 @@ export default function Dashboard() {
   const optionPositions = positions.filter((p) => p.type === "option");
 
   const totalUnrealizedPnl = positions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
+  const reconciliationPill = getReconciliationPillState(health);
+  const latestReconciliation = health?.lastReconciliation ?? null;
+  const sentimentHighlights = Object.values(watchlistSentiment ?? {})
+    .sort((a, b) => Math.abs(b.score) - Math.abs(a.score))
+    .slice(0, 6);
 
   return (
     <div className="min-h-screen bg-background">
@@ -1410,6 +1541,98 @@ export default function Dashboard() {
             {isMarketOpen ? "Market Open" : "Market Closed"}
           </span>
         </div>
+        <Popover open={reconciliationOpen} onOpenChange={setReconciliationOpen}>
+          <PopoverTrigger asChild>
+            <Button
+              variant="outline"
+              size="sm"
+              className={`h-7 gap-1.5 px-2 text-[10px] font-mono ${reconciliationPill.className}`}
+            >
+              <CircleDot className="h-2.5 w-2.5 fill-current" />
+              <span>{reconciliationPill.label}</span>
+              {reconciliationPill.detail ? <span className="text-muted-foreground">{reconciliationPill.detail}</span> : null}
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-[360px] border-border/50 bg-background/95 p-3 text-xs backdrop-blur">
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Reconciliation Health</p>
+                <p className="font-medium text-foreground">
+                  {health?.engineStatus === "stopped"
+                    ? "Engine stopped"
+                    : latestReconciliation
+                      ? `${reconciliationPill.label} · ${reconciliationPill.detail ?? "active"}`
+                      : "No reconciliation data yet"}
+                </p>
+                <p className="text-muted-foreground">
+                  {health
+                    ? `Open trades ${health.openTradeCount} · Today ${health.todayTradeCount} · Breaker ${health.circuitBreakerStatus}`
+                    : "Waiting for health data"}
+                </p>
+              </div>
+
+              {latestReconciliation ? (
+                <div className="rounded-lg border border-border/50 bg-muted/20 p-3 space-y-1.5">
+                  <p>
+                    <span className="text-muted-foreground">Last check:</span>{" "}
+                    {formatTorontoDateTime(latestReconciliation.checkedAt)}
+                  </p>
+                  <p>
+                    <span className="text-muted-foreground">Counts:</span>{" "}
+                    broker {latestReconciliation.brokerPositions} vs DB {latestReconciliation.dbPositions}
+                  </p>
+                  <p>
+                    <span className="text-muted-foreground">Resolved this pass:</span>{" "}
+                    {latestReconciliation.resolvedCount}
+                  </p>
+                  {latestReconciliation.status === "diverged" ? (
+                    <div className="space-y-1 pt-1">
+                      <p className="text-amber-500">Outstanding divergence:</p>
+                      {latestReconciliation.divergenceDetails.map((detail) => (
+                        <div key={`${detail.symbol}-${detail.brokerQty}-${detail.dbQty}`} className="flex items-center justify-between gap-3 text-[11px]">
+                          <span className="font-medium text-foreground">{detail.symbol}</span>
+                          <span className="text-muted-foreground">
+                            broker {detail.brokerQty} / DB {detail.dbQty}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  {latestReconciliation.status === "error" && latestReconciliation.errorMessage ? (
+                    <p className="text-red-500">{latestReconciliation.errorMessage}</p>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="rounded-lg border border-border/50 bg-muted/20 p-3 text-muted-foreground">
+                  No reconciliation history is available for this user yet.
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Recent Checks</p>
+                <div className="space-y-1.5">
+                  {(reconciliationHistory ?? []).slice(0, 5).map((entry) => (
+                    <div key={`${entry.checkedAt}-${entry.status}`} className="flex items-center justify-between gap-3 rounded border border-border/40 px-2 py-1.5">
+                      <span className="font-mono text-[10px] text-muted-foreground">{formatShortTime(entry.checkedAt)}</span>
+                      <span className={entry.status === "clean" ? "text-green-500" : entry.status === "diverged" ? "text-amber-500" : "text-red-500"}>
+                        {entry.status.toUpperCase()}
+                      </span>
+                      <span className="text-muted-foreground">{entry.divergenceCount} diff</span>
+                    </div>
+                  ))}
+                </div>
+                <a
+                  href="/api/reconciliation/history?limit=20"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex text-[10px] text-muted-foreground underline-offset-4 hover:underline"
+                >
+                  Open reconciliation history JSON
+                </a>
+              </div>
+            </div>
+          </PopoverContent>
+        </Popover>
         <Badge variant="outline" className="text-[10px] font-mono py-0.5 border-green-500/30 text-green-500">
           LIVE PAPER
         </Badge>
@@ -2693,6 +2916,57 @@ export default function Dashboard() {
                     </div>
                   </div>
                 )}
+                {sentimentHighlights.length > 0 && (
+                  <div className="px-4 pb-4">
+                    <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            News Sentiment Snapshot
+                          </p>
+                          <p className="mt-1 text-sm font-medium">
+                            Top watchlist names by absolute sentiment score
+                          </p>
+                        </div>
+                        <span className="text-[10px] text-muted-foreground">
+                          {sentimentHighlights.length} symbols
+                        </span>
+                      </div>
+                      <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                        {sentimentHighlights.map((sentiment) => (
+                          <div key={sentiment.symbol} className="rounded-lg border border-border/50 bg-background/40 p-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="font-medium text-foreground">{sentiment.symbol}</p>
+                              <div className="flex items-center gap-1.5">
+                                <Badge
+                                  variant="outline"
+                                  className={`text-[10px] ${
+                                    sentiment.direction === "bullish"
+                                      ? "border-green-500/30 bg-green-500/10 text-green-500"
+                                      : sentiment.direction === "bearish"
+                                        ? "border-red-500/30 bg-red-500/10 text-red-500"
+                                        : "border-border/50 bg-muted/20 text-muted-foreground"
+                                  }`}
+                                >
+                                  {sentiment.direction.toUpperCase()}
+                                </Badge>
+                                <Badge variant="secondary" className="text-[10px] uppercase">
+                                  {sentiment.modelUsed}
+                                </Badge>
+                              </div>
+                            </div>
+                            <p className="mt-2 text-[11px] text-muted-foreground">{sentiment.reasoning}</p>
+                            <div className="mt-2 flex items-center justify-between gap-3 text-[10px] text-muted-foreground">
+                              <span>Score {sentiment.score >= 0 ? "+" : ""}{sentiment.score.toFixed(2)}</span>
+                              <span>Conf {(sentiment.confidence * 100).toFixed(0)}%</span>
+                              <span>{sentiment.timeHorizon}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
                 <div className="px-4 pb-3">
                   <div className="flex flex-wrap items-center gap-2">
                     {([
@@ -2748,7 +3022,24 @@ export default function Dashboard() {
                         {recentSignals.map((sig) => (
                           <tr key={sig.id} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
                             <td className="p-3 text-muted-foreground tabular-nums whitespace-nowrap">{formatTime(sig.timestamp)}</td>
-                            <td className="p-3 font-medium">{sig.symbol}</td>
+                            <td className="p-3">
+                              <div className="space-y-1">
+                                <p className="font-medium">{sig.symbol}</p>
+                                <Badge
+                                  variant="outline"
+                                  className={`text-[10px] ${getRelativeStrengthBadgeClass(sig.relativeStrengthTier)}`}
+                                >
+                                  {sig.relativeStrengthTier === "leader"
+                                    ? "↑ LEADER"
+                                    : sig.relativeStrengthTier === "laggard"
+                                      ? "↓ LAGGARD"
+                                      : "→ NEUTRAL"}
+                                  {sig.relativeStrengthDelta != null
+                                    ? ` ${sig.relativeStrengthDelta >= 0 ? "+" : ""}${sig.relativeStrengthDelta.toFixed(2)}%`
+                                    : ""}
+                                </Badge>
+                              </div>
+                            </td>
                             <td className="p-3">
                               <Badge variant="secondary" className="text-[10px]" style={{ color: STRATEGY_COLORS[sig.strategy] }}>
                                 {STRATEGY_LABELS[sig.strategy]}

@@ -15,12 +15,14 @@ import {
   newsSentiment,
   externalApiKeys,
   mlModels,
+  signalMlModels,
   shadowEvaluations,
   mlRuntimeConfig,
   userTuningConfig,
   circuitBreakerState,
   deferredLiquidations,
   weightRecommendationLog,
+  reconciliationLog,
 } from "@shared/schema";
 import type {
   Trade,
@@ -41,6 +43,8 @@ import type {
   ExternalApiKeysRow,
   MlModelRow,
   InsertMlModel,
+  SignalMlModelRow,
+  InsertSignalMlModel,
   ShadowEvaluationRow,
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
@@ -51,6 +55,8 @@ import type {
   DeferredLiquidationRow,
   WeightRecommendationLogRow,
   InsertWeightRecommendationLog,
+  ReconciliationLogRow,
+  InsertReconciliationLog,
 } from "@shared/schema";
 import type { IStorage } from "./storage-types";
 import { torontoDateKeyFromIso } from "@shared/toronto-time";
@@ -242,6 +248,8 @@ export class DbStorage implements IStorage {
       this.db.delete(userTuningConfig).where(eq(userTuningConfig.userId, userId)).run();
       this.db.delete(shadowEvaluations).where(eq(shadowEvaluations.userId, userId)).run();
       this.db.delete(mlModels).where(eq(mlModels.userId, userId)).run();
+      this.db.delete(signalMlModels).where(eq(signalMlModels.userId, userId)).run();
+      this.db.delete(reconciliationLog).where(eq(reconciliationLog.userId, userId)).run();
       this.db.delete(newsSentiment).where(eq(newsSentiment.userId, userId)).run();
       this.db.delete(equityCurve).where(eq(equityCurve.userId, userId)).run();
       this.db.delete(portfolio).where(eq(portfolio.userId, userId)).run();
@@ -465,6 +473,16 @@ export class DbStorage implements IStorage {
       .slice(0, limit);
   }
 
+  async getSignalById(id: number, userId = 1): Promise<Signal | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(signals)
+      .where(sql`${signals.id} = ${id} and ${signals.userId} = ${userId}`)
+      .limit(1)
+      .get();
+  }
+
   async createSignal(s: InsertSignal, userId = 1): Promise<Signal> {
     await this.init();
     return this.db
@@ -472,6 +490,8 @@ export class DbStorage implements IStorage {
       .values({
         userId,
         symbol: s.symbol,
+        baseSymbol: s.baseSymbol ?? null,
+        assetType: s.assetType ?? null,
         strategy: s.strategy,
         direction: s.direction,
         strength: s.strength,
@@ -484,10 +504,91 @@ export class DbStorage implements IStorage {
         mlDecision: s.mlDecision ?? null,
         mlThreshold: s.mlThreshold ?? null,
         mlModel: s.mlModel ?? null,
+        referencePrice: s.referencePrice ?? null,
+        featureSnapshotJson: s.featureSnapshotJson ?? null,
+        shadowSnapshotJson: s.shadowSnapshotJson ?? null,
+        outcomeSummaryJson: s.outcomeSummaryJson ?? null,
+        outcomePrimaryLabel: s.outcomePrimaryLabel ?? null,
+        outcomePrimaryReturnPct: s.outcomePrimaryReturnPct ?? null,
+        mfePct: s.mfePct ?? null,
+        maePct: s.maePct ?? null,
+        outcomeResolvedAt: s.outcomeResolvedAt ?? null,
         timestamp: s.timestamp,
       })
       .returning()
       .get();
+  }
+
+  async updateSignal(id: number, updates: Partial<Signal>, userId = 1): Promise<Signal | undefined> {
+    await this.init();
+    const existing = await this.getSignalById(id, userId);
+    if (!existing) return undefined;
+    const merged = { ...existing, ...updates };
+    const { id: _rowId, ...data } = merged;
+    return this.db
+      .update(signals)
+      .set(data)
+      .where(sql`${signals.id} = ${id} and ${signals.userId} = ${userId}`)
+      .returning()
+      .get();
+  }
+
+  async getSignalsPendingOutcomeResolution(beforeIso: string, limit = 100, userId = 1): Promise<Signal[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(signals)
+      .where(
+        sql`${signals.userId} = ${userId}
+            and ${signals.outcomeResolvedAt} is null
+            and ${signals.timestamp} <= ${beforeIso}`,
+      )
+      .orderBy(asc(signals.timestamp), asc(signals.id))
+      .limit(limit)
+      .all();
+  }
+
+  async getResolvedSignals(limit = 250, userId = 1): Promise<Signal[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(signals)
+      .where(sql`${signals.userId} = ${userId} and ${signals.outcomeResolvedAt} is not null`)
+      .orderBy(desc(signals.outcomeResolvedAt), desc(signals.id))
+      .limit(limit)
+      .all();
+  }
+
+  async getSignalLearningStats(userId = 1): Promise<{
+    totalSignals: number;
+    resolvedSignals: number;
+    correctSignals: number;
+    incorrectSignals: number;
+    mixedSignals: number;
+    neutralSignals: number;
+  }> {
+    await this.init();
+    const row = this.db
+      .select({
+        totalSignals: sql<number>`count(*)`,
+        resolvedSignals: sql<number>`sum(case when ${signals.outcomeResolvedAt} is not null then 1 else 0 end)`,
+        correctSignals: sql<number>`sum(case when ${signals.outcomePrimaryLabel} = 'correct' then 1 else 0 end)`,
+        incorrectSignals: sql<number>`sum(case when ${signals.outcomePrimaryLabel} = 'incorrect' then 1 else 0 end)`,
+        mixedSignals: sql<number>`sum(case when ${signals.outcomePrimaryLabel} = 'mixed' then 1 else 0 end)`,
+        neutralSignals: sql<number>`sum(case when ${signals.outcomePrimaryLabel} = 'neutral' then 1 else 0 end)`,
+      })
+      .from(signals)
+      .where(eq(signals.userId, userId))
+      .get();
+
+    return {
+      totalSignals: Number(row?.totalSignals ?? 0),
+      resolvedSignals: Number(row?.resolvedSignals ?? 0),
+      correctSignals: Number(row?.correctSignals ?? 0),
+      incorrectSignals: Number(row?.incorrectSignals ?? 0),
+      mixedSignals: Number(row?.mixedSignals ?? 0),
+      neutralSignals: Number(row?.neutralSignals ?? 0),
+    };
   }
 
   async getPortfolio(userId = 1): Promise<Portfolio> {
@@ -606,6 +707,11 @@ export class DbStorage implements IStorage {
         score: sentiment.score,
         confidence: sentiment.confidence,
         articleCount: sentiment.articleCount,
+        direction: sentiment.direction ?? null,
+        reasoning: sentiment.reasoning ?? null,
+        catalysts: sentiment.catalysts ?? null,
+        timeHorizon: sentiment.timeHorizon ?? null,
+        modelUsed: sentiment.modelUsed ?? null,
         timestamp: sentiment.timestamp,
       })
       .returning()
@@ -624,6 +730,48 @@ export class DbStorage implements IStorage {
       .where(sql`${newsSentiment.symbol} = ${symbol} and ${newsSentiment.userId} = ${userId}`)
       .orderBy(desc(newsSentiment.timestamp))
       .limit(limit)
+      .all();
+  }
+
+  async upsertReconciliationStatus(userId: number, entry: InsertReconciliationLog): Promise<void> {
+    await this.init();
+    this.db
+      .insert(reconciliationLog)
+      .values({
+        userId,
+        checkedAt: entry.checkedAt,
+        brokerPositionCount: entry.brokerPositionCount,
+        dbPositionCount: entry.dbPositionCount,
+        divergenceCount: entry.divergenceCount,
+        divergenceDetails: entry.divergenceDetails ?? null,
+        status: entry.status,
+        resolvedCount: entry.resolvedCount ?? 0,
+        errorMessage: entry.errorMessage ?? null,
+      })
+      .run();
+  }
+
+  async getLatestReconciliation(userId: number): Promise<ReconciliationLogRow | null> {
+    await this.init();
+    return (
+      this.db
+        .select()
+        .from(reconciliationLog)
+        .where(eq(reconciliationLog.userId, userId))
+        .orderBy(desc(reconciliationLog.checkedAt), desc(reconciliationLog.id))
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
+  async getReconciliationHistory(userId: number, limit: number): Promise<ReconciliationLogRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(reconciliationLog)
+      .where(eq(reconciliationLog.userId, userId))
+      .orderBy(desc(reconciliationLog.checkedAt), desc(reconciliationLog.id))
+      .limit(Math.max(1, limit))
       .all();
   }
 
@@ -711,6 +859,55 @@ export class DbStorage implements IStorage {
     await this.init();
     return this.db
       .insert(mlModels)
+      .values({
+        userId,
+        version: model.version,
+        modelType: model.modelType,
+        featureNamesJson: model.featureNamesJson,
+        droppedFeatureNamesJson: model.droppedFeatureNamesJson,
+        coefficientsJson: model.coefficientsJson,
+        intercept: model.intercept,
+        normalizationJson: model.normalizationJson,
+        trainSampleCount: model.trainSampleCount,
+        holdoutSampleCount: model.holdoutSampleCount,
+        trainAuc: model.trainAuc ?? null,
+        holdoutAuc: model.holdoutAuc ?? null,
+        trainBrier: model.trainBrier ?? null,
+        holdoutBrier: model.holdoutBrier ?? null,
+        metadataJson: model.metadataJson ?? null,
+        reportJson: model.reportJson ?? null,
+        trainedAt: model.trainedAt,
+      })
+      .returning()
+      .get();
+  }
+
+  async getLatestSignalMlModel(userId = 1): Promise<SignalMlModelRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(signalMlModels)
+      .where(eq(signalMlModels.userId, userId))
+      .orderBy(desc(signalMlModels.trainedAt), desc(signalMlModels.id))
+      .limit(1)
+      .get();
+  }
+
+  async getSignalMlModel(version: string, userId = 1): Promise<SignalMlModelRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(signalMlModels)
+      .where(sql`${signalMlModels.version} = ${version} and ${signalMlModels.userId} = ${userId}`)
+      .orderBy(desc(signalMlModels.trainedAt), desc(signalMlModels.id))
+      .limit(1)
+      .get();
+  }
+
+  async saveSignalMlModel(model: InsertSignalMlModel, userId = 1): Promise<SignalMlModelRow> {
+    await this.init();
+    return this.db
+      .insert(signalMlModels)
       .values({
         userId,
         version: model.version,
