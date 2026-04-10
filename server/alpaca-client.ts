@@ -26,6 +26,82 @@ function appendOptionsFeed(params: URLSearchParams): void {
 let legacyCredsCache: { key: string; secret: string } | null = null;
 const userCredsCache = new Map<number, { key: string; secret: string }>();
 
+type TimedCacheEntry<T> = {
+  expiresAt: number;
+  value?: T;
+  promise?: Promise<T>;
+};
+
+const accountCache = new Map<string, TimedCacheEntry<AlpacaAccount>>();
+const clockCache = new Map<string, TimedCacheEntry<MarketClock>>();
+const positionsCache = new Map<string, TimedCacheEntry<AlpacaPosition[]>>();
+const stockSnapshotsCache = new Map<string, TimedCacheEntry<Record<string, StockSnapshot>>>();
+
+const ACCOUNT_CACHE_TTL_MS = clampInt(process.env.ALPACA_ACCOUNT_CACHE_TTL_MS, 10_000, 0, 60_000);
+const CLOCK_CACHE_TTL_MS = clampInt(process.env.ALPACA_CLOCK_CACHE_TTL_MS, 15_000, 0, 60_000);
+const POSITIONS_CACHE_TTL_MS = clampInt(process.env.ALPACA_POSITIONS_CACHE_TTL_MS, 5_000, 0, 30_000);
+const STOCK_SNAPSHOTS_CACHE_TTL_MS = clampInt(
+  process.env.ALPACA_STOCK_SNAPSHOTS_CACHE_TTL_MS,
+  15_000,
+  0,
+  60_000,
+);
+
+function userCacheKey(userId?: number): string {
+  return userId == null ? "default" : String(userId);
+}
+
+async function getCachedValue<T>(
+  cache: Map<string, TimedCacheEntry<T>>,
+  key: string,
+  ttlMs: number,
+  loader: () => Promise<T>,
+): Promise<T> {
+  if (ttlMs <= 0) {
+    return loader();
+  }
+
+  const now = Date.now();
+  const current = cache.get(key);
+  if (current?.value !== undefined && current.expiresAt > now) {
+    return current.value;
+  }
+  if (current?.promise) {
+    return current.promise;
+  }
+
+  const promise = loader()
+    .then((value) => {
+      cache.set(key, {
+        value,
+        expiresAt: Date.now() + ttlMs,
+      });
+      return value;
+    })
+    .catch((error) => {
+      cache.delete(key);
+      throw error;
+    });
+
+  cache.set(key, {
+    expiresAt: now + ttlMs,
+    promise,
+  });
+  return promise;
+}
+
+function clearUserRuntimeCaches(userId?: number): void {
+  const key = userCacheKey(userId);
+  accountCache.delete(key);
+  clockCache.delete(key);
+  positionsCache.delete(key);
+  for (const cacheKey of Array.from(stockSnapshotsCache.keys())) {
+    if (cacheKey.startsWith(`${key}:`)) {
+      stockSnapshotsCache.delete(cacheKey);
+    }
+  }
+}
+
 export async function refreshAlpacaCredentials(userId?: number): Promise<void> {
   if (userId != null) {
     const user = await storage.getUserById(userId);
@@ -41,6 +117,7 @@ export async function refreshAlpacaCredentials(userId?: number): Promise<void> {
       userCredsCache.delete(userId);
       legacyCredsCache = null;
     }
+    clearUserRuntimeCaches(userId);
     return;
   }
 
@@ -53,6 +130,7 @@ export async function refreshAlpacaCredentials(userId?: number): Promise<void> {
   } else {
     legacyCredsCache = null;
   }
+  clearUserRuntimeCaches();
 }
 
 function getCreds(): { key: string; secret: string } {
@@ -185,7 +263,12 @@ export interface AlpacaAccount {
 }
 
 export async function getAccount(userId?: number): Promise<AlpacaAccount> {
-  return alpacaFetch(`${BASE_URL}/account`, {}, userId);
+  return getCachedValue(
+    accountCache,
+    userCacheKey(userId),
+    ACCOUNT_CACHE_TTL_MS,
+    () => alpacaFetch(`${BASE_URL}/account`, {}, userId),
+  );
 }
 
 // ============================================================
@@ -199,7 +282,12 @@ export interface MarketClock {
 }
 
 export async function getMarketClock(userId?: number): Promise<MarketClock> {
-  return alpacaFetch(`${BASE_URL}/clock`, {}, userId);
+  return getCachedValue(
+    clockCache,
+    userCacheKey(userId),
+    CLOCK_CACHE_TTL_MS,
+    () => alpacaFetch(`${BASE_URL}/clock`, {}, userId),
+  );
 }
 
 // ============================================================
@@ -223,7 +311,12 @@ export interface AlpacaPosition {
 }
 
 export async function getPositions(userId?: number): Promise<AlpacaPosition[]> {
-  return alpacaFetch(`${BASE_URL}/positions`, {}, userId);
+  return getCachedValue(
+    positionsCache,
+    userCacheKey(userId),
+    POSITIONS_CACHE_TTL_MS,
+    () => alpacaFetch(`${BASE_URL}/positions`, {}, userId),
+  );
 }
 
 // ============================================================
@@ -255,6 +348,69 @@ export async function getOrders(
 }
 
 /** Open (working) orders for a symbol — used to clear wash-trade conflicts. */
+export interface AlpacaActivityFill {
+  id: string;
+  activity_type: string;
+  order_id?: string | null;
+  symbol: string;
+  side: "buy" | "sell";
+  qty: string;
+  price: string;
+  transaction_time: string;
+}
+
+export async function getFillActivities(params: {
+  after: string;
+  until: string;
+  pageSize?: number;
+  pageToken?: string;
+  direction?: "asc" | "desc";
+}, userId?: number): Promise<AlpacaActivityFill[]> {
+  const search = new URLSearchParams({
+    after: params.after,
+    until: params.until,
+    direction: params.direction ?? "asc",
+    page_size: String(Math.min(100, Math.max(1, params.pageSize ?? 100))),
+  });
+  if (params.pageToken) search.set("page_token", params.pageToken);
+  const data = await alpacaFetch(
+    `${BASE_URL}/account/activities/FILL?${search.toString()}`,
+    {},
+    userId,
+  );
+  return Array.isArray(data) ? data : [];
+}
+
+export async function getAllFillActivities(params: {
+  after: string;
+  until: string;
+  direction?: "asc" | "desc";
+  pageSize?: number;
+  maxPages?: number;
+}, userId?: number): Promise<AlpacaActivityFill[]> {
+  const results: AlpacaActivityFill[] = [];
+  const maxPages = Math.max(1, params.maxPages ?? 10);
+  const pageSize = Math.min(100, Math.max(1, params.pageSize ?? 100));
+  let pageToken: string | undefined;
+
+  for (let page = 0; page < maxPages; page++) {
+    const batch = await getFillActivities({
+      after: params.after,
+      until: params.until,
+      direction: params.direction ?? "asc",
+      pageSize,
+      pageToken,
+    }, userId);
+    if (batch.length === 0) break;
+    results.push(...batch);
+    if (batch.length < pageSize) break;
+    pageToken = batch[batch.length - 1]?.id ?? undefined;
+    if (!pageToken) break;
+  }
+
+  return results;
+}
+
 export async function getOpenOrdersForSymbol(
   symbol: string,
   limit = 100,
@@ -318,10 +474,12 @@ export async function submitOrder(params: {
   if (params.limit_price !== undefined) body.limit_price = String(params.limit_price);
   if (params.stop_price !== undefined) body.stop_price = String(params.stop_price);
   if (params.position_intent !== undefined) body.position_intent = params.position_intent;
-  return alpacaFetch(`${BASE_URL}/orders`, {
+  const order = await alpacaFetch(`${BASE_URL}/orders`, {
     method: "POST",
     body: JSON.stringify(body),
   }, userId);
+  clearUserRuntimeCaches(userId);
+  return order;
 }
 
 export async function cancelOrder(orderId: string, userId?: number): Promise<void> {
@@ -330,12 +488,14 @@ export async function cancelOrder(orderId: string, userId?: number): Promise<voi
     method: "DELETE",
     headers,
   });
+  clearUserRuntimeCaches(userId);
 }
 
 export async function closePosition(symbol: string, userId?: number): Promise<void> {
   await alpacaFetch(`${BASE_URL}/positions/${encodeURIComponent(symbol)}`, {
     method: "DELETE",
   }, userId);
+  clearUserRuntimeCaches(userId);
 }
 
 // ============================================================
@@ -353,7 +513,14 @@ export async function getStockSnapshots(
   symbols: string[],
   userId?: number,
 ): Promise<Record<string, StockSnapshot>> {
-  return alpacaFetch(`${DATA_URL}/stocks/snapshots?symbols=${symbols.join(",")}`, {}, userId);
+  const normalized = Array.from(new Set(symbols.map((symbol) => symbol.trim().toUpperCase()).filter(Boolean))).sort();
+  const cacheKey = `${userCacheKey(userId)}:${normalized.join(",")}`;
+  return getCachedValue(
+    stockSnapshotsCache,
+    cacheKey,
+    STOCK_SNAPSHOTS_CACHE_TTL_MS,
+    () => alpacaFetch(`${DATA_URL}/stocks/snapshots?symbols=${normalized.join(",")}`, {}, userId),
+  );
 }
 
 export interface StockBar {

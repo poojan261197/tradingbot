@@ -64,6 +64,8 @@ export const userTuningSettingsSchema = z.object({
   mlPredictionThreshold: z.number().min(0).max(1).default(0.55),
   mlExplorationRate: z.number().min(0).max(0.5),
   mlUncertainExplorationRate: z.number().min(0).max(0.5),
+  signalNeutralBand: z.number().min(0.0001).max(0.05),
+  signalLabelHorizonMinutes: z.number().int().min(5).max(60),
   momentumOverrideThreshold: z.number().min(0).max(1),
   symbolCooldownMinutes: z.number().int().min(0).max(24 * 60),
   optionsTradingEnabled: z.boolean(),
@@ -85,6 +87,7 @@ export const userTuningSettingsSchema = z.object({
   kellyFraction: z.number().min(0).max(1),
   maxSectorExposure: z.number().min(0.05).max(1),
 });
+const partialUserTuningSettingsSchema = userTuningSettingsSchema.partial();
 
 export type UserTuningSettings = z.infer<typeof userTuningSettingsSchema>;
 
@@ -156,6 +159,15 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       min: 0,
       max: 0.5,
     }),
+    signalNeutralBand: parseFloatEnv(
+      "SIGNAL_NEUTRAL_BAND",
+      parseFloatEnv("SIGNAL_OUTCOME_NEUTRAL_BAND_PCT", 0.001, { min: 0.0001, max: 0.05 }),
+      { min: 0.0001, max: 0.05 },
+    ),
+    signalLabelHorizonMinutes: parseIntEnv("SIGNAL_LABEL_HORIZON_MINUTES", 15, {
+      min: 5,
+      max: 60,
+    }),
     momentumOverrideThreshold: parseFloatEnv("MOMENTUM_OVERRIDE_THRESHOLD", 0.8, { min: 0, max: 1 }),
     symbolCooldownMinutes: parseIntEnv("SYMBOL_COOLDOWN_MINUTES", 30, { min: 0, max: 24 * 60 }),
     optionsTradingEnabled: parseBooleanEnv("OPTIONS_TRADING", true),
@@ -197,7 +209,11 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
 export function parseStoredUserTuningSettings(settingsJson: string | null | undefined): UserTuningSettings | null {
   if (!settingsJson) return null;
   try {
-    return userTuningSettingsSchema.parse(JSON.parse(settingsJson));
+    const parsed = partialUserTuningSettingsSchema.parse(JSON.parse(settingsJson));
+    return userTuningSettingsSchema.parse({
+      ...getDefaultUserTuningSettings(),
+      ...parsed,
+    });
   } catch {
     return null;
   }
@@ -243,6 +259,8 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.ML_PREDICTION_THRESHOLD = String(settings.mlPredictionThreshold);
   process.env.ML_EXPLORATION_RATE = String(settings.mlExplorationRate);
   process.env.ML_UNCERTAIN_EXPLORATION_RATE = String(settings.mlUncertainExplorationRate);
+  process.env.SIGNAL_NEUTRAL_BAND = String(settings.signalNeutralBand);
+  process.env.SIGNAL_LABEL_HORIZON_MINUTES = String(settings.signalLabelHorizonMinutes);
   process.env.MOMENTUM_OVERRIDE_THRESHOLD = String(settings.momentumOverrideThreshold);
   process.env.SYMBOL_COOLDOWN_MINUTES = String(settings.symbolCooldownMinutes);
   process.env.OPTIONS_TRADING = settings.optionsTradingEnabled ? "true" : "false";

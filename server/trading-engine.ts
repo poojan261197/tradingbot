@@ -1783,6 +1783,202 @@ function roundOrderPrice(price: number): number {
   return round2(price);
 }
 
+type BrokerFillReconciliation = {
+  entryPrice: number;
+  exitPrice: number;
+  pnl: number;
+  matchedEntryQty: number;
+  matchedExitQty: number;
+  exitFilledAt: string | null;
+};
+
+function computeTradePnlFromPrices(
+  trade: Trade,
+  entryPrice: number,
+  exitPrice: number,
+  quantity: number,
+): number {
+  const pnlPerUnit = trade.side === "buy" ? exitPrice - entryPrice : entryPrice - exitPrice;
+  return trade.type === "option"
+    ? pnlPerUnit * OPTION_MULTIPLIER * quantity
+    : pnlPerUnit * quantity;
+}
+
+function weightedAverageFillPrice(
+  fills: alpaca.AlpacaActivityFill[],
+  targetQty: number,
+  direction: "forward" | "backward",
+): { price: number; qty: number; lastFillTime: string | null } | null {
+  const ordered = direction === "forward" ? fills : [...fills].reverse();
+  let remainingQty = targetQty;
+  let matchedQty = 0;
+  let totalCost = 0;
+  let lastFillTime: string | null = null;
+
+  for (const fill of ordered) {
+    const fillQty = Math.abs(parseFloat(fill.qty) || 0);
+    const fillPrice = parseFloat(fill.price);
+    if (!(fillQty > 0) || !(fillPrice > 0)) continue;
+    const usedQty = Math.min(remainingQty, fillQty);
+    matchedQty += usedQty;
+    totalCost += usedQty * fillPrice;
+    remainingQty -= usedQty;
+    lastFillTime = fill.transaction_time ?? lastFillTime;
+    if (remainingQty <= 0.000001) break;
+  }
+
+  if (!(matchedQty > 0) || !(totalCost > 0)) return null;
+  return {
+    price: totalCost / matchedQty,
+    qty: matchedQty,
+    lastFillTime,
+  };
+}
+
+async function reconcileTradeWithBrokerFills(
+  trade: Trade,
+  closedAtIso: string,
+): Promise<BrokerFillReconciliation | null> {
+  const openedAtMs = new Date(trade.timestamp).getTime();
+  const closedAtMs = new Date(closedAtIso).getTime();
+  if (!Number.isFinite(openedAtMs) || !Number.isFinite(closedAtMs)) return null;
+
+  const after = new Date(Math.max(0, openedAtMs - 2 * 60_000)).toISOString();
+  const until = new Date(closedAtMs + 2 * 60_000).toISOString();
+  const fills = await alpaca.getAllFillActivities({
+    after,
+    until,
+    direction: "asc",
+    pageSize: 100,
+    maxPages: 5,
+  }, currentEngineUserId());
+  const normalizedSymbol = normalizeBrokerSymbol(trade.symbol);
+  const symbolFills = fills.filter(
+    (fill) => normalizeBrokerSymbol(fill.symbol) === normalizedSymbol,
+  );
+  if (symbolFills.length === 0) return null;
+
+  const entrySide = trade.side === "buy" ? "buy" : "sell";
+  const exitSide = entrySide === "buy" ? "sell" : "buy";
+  const entryCutoffMs = Math.min(closedAtMs, openedAtMs + 10 * 60_000);
+  const quantity = Math.abs(Number(trade.quantity) || 0);
+  if (!(quantity > 0)) return null;
+
+  const entryFills = symbolFills.filter((fill) => {
+    const fillTime = new Date(fill.transaction_time).getTime();
+    return (
+      fill.side === entrySide &&
+      Number.isFinite(fillTime) &&
+      fillTime >= openedAtMs - 30_000 &&
+      fillTime <= entryCutoffMs
+    );
+  });
+  const exitFills = symbolFills.filter((fill) => {
+    const fillTime = new Date(fill.transaction_time).getTime();
+    return (
+      fill.side === exitSide &&
+      Number.isFinite(fillTime) &&
+      fillTime >= openedAtMs &&
+      fillTime <= closedAtMs + 120_000
+    );
+  });
+
+  const entryMatch = weightedAverageFillPrice(entryFills, quantity, "forward");
+  const exitMatch = weightedAverageFillPrice(exitFills, quantity, "backward");
+  if (!exitMatch) return null;
+
+  const entryPrice = entryMatch?.price ?? trade.entryPrice;
+  const exitPrice = exitMatch.price;
+  return {
+    entryPrice: round2(entryPrice),
+    exitPrice: round2(exitPrice),
+    pnl: round2(computeTradePnlFromPrices(trade, entryPrice, exitPrice, quantity)),
+    matchedEntryQty: round2(entryMatch?.qty ?? 0),
+    matchedExitQty: round2(exitMatch.qty),
+    exitFilledAt: exitMatch.lastFillTime,
+  };
+}
+
+async function finalizeClosedTrade(
+  trade: Trade,
+  params: {
+    fallbackExitPrice: number;
+    closedAtIso: string;
+    logContext: string;
+  },
+): Promise<boolean> {
+  let entryPrice = trade.entryPrice;
+  let exitPrice = params.fallbackExitPrice;
+  let totalPnl = round2(computeTradePnlFromPrices(trade, entryPrice, exitPrice, trade.quantity));
+
+  try {
+    const reconciled = await reconcileTradeWithBrokerFills(trade, params.closedAtIso);
+    if (reconciled) {
+      entryPrice = reconciled.entryPrice;
+      exitPrice = reconciled.exitPrice;
+      totalPnl = reconciled.pnl;
+      console.log(
+        `[CLOSE] Reconciled ${trade.symbol} from broker fills (${params.logContext}) entry=${entryPrice} exit=${exitPrice} pnl=${totalPnl}`,
+      );
+    }
+  } catch (error) {
+    console.warn(`[CLOSE] Fill reconciliation failed for ${trade.symbol} (${params.logContext}):`, error);
+  }
+
+  await storage.updateTrade(trade.id, {
+    exitPrice,
+    pnl: totalPnl,
+    status: "closed",
+    closedAt: params.closedAtIso,
+  }, currentEngineUserId());
+  const resolvedShadowRows = await storage.resolveShadowEvaluationsForTrade(trade.id, {
+    outcome: totalPnl > 0 ? "win" : "loss",
+    pnl: totalPnl,
+    resolvedAt: params.closedAtIso,
+  }, currentEngineUserId());
+  if (resolvedShadowRows > 0) {
+    console.log(
+      `[SHADOW] Resolved ${resolvedShadowRows} shadow row(s) for trade ${trade.id}: ${totalPnl > 0 ? "win" : "loss"}`,
+    );
+  } else {
+    console.warn(`[SHADOW] No shadow row found for trade ${trade.id} - skipping resolution`);
+  }
+  try {
+    const account = await alpaca.getAccount(currentEngineUserId());
+    await circuitBreaker.recordTradeOutcome({
+      profitLoss: totalPnl,
+      isWin: totalPnl > 0,
+      currentEquity: parseFloat(account.equity),
+      explorationTrade: trade.explorationTrade ?? false,
+    });
+  } catch (error) {
+    console.error("[CIRCUIT BREAKER] Failed to record trade outcome:", error);
+  }
+
+  const reward = await calculateReward({
+    ...trade,
+    entryPrice,
+    pnl: totalPnl,
+    exitPrice,
+  } as Trade);
+  await updateStrategyWeights(trade.strategy, reward);
+
+  const agentState = await storage.getAgentReward(currentEngineUserId());
+  if (agentState) {
+    const isWin = totalPnl > 0;
+    await storage.updateAgentReward({
+      wins: agentState.wins + (isWin ? 1 : 0),
+      losses: agentState.losses + (isWin ? 0 : 1),
+      totalTrades: agentState.totalTrades + 1,
+      winRate:
+        (agentState.totalTrades + 1) > 0
+          ? (agentState.wins + (isWin ? 1 : 0)) / (agentState.totalTrades + 1)
+          : 0,
+    }, currentEngineUserId());
+  }
+  return true;
+}
+
 async function submitOptionCloseOrder(params: {
   symbol: string;
   qty: number;
@@ -1865,6 +2061,22 @@ async function markTradeClosedBySyncCorrection(
   return true;
 }
 
+async function markTradeClosedWithBrokerFillReconciliation(
+  trade: Trade,
+  reason: string,
+): Promise<boolean> {
+  const closedAt = new Date().toISOString();
+  await finalizeClosedTrade(trade, {
+    fallbackExitPrice: trade.entryPrice,
+    closedAtIso: closedAt,
+    logContext: `sync correction: ${reason}`,
+  });
+  console.warn(
+    `[SYNC] ${trade.symbol} was open in DB but absent at broker - reconciled by sync correction (${reason})`,
+  );
+  return true;
+}
+
 async function liquidateBotTrade(
   trade: Trade,
   reason: string,
@@ -1886,7 +2098,7 @@ async function liquidateBotTrade(
       await syncAlpacaState();
       matchedPosition = findMatchingPosition(trade.symbol, cachedAlpacaPositions);
       if (!matchedPosition) {
-        return await markTradeClosedBySyncCorrection(
+        return await markTradeClosedWithBrokerFillReconciliation(
           trade,
           `${reason}; broker position absent after live resync`,
         );
@@ -1896,7 +2108,7 @@ async function liquidateBotTrade(
       await syncAlpacaState();
       matchedPosition = findMatchingPosition(trade.symbol, cachedAlpacaPositions);
       if (!matchedPosition) {
-        return await markTradeClosedBySyncCorrection(
+        return await markTradeClosedWithBrokerFillReconciliation(
           trade,
           `${reason}; broker position absent on live close confirmation`,
         );
@@ -1969,10 +2181,19 @@ async function liquidateBotTrade(
       return false;
     }
 
+    return await finalizeClosedTrade(
+      { ...trade, quantity: closeQty } as Trade,
+      {
+        fallbackExitPrice: mark,
+        closedAtIso: new Date().toISOString(),
+        logContext: `liquidateBotTrade: ${reason}`,
+      },
+    );
+
     const pnlPerUnit =
       trade.side === "buy"
-        ? mark - trade.entryPrice
-        : trade.entryPrice - mark;
+        ? mark! - trade.entryPrice
+        : trade.entryPrice - mark!;
     const totalPnl =
       trade.type === "option"
         ? pnlPerUnit * OPTION_MULTIPLIER * closeQty
@@ -1980,7 +2201,7 @@ async function liquidateBotTrade(
 
     await storage.updateTrade(trade.id, {
       quantity: closeQty,
-      exitPrice: mark,
+      exitPrice: mark!,
       pnl: round2(totalPnl),
       status: "closed",
       closedAt: new Date().toISOString(),
@@ -2012,7 +2233,7 @@ async function liquidateBotTrade(
     const reward = await calculateReward({
       ...trade,
       pnl: totalPnl,
-      exitPrice: mark,
+      exitPrice: mark!,
     } as Trade);
     await updateStrategyWeights(trade.strategy, reward);
 
@@ -2020,12 +2241,12 @@ async function liquidateBotTrade(
     if (agentState) {
       const isWin = totalPnl > 0;
       await storage.updateAgentReward({
-        wins: agentState.wins + (isWin ? 1 : 0),
-        losses: agentState.losses + (isWin ? 0 : 1),
-        totalTrades: agentState.totalTrades + 1,
+        wins: agentState!.wins + (isWin ? 1 : 0),
+        losses: agentState!.losses + (isWin ? 0 : 1),
+        totalTrades: agentState!.totalTrades + 1,
         winRate:
-          (agentState.totalTrades + 1) > 0
-            ? (agentState.wins + (isWin ? 1 : 0)) / (agentState.totalTrades + 1)
+          (agentState!.totalTrades + 1) > 0
+            ? (agentState!.wins + (isWin ? 1 : 0)) / (agentState!.totalTrades + 1)
             : 0,
       }, currentEngineUserId());
     }
@@ -2473,6 +2694,13 @@ async function syncPositionsFromBroker(): Promise<void> {
       (position) => normalizeBrokerSymbol(position.symbol) === normalizeBrokerSymbol(trade.symbol),
     );
     if (atBroker) continue;
+    await markTradeClosedWithBrokerFillReconciliation(
+      trade,
+      "startup sync; broker position absent",
+    );
+    staleTradesClosed += 1;
+    console.log(`[SYNC] DB trade ${trade.symbol} was not open at broker - reconciled by startup sync`);
+    continue;
     await storage.updateTrade(trade.id, {
       status: "closed",
       exitPrice: trade.entryPrice,
@@ -2568,6 +2796,13 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
         (position) => normalizeBrokerSymbol(position.symbol) === normalizeBrokerSymbol(trade.symbol),
       );
       if (atBroker) continue;
+      await markTradeClosedWithBrokerFillReconciliation(
+        trade,
+        "continuous sync; broker position absent",
+      );
+      staleTradesClosed += 1;
+      console.warn(`[SYNC] DB trade ${trade.symbol} was not open at broker - reconciled by sync correction`);
+      continue;
       await storage.updateTrade(trade.id, {
         status: "closed",
         exitPrice: trade.entryPrice,

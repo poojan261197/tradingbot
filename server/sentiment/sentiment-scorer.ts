@@ -5,7 +5,7 @@
 // ============================================================
 
 import { storage } from "../storage";
-import { fetchRecentNews, type NewsItem } from "./news-aggregator.js";
+import { fetchRecentNews, getSentimentTtlMs, type NewsItem } from "./news-aggregator.js";
 
 const BULLISH_WORDS = new Set([
   "surge", "surges", "surged", "rally", "rallies", "rallied", "jump", "jumps", "jumped",
@@ -42,7 +42,7 @@ const STRONG_MODIFIERS = new Set([
   "large",
 ]);
 
-const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_TTL_MS = getSentimentTtlMs();
 const CLAUDE_CACHE_TTL_MS = 10 * 60 * 1000;
 const CLAUDE_SENTIMENT_RPM = Math.max(1, parseInt(process.env.CLAUDE_SENTIMENT_RPM ?? "30", 10));
 const ANTHROPIC_MODEL = "claude-haiku-4-5-20251001";

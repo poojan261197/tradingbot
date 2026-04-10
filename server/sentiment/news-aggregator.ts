@@ -5,6 +5,9 @@
 
 const FINNHUB_API_KEY = process.env.FINNHUB_API_KEY?.trim();
 const FINNHUB_BASE_URL = "https://finnhub.io/api/v1";
+const SENTIMENT_TTL_MINUTES = Math.max(5, parseInt(process.env.SENTIMENT_TTL_MINUTES ?? "20", 10));
+const SENTIMENT_BATCH_SIZE = Math.max(1, parseInt(process.env.SENTIMENT_BATCH_SIZE ?? "5", 10));
+const SENTIMENT_BATCH_DELAY_MS = Math.max(0, parseInt(process.env.SENTIMENT_BATCH_DELAY_MS ?? "2000", 10));
 
 // Rate limiting: 60 calls/minute on free tier
 let lastCallTime = 0;
@@ -17,6 +20,22 @@ export interface NewsItem {
   summary: string;
   datetime: number; // Unix timestamp
   related: string[];
+}
+
+export function getSentimentTtlMs(): number {
+  return SENTIMENT_TTL_MINUTES * 60_000;
+}
+
+export function getSentimentBatchSize(): number {
+  return SENTIMENT_BATCH_SIZE;
+}
+
+export function getSentimentBatchDelayMs(): number {
+  return SENTIMENT_BATCH_DELAY_MS;
+}
+
+export async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**

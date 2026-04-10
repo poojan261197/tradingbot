@@ -33,6 +33,35 @@ import type {
   UserTuningConfigRow,
 } from "@shared/schema";
 
+export interface MlReadinessStats {
+  totalClosed: number;
+  totalFeatureRich: number;
+  totalExploration: number;
+  winRateOnFeatureRich: number | null;
+  tradesWithMLMetadata: number;
+}
+
+export interface SignalHealthWindow {
+  total: number;
+  filtered: number;
+  executionBlocked: number;
+  candidates: number;
+  executed: number;
+  filterRate: number;
+}
+
+export interface SignalHealth {
+  last5min: SignalHealthWindow;
+  last60min: SignalHealthWindow;
+  today: SignalHealthWindow;
+  topBlockers: { reason: string; count: number }[];
+  signalsPerMinute: number;
+  lastSignalAt: string | null;
+  lastExecutedAt: string | null;
+  dominantRegime: string;
+  uncertainRegimePct: number;
+}
+
 export interface IStorage {
   getUserById(userId: number): Promise<UserRow | undefined>;
   getUserByUsername(username: string): Promise<UserRow | undefined>;
@@ -55,6 +84,8 @@ export interface IStorage {
   getTradesForTorontoDay(dayYmd: string, userId?: number): Promise<Trade[]>;
   getOpenTrades(userId?: number): Promise<Trade[]>;
   getClosedTrades(userId?: number): Promise<Trade[]>;
+  getRecentClosedTrades(limit?: number, userId?: number): Promise<Trade[]>;
+  getMLReadinessStats(userId?: number): Promise<MlReadinessStats>;
   createTrade(trade: InsertTrade, userId?: number): Promise<Trade>;
   updateTrade(id: number, updates: Partial<Trade>, userId?: number): Promise<Trade | undefined>;
 
@@ -69,6 +100,8 @@ export interface IStorage {
   getSignalById(id: number, userId?: number): Promise<Signal | undefined>;
   getSignalsPendingOutcomeResolution(beforeIso: string, limit?: number, userId?: number): Promise<Signal[]>;
   getResolvedSignals(limit?: number, userId?: number): Promise<Signal[]>;
+  getSignalHealth(userId?: number): Promise<SignalHealth>;
+  getRecentCandidateSymbols(userId: number, minutesBack: number): Promise<string[]>;
   getSignalLearningStats(userId?: number): Promise<{
     totalSignals: number;
     resolvedSignals: number;

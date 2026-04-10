@@ -218,6 +218,14 @@ interface DashboardData {
         correlation: number;
       }>;
     };
+    signalLabelQuality: {
+      totalResolved: number;
+      clearLabelRate: number;
+      neutralRate: number;
+      neutralBand: number;
+      labelHorizon: number;
+      recommendation: "label_rate_too_low" | "healthy" | "overtrained";
+    };
   };
   mlTrainingReport: {
     status: "not_ready" | "trained";
@@ -426,6 +434,8 @@ interface UserTuningSettings {
   restartEntryBlockMinutes: number;
   kellyFraction: number;
   maxSectorExposure: number;
+  signalNeutralBand: number;
+  signalLabelHorizonMinutes: number;
 }
 
 interface TuningConfigResponse {
@@ -469,6 +479,31 @@ interface HealthResponse {
   circuitBreakerStatus: string;
   openTradeCount: number;
   todayTradeCount: number;
+  marketStatus?: "open" | "closed" | "unknown";
+  isMarketOpen?: boolean | null;
+  nextOpen?: string | null;
+  nextClose?: string | null;
+}
+
+interface SignalHealthWindow {
+  total: number;
+  filtered: number;
+  executionBlocked: number;
+  candidates: number;
+  executed: number;
+  filterRate?: number;
+}
+
+interface SignalHealthResponse {
+  last5min: SignalHealthWindow;
+  last60min: SignalHealthWindow;
+  today: SignalHealthWindow;
+  topBlockers: Array<{ reason: string; count: number }>;
+  signalsPerMinute: number;
+  lastSignalAt: string | null;
+  lastExecutedAt: string | null;
+  dominantRegime: string;
+  uncertainRegimePct: number;
 }
 
 interface DashboardSentimentRow {
@@ -562,6 +597,8 @@ const TUNING_SECTIONS: Array<{
       { key: "mlExplorationRate", label: "ML exploration rate", description: "Normal-regime exploration fraction.", kind: "number", step: "0.01", min: 0, max: 0.5 },
       { key: "mlUncertainExplorationRate", label: "Uncertain exploration rate", description: "Exploration fraction while regime is uncertain.", kind: "number", step: "0.01", min: 0, max: 0.5 },
       { key: "momentumOverrideThreshold", label: "Momentum override threshold", description: "Strong momentum override in uncertain regime.", kind: "number", step: "0.01", min: 0, max: 1 },
+      { key: "signalNeutralBand", label: "Signal neutral band", description: "Directional return band treated as neutral during signal labeling.", kind: "number", step: "0.0005", min: 0.0001, max: 0.05 },
+      { key: "signalLabelHorizonMinutes", label: "Signal label horizon (min)", description: "Primary forward horizon used when labeling signal outcomes.", kind: "integer", step: "1", min: 5, max: 60 },
     ],
   },
   {
@@ -781,6 +818,69 @@ function formatReconciliationAge(minutesAgo: number): string {
     return `${Math.max(1, Math.round(minutesAgo * 60))}s ago`;
   }
   return `${Math.round(minutesAgo)}m ago`;
+}
+
+function formatTimestampAge(timestamp: string | null): string {
+  if (!timestamp) return "never";
+  const diffMs = Date.now() - new Date(timestamp).getTime();
+  if (!Number.isFinite(diffMs) || diffMs < 0) return "unknown";
+  if (diffMs < 60_000) {
+    return `${Math.max(1, Math.round(diffMs / 1000))}s ago`;
+  }
+  return `${Math.round(diffMs / 60_000)}m ago`;
+}
+
+function getSignalFilterRateClass(filterRate: number): string {
+  if (filterRate > 0.95) return "text-red-500";
+  if (filterRate >= 0.8) return "text-amber-600 dark:text-amber-500";
+  return "text-green-500";
+}
+
+function getSignalFlowState(health: SignalHealthResponse | undefined): {
+  label: string;
+  className: string;
+} {
+  if (!health?.lastSignalAt) {
+    return {
+      label: "SIGNALS STOPPED",
+      className: "border-red-500/30 bg-red-500/10 text-red-500",
+    };
+  }
+  const minutesSinceLastSignal = (Date.now() - new Date(health.lastSignalAt).getTime()) / 60_000;
+  if (!Number.isFinite(minutesSinceLastSignal) || minutesSinceLastSignal > 5 || health.signalsPerMinute <= 0) {
+    return {
+      label: "SIGNALS STOPPED",
+      className: "border-red-500/30 bg-red-500/10 text-red-500",
+    };
+  }
+  if ((health.last5min.filterRate ?? 0) > 0.95) {
+    return {
+      label: "HIGH FILTERING",
+      className: "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500",
+    };
+  }
+  return {
+    label: "SIGNAL FLOW NORMAL",
+    className: "border-green-500/30 bg-green-500/10 text-green-500",
+  };
+}
+
+function getSignalLabelRateClass(clearLabelRate: number): string {
+  if (clearLabelRate < 0.1) return "text-red-500";
+  if (clearLabelRate < 0.2) return "text-amber-600 dark:text-amber-500";
+  return "text-green-500";
+}
+
+function describeSignalLabelRecommendation(
+  recommendation: DashboardData["mlSummary"]["signalLabelQuality"]["recommendation"],
+): string {
+  if (recommendation === "label_rate_too_low") {
+    return "Label rate too low - tighten the neutral band or shorten the horizon.";
+  }
+  if (recommendation === "overtrained") {
+    return "Clear labels are very dense - check for horizon drift or overfitting risk.";
+  }
+  return "Label rate looks healthy for continued signal-model training.";
 }
 
 function getReconciliationPillState(health: HealthResponse | undefined): {
@@ -1035,7 +1135,10 @@ export default function Dashboard() {
       const res = await apiRequest("GET", `/api/dashboard${q}`);
       return res.json();
     },
-    refetchInterval: 5000,
+    placeholderData: (previousData) => previousData,
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
   });
 
   // Bot trades opened on the selected Toronto calendar day
@@ -1046,7 +1149,10 @@ export default function Dashboard() {
       const res = await apiRequest("GET", `/api/trades${q}`);
       return res.json();
     },
-    refetchInterval: 10000,
+    placeholderData: (previousData) => previousData,
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
   });
 
   const { data: alpacaAdmin } = useQuery<AlpacaAdminStatus>({
@@ -1072,7 +1178,23 @@ export default function Dashboard() {
       const res = await apiRequest("GET", "/api/health");
       return res.json();
     },
-    refetchInterval: 30000,
+    placeholderData: (previousData) => previousData,
+    staleTime: 15_000,
+    refetchInterval: 15000,
+    refetchIntervalInBackground: false,
+  });
+
+  const { data: signalHealth } = useQuery<SignalHealthResponse>({
+    queryKey: ["/api/signals/health"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/signals/health");
+      return res.json();
+    },
+    enabled: activeTab === "signals",
+    placeholderData: (previousData) => previousData,
+    staleTime: 15_000,
+    refetchInterval: activeTab === "signals" ? 15000 : false,
+    refetchIntervalInBackground: false,
   });
 
   const { data: reconciliationHistory } = useQuery<ReconciliationHealth[]>({
@@ -1082,7 +1204,10 @@ export default function Dashboard() {
       return res.json();
     },
     enabled: reconciliationOpen,
+    placeholderData: (previousData) => previousData,
+    staleTime: 30_000,
     refetchInterval: reconciliationOpen ? 30000 : false,
+    refetchIntervalInBackground: false,
   });
 
   const { data: watchlistSentiment } = useQuery<Record<string, DashboardSentimentRow>>({
@@ -1093,7 +1218,10 @@ export default function Dashboard() {
     },
     enabled: activeTab === "signals",
     retry: false,
+    placeholderData: (previousData) => previousData,
+    staleTime: 300_000,
     refetchInterval: activeTab === "signals" ? 300000 : false,
+    refetchIntervalInBackground: false,
   });
 
   useEffect(() => {
@@ -1527,6 +1655,13 @@ export default function Dashboard() {
   const totalUnrealizedPnl = positions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
   const reconciliationPill = getReconciliationPillState(health);
   const latestReconciliation = health?.lastReconciliation ?? null;
+  const signalFlowState = getSignalFlowState(signalHealth);
+  const last5SignalHealth = signalHealth?.last5min;
+  const signalFilterRate = last5SignalHealth?.filterRate ?? 0;
+  const topBlockerMax = Math.max(...(signalHealth?.topBlockers.map((blocker) => blocker.count) ?? [1]));
+  const displayIsMarketOpen = health?.isMarketOpen ?? isMarketOpen;
+  const displayNextOpen = health?.nextOpen ?? nextOpen;
+  const displayMarketStatus = health?.marketStatus ?? (displayIsMarketOpen ? "open" : "closed");
   const sentimentHighlights = Object.values(watchlistSentiment ?? {})
     .sort((a, b) => Math.abs(b.score) - Math.abs(a.score))
     .slice(0, 6);
@@ -1535,9 +1670,19 @@ export default function Dashboard() {
     <div className="min-h-screen bg-background">
       <TopNav title="TradeBot AI" subtitle="Alpaca Paper Trading">
         <div className="flex items-center gap-1.5">
-          <CircleDot className={`h-2.5 w-2.5 ${isMarketOpen ? "text-green-500 animate-pulse-dot" : "text-amber-500"}`} />
+          <CircleDot className={`h-2.5 w-2.5 ${
+            displayMarketStatus === "open"
+              ? "text-green-500 animate-pulse-dot"
+              : displayMarketStatus === "closed"
+                ? "text-amber-500"
+                : "text-muted-foreground"
+          }`} />
           <span className="text-xs text-muted-foreground">
-            {isMarketOpen ? "Market Open" : "Market Closed"}
+            {displayMarketStatus === "open"
+              ? "Market Open"
+              : displayMarketStatus === "closed"
+                ? "Market Closed"
+                : "Market Status Unknown"}
           </span>
         </div>
         <Popover open={reconciliationOpen} onOpenChange={setReconciliationOpen}>
@@ -2393,6 +2538,135 @@ export default function Dashboard() {
               <CardContent className="p-0 pt-2">
                 <div className="px-4 pb-4">
                   <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                    <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                          Signal Health
+                        </p>
+                        <p className="mt-1 text-sm font-medium">
+                          Live aggregate DB counts with a 15s refresh.
+                        </p>
+                      </div>
+                      <div className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-[10px] font-medium ${signalFlowState.className}`}>
+                        <CircleDot className="h-2.5 w-2.5 fill-current" />
+                        <span>{signalFlowState.label}</span>
+                      </div>
+                    </div>
+
+                    {signalHealth ? (
+                      <div className="mt-3 space-y-3">
+                        <div className="grid gap-3 md:grid-cols-6">
+                          <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                            <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Signals / Min</p>
+                            <p className="mt-1 text-sm font-medium">{signalHealth.signalsPerMinute}</p>
+                            <p className="text-[10px] text-muted-foreground">Based on last 5 minutes</p>
+                          </div>
+                          <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                            <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Candidates</p>
+                            <p className="mt-1 text-sm font-medium">{signalHealth.last5min.candidates}</p>
+                            <p className="text-[10px] text-muted-foreground">Last 5 minutes</p>
+                          </div>
+                          <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                            <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Executed</p>
+                            <p className="mt-1 text-sm font-medium">{signalHealth.last5min.executed}</p>
+                            <p className="text-[10px] text-muted-foreground">Last 5 minutes</p>
+                          </div>
+                          <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                            <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Filter Rate</p>
+                            <p className={`mt-1 text-sm font-medium ${getSignalFilterRateClass(signalFilterRate)}`}>
+                              {formatRatioPctCompact(signalFilterRate)}
+                            </p>
+                            <p className="text-[10px] text-muted-foreground">Filtered / total, last 5 minutes</p>
+                          </div>
+                          <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                            <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Last Signal</p>
+                            <p className="mt-1 text-sm font-medium">{formatTimestampAge(signalHealth.lastSignalAt)}</p>
+                            <p className="text-[10px] text-muted-foreground">
+                              {signalHealth.lastSignalAt ? formatTorontoDateTime(signalHealth.lastSignalAt) : "No signals yet"}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                            <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Last Executed</p>
+                            <p className="mt-1 text-sm font-medium">{formatTimestampAge(signalHealth.lastExecutedAt)}</p>
+                            <p className="text-[10px] text-muted-foreground">
+                              {signalHealth.lastExecutedAt ? formatTorontoDateTime(signalHealth.lastExecutedAt) : "No executed signals yet"}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="grid gap-3 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+                          <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                            <div className="flex items-center justify-between gap-3">
+                              <div>
+                                <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Top Blockers Today</p>
+                                <p className="mt-1 text-[11px] text-muted-foreground">Most common filter and execution-block reasons.</p>
+                              </div>
+                              <p className="text-[10px] text-muted-foreground">Today total {signalHealth.today.total}</p>
+                            </div>
+                            <div className="mt-3 space-y-2">
+                              {signalHealth.topBlockers.length === 0 ? (
+                                <p className="text-[11px] text-muted-foreground">No blockers recorded yet.</p>
+                              ) : (
+                                signalHealth.topBlockers.map((blocker) => (
+                                  <div key={blocker.reason} className="space-y-1">
+                                    <div className="flex items-center justify-between gap-3 text-[11px]">
+                                      <span className="truncate text-foreground">{blocker.reason}</span>
+                                      <span className="tabular-nums text-muted-foreground">{blocker.count.toLocaleString()}</span>
+                                    </div>
+                                    <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                                      <div
+                                        className="h-full rounded-full bg-primary/70"
+                                        style={{ width: `${Math.max(6, (blocker.count / topBlockerMax) * 100)}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg border border-border/50 bg-background/40 p-3 space-y-2 text-[11px]">
+                            <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Flow Context</p>
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="text-muted-foreground">Last 60m</span>
+                              <span className="tabular-nums text-foreground">
+                                {signalHealth.last60min.total} total / {signalHealth.last60min.candidates} candidates / {signalHealth.last60min.executed} executed
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="text-muted-foreground">Today</span>
+                              <span className="tabular-nums text-foreground">
+                                {signalHealth.today.total} total / {signalHealth.today.executionBlocked} blocked / {signalHealth.today.executed} executed
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="text-muted-foreground">Dominant regime</span>
+                              <span className="text-foreground">{signalHealth.dominantRegime}</span>
+                            </div>
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="text-muted-foreground">Uncertain regime</span>
+                              <span className="tabular-nums text-foreground">{formatRatioPctCompact(signalHealth.uncertainRegimePct)}</span>
+                            </div>
+                            {signalHealth.lastSignalAt && Date.now() - new Date(signalHealth.lastSignalAt).getTime() > 5 * 60_000 ? (
+                              <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-700 dark:text-amber-400">
+                                <div className="flex items-center gap-2">
+                                  <AlertTriangle className="h-3.5 w-3.5" />
+                                  <span>No signals in 5+ minutes - engine may be paused.</span>
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mt-3 rounded-lg border border-border/50 bg-background/40 p-3 text-[11px] text-muted-foreground">
+                        Loading aggregate signal health...
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="px-4 pb-4">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
                     <div className="flex items-center justify-between gap-3">
                       <div>
                         <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
@@ -2469,6 +2743,48 @@ export default function Dashboard() {
                         }`}
                         style={{ width: `${Math.min(100, mlSummary.readiness.progressRatio * 100)}%` }}
                       />
+                    </div>
+                    <div className="mt-3 rounded-lg border border-border/50 bg-background/40 p-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                            Signal Label Quality
+                          </p>
+                          <p className="mt-1 text-sm font-medium">
+                            {mlSummary.signalLabelQuality.totalResolved.toLocaleString()} resolved signals
+                          </p>
+                        </div>
+                        <span className={`text-[10px] font-medium ${getSignalLabelRateClass(mlSummary.signalLabelQuality.clearLabelRate)}`}>
+                          {mlSummary.signalLabelQuality.clearLabelRate < 0.1
+                            ? "LOW LABEL RATE"
+                            : mlSummary.signalLabelQuality.clearLabelRate < 0.2
+                              ? "NEEDS TUNING"
+                              : "HEALTHY"}
+                        </span>
+                      </div>
+                      <div className="mt-3 grid gap-3 md:grid-cols-4">
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Clear label rate</p>
+                          <p className={`mt-1 text-sm font-medium ${getSignalLabelRateClass(mlSummary.signalLabelQuality.clearLabelRate)}`}>
+                            {formatRatioPctCompact(mlSummary.signalLabelQuality.clearLabelRate)}
+                          </p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Neutral rate</p>
+                          <p className="mt-1 text-sm font-medium">{formatRatioPctCompact(mlSummary.signalLabelQuality.neutralRate)}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Neutral band</p>
+                          <p className="mt-1 text-sm font-medium">{mlSummary.signalLabelQuality.neutralBand.toFixed(4)}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                          <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Label horizon</p>
+                          <p className="mt-1 text-sm font-medium">{mlSummary.signalLabelQuality.labelHorizon}m</p>
+                        </div>
+                      </div>
+                      <p className="mt-3 text-[11px] text-muted-foreground">
+                        {describeSignalLabelRecommendation(mlSummary.signalLabelQuality.recommendation)}
+                      </p>
                     </div>
                     <div className="mt-3 flex items-center gap-2">
                       <Button
@@ -3708,7 +4024,7 @@ export default function Dashboard() {
       <footer className="border-t border-border/30 mt-8 py-4 px-4">
         <div className="max-w-[1600px] mx-auto flex items-center justify-between">
           <p className="text-[10px] text-muted-foreground">
-            Paper trading. Not financial advice.{!isMarketOpen && nextOpen ? ` Market opens ${formatTorontoDateTime(nextOpen)}.` : ""}
+            Paper trading. Not financial advice.{displayMarketStatus === "closed" && displayNextOpen ? ` Market opens ${formatTorontoDateTime(displayNextOpen)}.` : ""}
           </p>
           <PerplexityAttribution />
         </div>

@@ -2,6 +2,7 @@ import type { Signal, SignalMlModelRow } from "@shared/schema";
 import * as alpaca from "../alpaca-client";
 import { torontoDateKeyFromIso } from "@shared/toronto-time";
 import { storage } from "../storage";
+import { resolveEffectiveUserTuningSettings } from "../tuning-config";
 import type { MlFeatureVector } from "./feature-engineering";
 
 export type SignalOutcomeVerdict = "correct" | "incorrect" | "mixed" | "neutral";
@@ -128,6 +129,14 @@ export interface SignalOpportunityTrainingReport {
   note?: string;
 }
 
+interface SignalLabelConfig {
+  primaryHorizon: SignalOutcomeLabel["horizon"];
+  labelHorizonMinutes: number;
+  neutralBandPct: number;
+  fallbackHorizon: "5m" | null;
+  fallbackNeutralBandPct: number;
+}
+
 export interface SignalOpportunityShadowPrediction {
   model: string;
   probability: number;
@@ -145,9 +154,6 @@ const OUTCOME_HORIZONS: Array<{ label: SignalOutcomeLabel["horizon"]; minutes: n
   { label: "60m", minutes: 60 },
   { label: "eod", minutes: null },
 ];
-const PRIMARY_HORIZON = "30m" as const;
-const NEUTRAL_BAND_PCT = clampNumber(process.env.SIGNAL_OUTCOME_NEUTRAL_BAND_PCT, 0.0015, 0.0001, 0.05);
-const LABEL_MIN_AGE_MINUTES = 30;
 const LABEL_BATCH_LIMIT = clampInt(process.env.SIGNAL_OUTCOME_BATCH_LIMIT, 150, 10, 5000);
 const CLEAR_SIGNAL_MIN_SAMPLES = clampInt(process.env.SIGNAL_MODEL_MIN_SAMPLES, 120, 25, 5000);
 const SIGNAL_MODEL_VERSION = "signal-opportunity-v1" as const;
@@ -213,7 +219,7 @@ interface TrainedSignalModelArtifact {
     l2Penalty: number;
     trainSampleCount: number;
     holdoutSampleCount: number;
-    primaryHorizon: typeof PRIMARY_HORIZON;
+    primaryHorizon: SignalOutcomeLabel["horizon"];
     neutralBandPct: number;
   };
 }
@@ -247,11 +253,42 @@ const FEATURE_KEYS: OpportunityFeatureKey[] = [
   "strategyIsOptions",
 ];
 
+function normalizeSignalLabelHorizon(minutes: number): SignalLabelConfig["primaryHorizon"] {
+  if (minutes <= 5) return "5m";
+  if (minutes <= 15) return "15m";
+  if (minutes <= 30) return "30m";
+  return "60m";
+}
+
+async function getSignalLabelConfig(userId: number): Promise<SignalLabelConfig> {
+  const settings = resolveEffectiveUserTuningSettings(
+    (await storage.getUserTuningConfig(userId))?.settingsJson,
+  );
+  const primaryHorizon = normalizeSignalLabelHorizon(settings.signalLabelHorizonMinutes);
+  return {
+    primaryHorizon,
+    labelHorizonMinutes: settings.signalLabelHorizonMinutes,
+    neutralBandPct: clampNumber(String(settings.signalNeutralBand), settings.signalNeutralBand, 0.0001, 0.05),
+    fallbackHorizon: primaryHorizon === "5m" ? null : "5m",
+    fallbackNeutralBandPct: clampNumber(
+      String(settings.signalNeutralBand / 2),
+      settings.signalNeutralBand / 2,
+      0.00005,
+      0.05,
+    ),
+  };
+}
+
+function resolveSignalLabelMinAgeMinutes(config: SignalLabelConfig): number {
+  return Math.max(60, config.labelHorizonMinutes);
+}
+
 export async function labelPendingSignalOutcomes(
   userId: number,
   opts?: { limit?: number },
 ): Promise<{ scanned: number; resolved: number }> {
-  const cutoffIso = new Date(Date.now() - LABEL_MIN_AGE_MINUTES * 60_000).toISOString();
+  const config = await getSignalLabelConfig(userId);
+  const cutoffIso = new Date(Date.now() - resolveSignalLabelMinAgeMinutes(config) * 60_000).toISOString();
   const signals = await storage.getSignalsPendingOutcomeResolution(
     cutoffIso,
     opts?.limit ?? LABEL_BATCH_LIMIT,
@@ -262,12 +299,12 @@ export async function labelPendingSignalOutcomes(
   const barCache = new Map<string, alpaca.StockBar[]>();
   let resolved = 0;
   for (const signal of signals) {
-    const labels = await buildOutcomeLabelsForSignal(signal, userId, barCache);
+    const labels = await buildOutcomeLabelsForSignal(signal, userId, barCache, config);
     if (!labels.length) continue;
     const normalizedContext = resolveSignalContext(signal);
     const normalizedFeatures = parseFeatureSnapshot(signal);
     const normalizedReferencePrice = await resolveSignalReferencePrice(signal, userId, barCache);
-    const primary = labels.find((label) => label.horizon === PRIMARY_HORIZON) ?? null;
+    const primary = selectPrimaryOutcomeLabel(signal, labels, config);
     await storage.updateSignal(
       signal.id,
       {
@@ -291,6 +328,7 @@ export async function labelPendingSignalOutcomes(
 }
 
 export async function buildSignalLearningSummary(userId: number): Promise<SignalLearningSummary> {
+  const config = await getSignalLabelConfig(userId);
   const [stats, latestModel] = await Promise.all([
     storage.getSignalLearningStats(userId),
     storage.getLatestSignalMlModel(userId),
@@ -298,7 +336,7 @@ export async function buildSignalLearningSummary(userId: number): Promise<Signal
   const clearSignals = stats.correctSignals + stats.incorrectSignals;
 
   return {
-    primaryHorizon: PRIMARY_HORIZON,
+    primaryHorizon: config.primaryHorizon,
     totalSignals: stats.totalSignals,
     resolvedSignals: stats.resolvedSignals,
     clearSignals,
@@ -329,6 +367,7 @@ export async function buildSignalReplayPage(params: {
   verdict?: SignalReplayVerdictFilter | null;
   day?: string | null;
 }): Promise<SignalReplayPage> {
+  const config = await getSignalLabelConfig(params.userId);
   const signals = await storage.getResolvedSignals(50_000, params.userId);
   const filtered = signals.filter((signal) => {
     if (params.symbol && !signal.symbol.toUpperCase().includes(params.symbol.toUpperCase())) return false;
@@ -339,7 +378,9 @@ export async function buildSignalReplayPage(params: {
   });
   const total = filtered.length;
   const start = (params.page - 1) * params.limit;
-  const pageRows = filtered.slice(start, start + params.limit).map(buildReplaySummaryRow);
+  const pageRows = filtered
+    .slice(start, start + params.limit)
+    .map((signal) => buildReplaySummaryRow(signal, config.primaryHorizon));
   return {
     signals: pageRows,
     total,
@@ -349,9 +390,10 @@ export async function buildSignalReplayPage(params: {
 }
 
 export async function buildSignalReplayDetail(userId: number, signalId: number): Promise<SignalReplayDetail | null> {
+  const config = await getSignalLabelConfig(userId);
   const signal = await storage.getSignalById(signalId, userId);
   if (!signal) return null;
-  const summary = buildReplaySummaryRow(signal);
+  const summary = buildReplaySummaryRow(signal, config.primaryHorizon);
   const bars = await fetchReplayBars(signal, userId);
   const referencePrice = signal.referencePrice ?? summary.referencePrice ?? null;
   const chart = referencePrice && referencePrice > 0
@@ -383,6 +425,7 @@ export async function trainSignalOpportunityModel(
   userId: number,
   opts?: { persist?: boolean },
 ): Promise<SignalOpportunityTrainingReport> {
+  const config = await getSignalLabelConfig(userId);
   await labelPendingSignalOutcomes(userId, { limit: LABEL_BATCH_LIMIT });
   const signals = await storage.getResolvedSignals(50_000, userId);
   const allResolved = signals
@@ -403,7 +446,7 @@ export async function trainSignalOpportunityModel(
     return {
       status: "not_ready",
       model: null,
-      primaryHorizon: PRIMARY_HORIZON,
+      primaryHorizon: config.primaryHorizon,
       sampleSize: allResolved.length,
       clearSignals: clear.length,
       mixedSignals: mixedCount,
@@ -432,7 +475,7 @@ export async function trainSignalOpportunityModel(
     return {
       status: "not_ready",
       model: null,
-      primaryHorizon: PRIMARY_HORIZON,
+      primaryHorizon: config.primaryHorizon,
       sampleSize: allResolved.length,
       clearSignals: clear.length,
       mixedSignals: mixedCount,
@@ -450,7 +493,7 @@ export async function trainSignalOpportunityModel(
     };
   }
 
-  const artifact = fitSignalLogisticRegression(dataset);
+  const artifact = fitSignalLogisticRegression(dataset, config);
   const trainPredictions = scoreSignalSamples(dataset.trainSamples, artifact);
   const holdoutPredictions = scoreSignalSamples(dataset.holdoutSamples, artifact);
   const holdoutAuc = computeAuc(holdoutPredictions);
@@ -467,7 +510,7 @@ export async function trainSignalOpportunityModel(
   const report: SignalOpportunityTrainingReport = {
     status: "trained",
     model: artifact.version,
-    primaryHorizon: PRIMARY_HORIZON,
+    primaryHorizon: config.primaryHorizon,
     sampleSize: allResolved.length,
     clearSignals: clear.length,
     mixedSignals: mixedCount,
@@ -482,7 +525,7 @@ export async function trainSignalOpportunityModel(
     droppedFeatures: artifact.droppedFeatures,
     trainedAt,
     note:
-      "Signal opportunity training uses clear 30-minute directional outcomes only. Mixed and neutral signals remain visible in replay analytics but are excluded from model fitting.",
+      `Signal opportunity training uses clear ${config.labelHorizonMinutes}-minute directional outcomes with a neutral band of ${(config.neutralBandPct * 100).toFixed(2)}%. Mixed and neutral signals remain visible in replay analytics but are excluded from model fitting.`,
   };
 
   if (opts?.persist !== false) {
@@ -502,8 +545,8 @@ export async function trainSignalOpportunityModel(
         trainBrier: computeBrierScore(trainPredictions),
         holdoutBrier,
         metadataJson: JSON.stringify({
-          primaryHorizon: PRIMARY_HORIZON,
-          neutralBandPct: NEUTRAL_BAND_PCT,
+          primaryHorizon: config.primaryHorizon,
+          neutralBandPct: config.neutralBandPct,
           clearSignals: clear.length,
         }),
         reportJson: JSON.stringify(report),
@@ -566,6 +609,7 @@ async function buildOutcomeLabelsForSignal(
   signal: Signal,
   userId: number,
   barCache: Map<string, alpaca.StockBar[]>,
+  config: SignalLabelConfig,
 ): Promise<SignalOutcomeLabel[]> {
   const { baseSymbol, assetType } = resolveSignalContext(signal);
   const referencePrice = await resolveSignalReferencePrice(signal, userId, barCache);
@@ -575,7 +619,7 @@ async function buildOutcomeLabelsForSignal(
   if (!bars.length) return [];
 
   return OUTCOME_HORIZONS
-    .map((horizon) => buildSingleOutcomeLabel(signal, referencePrice, bars, horizon))
+    .map((horizon) => buildSingleOutcomeLabel(signal, referencePrice, bars, horizon, config.neutralBandPct))
     .filter((label): label is SignalOutcomeLabel => label != null);
 }
 
@@ -584,6 +628,7 @@ function buildSingleOutcomeLabel(
   referencePrice: number,
   bars: alpaca.StockBar[],
   horizon: { label: SignalOutcomeLabel["horizon"]; minutes: number | null },
+  neutralBandPct: number,
 ): SignalOutcomeLabel | null {
   const startMs = new Date(signal.timestamp).getTime();
   if (!Number.isFinite(startMs) || !bars.length) return null;
@@ -619,7 +664,7 @@ function buildSingleOutcomeLabel(
     directionalReturnPct: round(directionalReturn, 4),
     maxFavorableExcursionPct: round(maxFavorable, 4),
     maxAdverseExcursionPct: round(maxAdverse, 4),
-    verdict: classifyOutcomeVerdict(signal.direction, directionalReturn, maxFavorable, maxAdverse),
+    verdict: classifyOutcomeVerdict(signal.direction, directionalReturn, maxFavorable, maxAdverse, neutralBandPct),
   };
 }
 
@@ -628,12 +673,40 @@ function classifyOutcomeVerdict(
   directionalReturn: number,
   maxFavorable: number,
   maxAdverse: number,
+  neutralBandPct: number,
 ): SignalOutcomeVerdict {
   if (direction === "neutral") return "neutral";
-  if (directionalReturn >= NEUTRAL_BAND_PCT) return "correct";
-  if (directionalReturn <= -NEUTRAL_BAND_PCT) return "incorrect";
-  if (maxFavorable >= NEUTRAL_BAND_PCT || maxAdverse <= -NEUTRAL_BAND_PCT) return "mixed";
+  if (directionalReturn >= neutralBandPct) return "correct";
+  if (directionalReturn <= -neutralBandPct) return "incorrect";
+  if (maxFavorable >= neutralBandPct || maxAdverse <= -neutralBandPct) return "mixed";
   return "neutral";
+}
+
+function selectPrimaryOutcomeLabel(
+  signal: Signal,
+  labels: SignalOutcomeLabel[],
+  config: SignalLabelConfig,
+): SignalOutcomeLabel | null {
+  const primary = labels.find((label) => label.horizon === config.primaryHorizon) ?? null;
+  if (!primary || primary.verdict !== "neutral" || !config.fallbackHorizon) {
+    return primary;
+  }
+  const fallback = labels.find((label) => label.horizon === config.fallbackHorizon) ?? null;
+  if (!fallback) return primary;
+  const fallbackVerdict = classifyOutcomeVerdict(
+    signal.direction,
+    fallback.directionalReturnPct,
+    fallback.maxFavorableExcursionPct,
+    fallback.maxAdverseExcursionPct,
+    config.fallbackNeutralBandPct,
+  );
+  if (fallbackVerdict === "neutral") {
+    return primary;
+  }
+  return {
+    ...primary,
+    verdict: fallbackVerdict,
+  };
 }
 
 function findEndOfDayTarget(signal: Signal, bars: alpaca.StockBar[]): string {
@@ -688,9 +761,12 @@ async function fetchReplayBars(signal: Signal, userId: number): Promise<alpaca.S
   return barsMap.get(baseSymbol) ?? [];
 }
 
-function buildReplaySummaryRow(signal: Signal): SignalReplaySummary {
+function buildReplaySummaryRow(
+  signal: Signal,
+  primaryHorizon: SignalOutcomeLabel["horizon"],
+): SignalReplaySummary {
   const context = resolveSignalContext(signal);
-  const primary = parseOutcomeSummary(signal).find((label) => label.horizon === PRIMARY_HORIZON) ?? null;
+  const primary = parseOutcomeSummary(signal).find((label) => label.horizon === primaryHorizon) ?? null;
   return {
     id: signal.id,
     symbol: signal.symbol,
@@ -706,11 +782,11 @@ function buildReplaySummaryRow(signal: Signal): SignalReplaySummary {
     mlConfidence: signal.mlConfidence ?? null,
     mlModel: signal.mlModel ?? null,
     primaryOutcome: {
-      verdict: primary?.verdict ?? (signal.outcomePrimaryLabel as SignalOutcomeVerdict | null) ?? null,
-      forwardReturnPct: primary?.forwardReturnPct ?? signal.outcomePrimaryReturnPct ?? null,
+      verdict: (signal.outcomePrimaryLabel as SignalOutcomeVerdict | null) ?? primary?.verdict ?? null,
+      forwardReturnPct: signal.outcomePrimaryReturnPct ?? primary?.forwardReturnPct ?? null,
       directionalReturnPct: primary?.directionalReturnPct ?? null,
-      maxFavorableExcursionPct: primary?.maxFavorableExcursionPct ?? signal.mfePct ?? null,
-      maxAdverseExcursionPct: primary?.maxAdverseExcursionPct ?? signal.maePct ?? null,
+      maxFavorableExcursionPct: signal.mfePct ?? primary?.maxFavorableExcursionPct ?? null,
+      maxAdverseExcursionPct: signal.maePct ?? primary?.maxAdverseExcursionPct ?? null,
     },
     shadowSnapshot: parseShadowSnapshot(signal.shadowSnapshotJson),
   };
@@ -855,7 +931,10 @@ function prepareSignalDataset(samples: PreparedSignalSample[]): PreparedSignalDa
   };
 }
 
-function fitSignalLogisticRegression(dataset: PreparedSignalDataset): TrainedSignalModelArtifact {
+function fitSignalLogisticRegression(
+  dataset: PreparedSignalDataset,
+  config: SignalLabelConfig,
+): TrainedSignalModelArtifact {
   const normalization: Record<string, LogisticNormalizationStats> = {};
   for (const featureName of dataset.usedFeatures) {
     const values = dataset.trainSamples
@@ -908,8 +987,8 @@ function fitSignalLogisticRegression(dataset: PreparedSignalDataset): TrainedSig
       l2Penalty: SIGNAL_MODEL_L2_PENALTY,
       trainSampleCount: dataset.trainSamples.length,
       holdoutSampleCount: dataset.holdoutSamples.length,
-      primaryHorizon: PRIMARY_HORIZON,
-      neutralBandPct: NEUTRAL_BAND_PCT,
+      primaryHorizon: config.primaryHorizon,
+      neutralBandPct: config.neutralBandPct,
     },
   };
 }

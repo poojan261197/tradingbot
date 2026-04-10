@@ -20,6 +20,7 @@ import {
 } from "./engine-manager";
 import {
   backfillTradeFeatures,
+  buildSignalLabelQualitySummary,
   buildCalibrationReport,
   summarizeHistoricalMlPerformance,
   trainLogisticModel,
@@ -57,8 +58,19 @@ import {
   summarizeSectorExposure,
 } from "./risk/portfolio-risk";
 import * as alpaca from "./alpaca-client";
-import { getBatchSentiment, isSentimentAligned, type SentimentResult } from "./sentiment/sentiment-scorer";
-import { isNewsApiConfigured, getNewsApiKeyHint } from "./sentiment/news-aggregator";
+import {
+  getBatchSentiment,
+  getSymbolSentiment,
+  isSentimentAligned,
+  type SentimentResult,
+} from "./sentiment/sentiment-scorer";
+import {
+  getNewsApiKeyHint,
+  getSentimentBatchDelayMs,
+  getSentimentBatchSize,
+  isNewsApiConfigured,
+  sleep,
+} from "./sentiment/news-aggregator";
 import {
   clearSessionCookie,
   createSessionExpiry,
@@ -127,6 +139,212 @@ const weightDismissBodySchema = z.object({
 const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_RATE_LIMIT = 5;
 const loginAttemptsByIp = new Map<string, number[]>();
+const DASHBOARD_CACHE_TTL_MS = 60_000;
+const DASHBOARD_BROKER_TIMEOUT_MS = 2_000;
+const SENTIMENT_ROUTE_CACHE_TTL_MS = 60_000;
+const SENTIMENT_ROUTE_STALE_MS = 15 * 60 * 1000;
+
+type TimedRouteCache<T> = {
+  expiresAt: number;
+  value?: T;
+  promise?: Promise<T>;
+};
+
+const dashboardRouteCache = new Map<string, TimedRouteCache<any>>();
+const sentimentRouteCache = new Map<string, TimedRouteCache<Record<string, SentimentResult>>>();
+const sentimentRefreshInFlight = new Map<string, Promise<void>>();
+
+function userRouteCacheKey(userId: number, suffix = ""): string {
+  return suffix ? `${userId}:${suffix}` : String(userId);
+}
+
+function clearUserRouteCaches(userId: number): void {
+  const prefix = `${userId}:`;
+  for (const key of Array.from(dashboardRouteCache.keys())) {
+    if (key.startsWith(prefix)) {
+      dashboardRouteCache.delete(key);
+    }
+  }
+  for (const key of Array.from(sentimentRouteCache.keys())) {
+    if (key.startsWith(prefix)) {
+      sentimentRouteCache.delete(key);
+    }
+  }
+}
+
+async function getCachedRouteValue<T>(
+  cache: Map<string, TimedRouteCache<T>>,
+  key: string,
+  ttlMs: number,
+  loader: () => Promise<T>,
+): Promise<T> {
+  const now = Date.now();
+  const current = cache.get(key);
+  if (current?.value !== undefined && current.expiresAt > now) {
+    return current.value;
+  }
+  if (current?.promise) {
+    return current.promise;
+  }
+
+  const promise = loader()
+    .then((value) => {
+      cache.set(key, {
+        value,
+        expiresAt: Date.now() + ttlMs,
+      });
+      return value;
+    })
+    .catch((error) => {
+      cache.delete(key);
+      throw error;
+    });
+
+  cache.set(key, {
+    expiresAt: now + ttlMs,
+    promise,
+  });
+  return promise;
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function parseSentimentCatalysts(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string").slice(0, 6)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function mapStoredSentimentToResult(row: Awaited<ReturnType<typeof storage.getLatestSentiment>>): SentimentResult | null {
+  if (!row) return null;
+  return {
+    symbol: row.symbol,
+    score: row.score,
+    confidence: row.confidence,
+    articleCount: row.articleCount,
+    scoredAt: row.timestamp,
+    lastUpdated: row.timestamp,
+    direction:
+      row.direction === "bullish" || row.direction === "bearish" || row.direction === "neutral"
+        ? row.direction
+        : "neutral",
+    reasoning: row.reasoning ?? "Cached sentiment result",
+    catalysts: parseSentimentCatalysts(row.catalysts),
+    timeHorizon:
+      row.timeHorizon === "intraday" || row.timeHorizon === "swing" || row.timeHorizon === "unclear"
+        ? row.timeHorizon
+        : "unclear",
+    modelUsed: row.modelUsed === "claude" ? "claude" : "keyword",
+  };
+}
+
+function buildPendingSentiment(symbol: string): SentimentResult {
+  const now = new Date().toISOString();
+  return {
+    symbol,
+    score: 0,
+    confidence: 0,
+    articleCount: 0,
+    scoredAt: now,
+    lastUpdated: now,
+    direction: "neutral",
+    reasoning: "Sentiment refresh pending",
+    catalysts: [],
+    timeHorizon: "unclear",
+    modelUsed: "keyword",
+    fallbackReason: "pending_refresh",
+  };
+}
+
+async function refreshSentimentBatch(symbols: string[], userId: number): Promise<void> {
+  const batchSize = getSentimentBatchSize();
+  const delayMs = getSentimentBatchDelayMs();
+  for (let index = 0; index < symbols.length; index += batchSize) {
+    const batch = symbols.slice(index, index + batchSize);
+    await Promise.all(
+      batch.map((symbol) => {
+        const cacheKey = `${userId}:${symbol}`;
+        const promise = getSymbolSentiment(symbol, userId)
+          .catch((error) => {
+            console.warn(`[sentiment/refresh] ${symbol}: ${error instanceof Error ? error.message : String(error)}`);
+          })
+          .finally(() => {
+            sentimentRefreshInFlight.delete(cacheKey);
+          });
+        sentimentRefreshInFlight.set(cacheKey, promise.then(() => void 0));
+        return promise;
+      }),
+    );
+    if (index + batchSize < symbols.length && delayMs > 0) {
+      await sleep(delayMs);
+    }
+  }
+}
+
+function queueSentimentRefresh(symbols: string[], userId: number): void {
+  const normalized = Array.from(new Set(symbols.map((symbol) => symbol.trim().toUpperCase()).filter(Boolean)));
+  const refreshTargets = normalized.filter((symbol) => !sentimentRefreshInFlight.has(`${userId}:${symbol}`));
+  if (refreshTargets.length === 0) return;
+  void refreshSentimentBatch(refreshTargets, userId);
+}
+
+async function getFastBatchSentiment(symbols: string[], userId: number): Promise<Record<string, SentimentResult>> {
+  const normalized = Array.from(new Set(symbols.map((symbol) => symbol.trim().toUpperCase()).filter(Boolean)));
+  const storedRows = await Promise.all(normalized.map((symbol) => storage.getLatestSentiment(symbol, userId)));
+  const recentCandidateSymbols = new Set(await storage.getRecentCandidateSymbols(userId, 30));
+  const now = Date.now();
+  const staleSymbols: string[] = [];
+  const missingSymbols: string[] = [];
+  const results: Record<string, SentimentResult> = {};
+
+  normalized.forEach((symbol, index) => {
+    const mapped = mapStoredSentimentToResult(storedRows[index]);
+    if (!mapped) {
+      results[symbol] = buildPendingSentiment(symbol);
+      missingSymbols.push(symbol);
+      return;
+    }
+
+    results[symbol] = mapped;
+    const ageMs = Math.max(0, now - new Date(mapped.scoredAt).getTime());
+    if (!Number.isFinite(ageMs) || ageMs > SENTIMENT_ROUTE_STALE_MS) {
+      staleSymbols.push(symbol);
+    }
+  });
+
+  const refreshTargets = Array.from(
+    new Set(
+      normalized.filter(
+        (symbol) =>
+          missingSymbols.includes(symbol) ||
+          (staleSymbols.includes(symbol) && recentCandidateSymbols.has(symbol)),
+      ),
+    ),
+  );
+  if (refreshTargets.length > 0) {
+    queueSentimentRefresh(refreshTargets, userId);
+  }
+
+  return results;
+}
 
 function resolveQueryCalendarDay(queryDay: unknown): string {
   if (typeof queryDay === "string" && isValidCalendarDayParam(queryDay)) {
@@ -161,6 +379,18 @@ function parsePositiveIntQuery(value: unknown, fallback?: number): number | unde
   const parsed = parseInt(String(value), 10);
   if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
   return parsed;
+}
+
+function describeSignalLabelQualityRecommendation(
+  recommendation: "label_rate_too_low" | "healthy" | "overtrained",
+): string {
+  if (recommendation === "label_rate_too_low") {
+    return "Label rate too low - tighten the neutral band or shorten the label horizon.";
+  }
+  if (recommendation === "overtrained") {
+    return "Clear label rate is unusually high - verify the neutral band is not too aggressive.";
+  }
+  return "Signal label rate looks healthy for ongoing training.";
 }
 
 function parseDaysQuery(value: unknown): number | "all" {
@@ -201,8 +431,8 @@ function parseStrategyWeights(raw: string | null | undefined): Record<string, nu
 
 async function buildShadowSummaryPayload(userId = 1) {
   const [resolvedTradeEvaluations, signalEvaluations, runtimeConfig] = await Promise.all([
-    storage.getResolvedShadowEvaluations(200, userId),
-    storage.getRecentShadowEvaluations(500, userId),
+    storage.getResolvedShadowEvaluations(150, userId),
+    storage.getRecentShadowEvaluations(250, userId),
     storage.getMlRuntimeConfig(userId),
   ]);
   return summarizeShadowEvaluations({
@@ -288,6 +518,278 @@ async function buildCircuitBreakerPayload(_userId = 1) {
   };
 }
 
+async function buildDashboardPayload(userId: number, calendarDay: string) {
+  const [
+    portfolio,
+    agentReward,
+    botOpenTrades,
+    signals,
+    equityCurve,
+    recentClosedTrades,
+    latestMlModel,
+    shadowSummary,
+    circuitBreakerStatus,
+    alpacaPositions,
+    alpacaAccount,
+    clock,
+    mlReadinessStats,
+    signalLearningStats,
+    userTuningRow,
+  ] = await Promise.all([
+    storage.getPortfolio(userId),
+    storage.getAgentReward(userId),
+    storage.getOpenTrades(userId),
+    storage.getSignalsForTorontoDay(calendarDay, 500, userId),
+    storage.getEquityCurve(userId),
+    storage.getRecentClosedTrades(2000, userId),
+    storage.getLatestMlModel(userId),
+    buildShadowSummaryPayload(userId),
+    buildCircuitBreakerPayload(userId),
+    withTimeout(alpaca.getPositions(userId).catch(() => []), DASHBOARD_BROKER_TIMEOUT_MS, []),
+    withTimeout(alpaca.getAccount(userId).catch(() => null), DASHBOARD_BROKER_TIMEOUT_MS, null),
+    withTimeout(alpaca.getMarketClock(userId).catch(() => null), DASHBOARD_BROKER_TIMEOUT_MS, null),
+    storage.getMLReadinessStats(userId),
+    storage.getSignalLearningStats(userId),
+    storage.getUserTuningConfig(userId),
+  ]);
+
+  const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+  const marketData = runtimeSnapshot?.marketData ?? { stocks: [], crypto: [] };
+  const priceBySymbol = new Map(
+    [...marketData.stocks, ...marketData.crypto].map((row) => [row.symbol, row] as const),
+  );
+  const dynamicExitBySymbol = runtimeSnapshot?.dynamicExitSnapshots ?? {};
+  const historicalPriceSeries = runtimeSnapshot?.historicalPriceSeries ?? {};
+  const marketRegime = runtimeSnapshot?.primaryMarketRegime ?? null;
+  const watchlistConfig = runtimeSnapshot?.watchlistConfig ?? getWatchlistConfig();
+  const rsRankings = await withTimeout(
+    getRSRankings(watchlistConfig.stocks, userId).catch(() => new Map()),
+    DASHBOARD_BROKER_TIMEOUT_MS,
+    new Map(),
+  );
+  const mlTrainingTrades = recentClosedTrades.slice(0, 500);
+  const effectiveTuning = resolveEffectiveUserTuningSettings(userTuningRow?.settingsJson);
+  const signalLabelQuality = buildSignalLabelQualitySummary({
+    totalResolved: signalLearningStats.resolvedSignals,
+    correctSignals: signalLearningStats.correctSignals,
+    incorrectSignals: signalLearningStats.incorrectSignals,
+    neutralSignals: signalLearningStats.neutralSignals,
+    neutralBand: effectiveTuning.signalNeutralBand,
+    labelHorizon: effectiveTuning.signalLabelHorizonMinutes,
+  });
+  const mlSummary = summarizeHistoricalMlPerformance(mlTrainingTrades, undefined, {
+    readinessStats: mlReadinessStats,
+    signalLabelQuality,
+  });
+  const mlTrainingReport = buildCalibrationReport(mlTrainingTrades, latestMlModel);
+  const openBotBySymbol = new Map(
+    botOpenTrades.map((t) => [t.symbol, t] as const),
+  );
+  const recentBotHistoryBySymbol = new Map<string, (typeof recentClosedTrades)[number]>();
+  for (const trade of recentClosedTrades) {
+    if (!recentBotHistoryBySymbol.has(trade.symbol)) {
+      recentBotHistoryBySymbol.set(trade.symbol, trade);
+    }
+  }
+  const alpacaSymbols = new Set(alpacaPositions.map((p) => p.symbol));
+
+  const positions = alpacaPositions.map((pos) => {
+    const bot = openBotBySymbol.get(pos.symbol);
+    const priorBot = recentBotHistoryBySymbol.get(pos.symbol);
+    const isBotLeg = bot != null;
+    const source = isBotLeg
+      ? (bot.signal.startsWith("Recovered broker position") ? "recovered" : "bot")
+      : priorBot
+        ? "recovered"
+        : "external";
+    const sector = resolveSectorForSymbol(pos.symbol);
+    return {
+      id: isBotLeg ? bot.id : 0,
+      symbol: pos.symbol,
+      sector,
+      source,
+      side: pos.side,
+      type: pos.asset_class === "us_option" ? "option" : pos.asset_class === "crypto" ? "crypto" : "stock",
+      strategy: isBotLeg ? bot.strategy : priorBot?.strategy ?? "existing",
+      quantity: parseFloat(pos.qty),
+      entryPrice: parseFloat(pos.avg_entry_price),
+      currentPrice: parseFloat(pos.current_price),
+      unrealizedPnl: parseFloat(pos.unrealized_pl),
+      unrealizedPnlPct: parseFloat(pos.unrealized_plpc) * 100,
+      confidence: isBotLeg ? bot.confidence : priorBot?.confidence ?? 0,
+      mlProbability: isBotLeg ? bot.mlProbability : priorBot?.mlProbability ?? null,
+      mlConfidence: isBotLeg ? bot.mlConfidence : priorBot?.mlConfidence ?? null,
+      mlDecision: isBotLeg ? normalizeMlDecision(bot.mlDecision) : priorBot ? normalizeMlDecision(priorBot.mlDecision) : "unknown",
+      mlModel: isBotLeg ? bot.mlModel : priorBot?.mlModel ?? null,
+      timestamp: isBotLeg ? bot.timestamp : priorBot?.timestamp ?? "",
+      signal: isBotLeg
+        ? bot.signal
+        : priorBot
+          ? `Recovered broker position. Prior bot trade history exists for ${pos.symbol}.`
+          : "Opened outside this bot (Alpaca position)",
+      marketValue: parseFloat(pos.market_value),
+      costBasis: parseFloat(pos.cost_basis),
+      dynamicStopLossPct: dynamicExitBySymbol[pos.symbol]?.stopLossPct ?? null,
+      dynamicTakeProfitPct: dynamicExitBySymbol[pos.symbol]?.takeProfitPct ?? null,
+      atrPct: dynamicExitBySymbol[pos.symbol]?.atrPct ?? null,
+    };
+  });
+
+  for (const trade of botOpenTrades) {
+    if (alpacaSymbols.has(trade.symbol)) continue;
+    const priceData = priceBySymbol.get(trade.symbol);
+    if (!priceData) continue;
+    const unrealizedPnl = trade.side === "buy"
+      ? (priceData.price - trade.entryPrice) * trade.quantity
+      : (trade.entryPrice - priceData.price) * trade.quantity;
+    const sector = resolveSectorForSymbol(trade.symbol);
+    positions.push({
+      id: trade.id,
+      symbol: trade.symbol,
+      sector,
+      source: "bot",
+      side: trade.side,
+      type: trade.type,
+      strategy: trade.strategy,
+      quantity: trade.quantity,
+      entryPrice: trade.entryPrice,
+      currentPrice: priceData.price,
+      unrealizedPnl: Math.round(unrealizedPnl * 100) / 100,
+      unrealizedPnlPct: trade.entryPrice > 0
+        ? Math.round((unrealizedPnl / (trade.entryPrice * trade.quantity)) * 10000) / 100
+        : 0,
+      confidence: trade.confidence,
+      mlProbability: trade.mlProbability,
+      mlConfidence: trade.mlConfidence,
+      mlDecision: normalizeMlDecision(trade.mlDecision),
+      mlModel: trade.mlModel,
+      timestamp: trade.timestamp,
+      signal: trade.signal,
+      marketValue: trade.quantity * priceData.price,
+      costBasis: trade.quantity * trade.entryPrice,
+      dynamicStopLossPct: dynamicExitBySymbol[trade.symbol]?.stopLossPct ?? null,
+      dynamicTakeProfitPct: dynamicExitBySymbol[trade.symbol]?.takeProfitPct ?? null,
+      atrPct: dynamicExitBySymbol[trade.symbol]?.atrPct ?? null,
+    });
+  }
+
+  const accountData = alpacaAccount ? {
+    cash: parseFloat(alpacaAccount.cash),
+    equity: parseFloat(alpacaAccount.equity),
+    lastEquity: parseFloat(alpacaAccount.last_equity),
+    buyingPower: parseFloat(alpacaAccount.buying_power),
+    portfolioValue: parseFloat(alpacaAccount.portfolio_value),
+    longMarketValue: parseFloat(alpacaAccount.long_market_value),
+    optionsBuyingPower: parseFloat(alpacaAccount.options_buying_power),
+    patternDayTrader: alpacaAccount.pattern_day_trader,
+    tradingBlocked: alpacaAccount.trading_blocked,
+  } : null;
+
+  const portfolioValue = accountData?.portfolioValue ?? portfolio.totalValue;
+  const grossExposure = positions.reduce((sum, pos) => sum + Math.abs(pos.marketValue), 0);
+  const largestPositionValue = positions.reduce(
+    (max, pos) => Math.max(max, Math.abs(pos.marketValue)),
+    0,
+  );
+  const botRiskSymbols = botOpenTrades
+    .map((trade) => trade.symbol)
+    .filter((symbol) => (historicalPriceSeries[symbol] ?? []).length >= 21);
+  const correlationSnapshot = summarizePortfolioCorrelation({
+    symbols: botRiskSymbols,
+    priceHistory: Object.fromEntries(
+      botRiskSymbols.map((symbol) => [symbol, historicalPriceSeries[symbol] ?? []]),
+    ),
+    lookback: 20,
+    highCorrelationThreshold: 0.6,
+  });
+  const sectorExposure = summarizeSectorExposure({
+    positions: positions.map((pos) => ({
+      symbol: pos.symbol,
+      marketValue: pos.marketValue,
+    })),
+    portfolioValue,
+  });
+  const kellySnapshot = computeKellySizing({
+    winRate: agentReward?.winRate ?? 0,
+    totalTrades: agentReward?.totalTrades ?? 0,
+    rewardRiskRatio: Number(process.env.TRADE_TAKE_PROFIT_RR ?? "2") || 2,
+    kellyFraction: Number(process.env.KELLY_FRACTION ?? "0.3") || 0.3,
+    baseMaxPositionPct: Number(process.env.TRADE_MAX_POSITION_FRACTION ?? "0.05") || 0.05,
+  });
+  const avgDynamicStopLossPct =
+    positions.length > 0
+      ? positions.reduce((sum, pos) => sum + (pos.dynamicStopLossPct ?? 0), 0) / positions.length
+      : 0;
+  const avgDynamicTakeProfitPct =
+    positions.length > 0
+      ? positions.reduce((sum, pos) => sum + (pos.dynamicTakeProfitPct ?? 0), 0) / positions.length
+      : 0;
+  const estimatedPortfolioRiskPct =
+    portfolioValue > 0
+      ? positions.reduce((sum, pos) => {
+          const stopPct = pos.dynamicStopLossPct ?? 0;
+          return sum + Math.abs(pos.costBasis) * stopPct;
+        }, 0) / portfolioValue
+      : 0;
+  const enrichedSignals = signals.map((signal) => ({
+    ...signal,
+    rawDirection: signal.rawDirection ?? signal.direction,
+    rawStrength: signal.rawStrength ?? signal.strength,
+    status: normalizeSignalStatus(signal.status, signal.reason),
+    mlProbability: signal.mlProbability ?? null,
+    mlConfidence: signal.mlConfidence ?? null,
+    mlDecision: normalizeMlDecision(signal.mlDecision),
+    mlThreshold: signal.mlThreshold ?? null,
+    mlModel: signal.mlModel ?? null,
+    relativeStrengthTier: rsRankings.get(signal.symbol)?.tier ?? "neutral",
+    relativeStrengthDelta: rsRankings.get(signal.symbol)?.vsSpyDelta ?? null,
+  }));
+
+  return {
+    resolvedCalendarDay: calendarDay,
+    portfolio: {
+      ...portfolio,
+      cash: accountData?.cash ?? portfolio.cash,
+      totalValue: accountData?.portfolioValue ?? portfolio.totalValue,
+      dailyPnl: accountData ? Math.round((accountData.equity - accountData.lastEquity) * 100) / 100 : portfolio.dailyPnl,
+      totalPnl: accountData ? Math.round((accountData.equity - accountData.lastEquity) * 100) / 100 : portfolio.totalPnl,
+    },
+    accountData,
+    agentReward,
+    positions,
+    riskSummary: {
+      openPositionCount: positions.length,
+      grossExposure,
+      grossExposurePct: portfolioValue > 0 ? grossExposure / portfolioValue : 0,
+      largestPositionValue,
+      largestPositionPct: portfolioValue > 0 ? largestPositionValue / portfolioValue : 0,
+      estimatedPortfolioRiskPct,
+      avgDynamicStopLossPct,
+      avgDynamicTakeProfitPct,
+      maxPairCorrelation: correlationSnapshot.maxCorrelation,
+      averagePairCorrelation: correlationSnapshot.averageCorrelation,
+      highCorrelationPairs: correlationSnapshot.highCorrelationPairs,
+      sectorExposure: sectorExposure.slice(0, 5),
+      topSector: sectorExposure[0] ?? null,
+      kellyMultiplier: kellySnapshot.multiplier,
+      kellyRecommendedMaxPositionPct: kellySnapshot.recommendedMaxPositionPct,
+      kellyEnoughHistory: kellySnapshot.enoughHistory,
+    },
+    mlSummary,
+    mlTrainingReport,
+    shadowSummary,
+    circuitBreaker: circuitBreakerStatus,
+    signals: enrichedSignals,
+    equityCurve: equityCurve.slice(-100),
+    marketData,
+    marketRegime,
+    watchlistConfig,
+    isMarketOpen: clock?.is_open ?? false,
+    nextOpen: clock?.next_open ?? null,
+    nextClose: clock?.next_close ?? null,
+  };
+}
+
 function pruneLoginAttempts(ip: string, nowMs: number): number[] {
   const kept = (loginAttemptsByIp.get(ip) ?? []).filter((ts) => nowMs - ts < LOGIN_RATE_WINDOW_MS);
   loginAttemptsByIp.set(ip, kept);
@@ -305,21 +807,6 @@ function getRuntimeSnapshotForUser(userId: number) {
 
 function getPrimaryRuntimeRegime(userId: number) {
   return getRuntimeSnapshotForUser(userId)?.primaryMarketRegime ?? null;
-}
-
-function getRuntimeHistoricalPriceSeries(userId: number, symbol: string): number[] {
-  return getRuntimeSnapshotForUser(userId)?.historicalPriceSeries[symbol] ?? [];
-}
-
-function getRuntimeDynamicExitSnapshot(userId: number, symbol: string) {
-  return getRuntimeSnapshotForUser(userId)?.dynamicExitSnapshots[symbol] ?? null;
-}
-
-function getRuntimeSymbolPrice(userId: number, symbol: string) {
-  const snapshot = getRuntimeSnapshotForUser(userId);
-  if (!snapshot) return null;
-  const all = [...snapshot.marketData.stocks, ...snapshot.marketData.crypto];
-  return all.find((row) => row.symbol === symbol) ?? null;
 }
 
 function parseReconciliationDetails(raw: string | null | undefined) {
@@ -434,12 +921,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/health", async (req, res) => {
     try {
       const userId = getRequestUserId(req);
-      const [user, latestReconciliation, circuitBreakerStatus, openTrades, todayTrades] = await Promise.all([
+      const [user, latestReconciliation, circuitBreakerStatus, openTrades, todayTrades, marketClock] = await Promise.all([
         storage.getUserById(userId),
         storage.getLatestReconciliation(userId),
         buildCircuitBreakerPayload(userId),
         storage.getOpenTrades(userId),
         storage.getTradesForTorontoDay(torontoTodayYmd(), userId),
+        withTimeout(alpaca.getMarketClock(userId).catch(() => null), 1_500, null),
       ]);
       const engine = getUserEngine(userId);
       const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
@@ -463,6 +951,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         circuitBreakerStatus: circuitBreakerStatus.status,
         openTradeCount: openTrades.length,
         todayTradeCount: todayTrades.length,
+        marketStatus: marketClock ? (marketClock.is_open ? "open" : "closed") : "unknown",
+        isMarketOpen: marketClock?.is_open ?? null,
+        nextOpen: marketClock?.next_open ?? null,
+        nextClose: marketClock?.next_close ?? null,
       });
     } catch (err) {
       console.error("[health]", err);
@@ -483,6 +975,64 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("[reconciliation/history]", err);
       res.status(500).json({
         error: "Failed to fetch reconciliation history",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/signals/health", async (req, res) => {
+    try {
+      res.json(await storage.getSignalHealth(getRequestUserId(req)));
+    } catch (err) {
+      console.error("[signals/health]", err);
+      res.status(500).json({
+        error: "Failed to build signal health payload",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/ml/signal-label-stats", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const [stats, tuningRow] = await Promise.all([
+        storage.getSignalLearningStats(userId),
+        storage.getUserTuningConfig(userId),
+      ]);
+      const tuning = resolveEffectiveUserTuningSettings(tuningRow?.settingsJson);
+      const totalResolved = stats.resolvedSignals;
+      const entries = [
+        { label: "correct", count: stats.correctSignals },
+        { label: "incorrect", count: stats.incorrectSignals },
+        { label: "mixed", count: stats.mixedSignals },
+        { label: "neutral", count: stats.neutralSignals },
+      ];
+      const clearSignals = stats.correctSignals + stats.incorrectSignals;
+      const effectiveLabelRate = totalResolved > 0 ? clearSignals / totalResolved : 0;
+      const recommendationKey = buildSignalLabelQualitySummary({
+        totalResolved,
+        correctSignals: stats.correctSignals,
+        incorrectSignals: stats.incorrectSignals,
+        neutralSignals: stats.neutralSignals,
+        neutralBand: tuning.signalNeutralBand,
+        labelHorizon: tuning.signalLabelHorizonMinutes,
+      }).recommendation;
+
+      res.json({
+        totalResolved,
+        byLabel: entries.map((entry) => ({
+          label: entry.label,
+          count: entry.count,
+          pct: totalResolved > 0 ? entry.count / totalResolved : 0,
+        })),
+        neutralBandCurrent: tuning.signalNeutralBand,
+        effectiveLabelRate,
+        recommendation: describeSignalLabelQualityRecommendation(recommendationKey),
+      });
+    } catch (err) {
+      console.error("[ml/signal-label-stats]", err);
+      res.status(500).json({
+        error: "Failed to build signal label stats",
         message: (err as Error).message,
       });
     }
@@ -544,6 +1094,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (getUserEngine(userId).running) {
       await restartUserEngine(userId);
     }
+    clearUserRouteCaches(userId);
     res.json({ ok: true });
   });
 
@@ -557,6 +1108,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (getUserEngine(userId).running) {
       await stopUserEngine(userId);
     }
+    clearUserRouteCaches(userId);
     res.json({ ok: true });
   });
 
@@ -594,6 +1146,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (engine.running) {
       await restartUserEngine(userId);
     }
+    clearUserRouteCaches(userId);
 
     res.json({
       ok: true,
@@ -613,6 +1166,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     if (engine.running) {
       await restartUserEngine(userId);
     }
+    clearUserRouteCaches(userId);
     const defaults = getDefaultUserTuningSettings();
     res.json({
       ok: true,
@@ -783,8 +1337,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       });
     }
     try {
-      tripUserEngineCircuitBreaker(getRequestUserId(req), parsed.data.reason ?? "Manual trip");
-      res.json(await buildCircuitBreakerPayload(getRequestUserId(req)));
+      const userId = getRequestUserId(req);
+      tripUserEngineCircuitBreaker(userId, parsed.data.reason ?? "Manual trip");
+      clearUserRouteCaches(userId);
+      res.json(await buildCircuitBreakerPayload(userId));
     } catch (err) {
       console.error("[admin/circuit-breaker/trip]", err);
       res.status(500).json({
@@ -796,8 +1352,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.post("/api/admin/circuit-breaker/reset", async (req, res) => {
     try {
-      resetUserEngineCircuitBreaker(getRequestUserId(req));
-      res.json(await buildCircuitBreakerPayload(getRequestUserId(req)));
+      const userId = getRequestUserId(req);
+      resetUserEngineCircuitBreaker(userId);
+      clearUserRouteCaches(userId);
+      res.json(await buildCircuitBreakerPayload(userId));
     } catch (err) {
       console.error("[admin/circuit-breaker/reset]", err);
       res.status(500).json({
@@ -1353,242 +1911,21 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   // Dashboard summary — merges real Alpaca data + bot signals
   app.get("/api/dashboard", async (req, res) => {
+    const startedAt = Date.now();
     const calendarDay = resolveQueryCalendarDay(req.query.day);
     const userId = getRequestUserId(req);
-    const [portfolio, agentReward, botOpenTrades, signals, equityCurve, closedTrades, latestMlModel, shadowSummary, circuitBreakerStatus, alpacaPositions, alpacaAccount, clock] = await Promise.all([
-      storage.getPortfolio(getRequestUserId(req)),
-      storage.getAgentReward(getRequestUserId(req)),
-      storage.getOpenTrades(getRequestUserId(req)),
-      storage.getSignalsForTorontoDay(calendarDay, 2000, getRequestUserId(req)),
-      storage.getEquityCurve(getRequestUserId(req)),
-      storage.getClosedTrades(getRequestUserId(req)),
-      storage.getLatestMlModel(getRequestUserId(req)),
-      buildShadowSummaryPayload(getRequestUserId(req)),
-      buildCircuitBreakerPayload(getRequestUserId(req)),
-      alpaca.getPositions(userId).catch(() => []),
-      alpaca.getAccount(userId).catch(() => null),
-      alpaca.getMarketClock(userId).catch(() => null),
-    ]);
-
-    const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
-    const marketData = runtimeSnapshot?.marketData ?? { stocks: [], crypto: [] };
-    const marketRegime = runtimeSnapshot?.primaryMarketRegime ?? null;
-    const watchlistConfig = runtimeSnapshot?.watchlistConfig ?? getWatchlistConfig();
-    const rsRankings = await getRSRankings(watchlistConfig.stocks, userId).catch(() => new Map());
-    const mlSummary = summarizeHistoricalMlPerformance(closedTrades.slice(0, 500));
-    const mlTrainingReport = buildCalibrationReport(closedTrades.slice(0, 500), latestMlModel);
-    const openBotBySymbol = new Map(
-      botOpenTrades.map((t) => [t.symbol, t] as const),
+    const payload = await getCachedRouteValue(
+      dashboardRouteCache,
+      userRouteCacheKey(userId, `dashboard:${calendarDay}`),
+      DASHBOARD_CACHE_TTL_MS,
+      () => buildDashboardPayload(userId, calendarDay),
     );
-    const recentBotHistoryBySymbol = new Map<string, (typeof closedTrades)[number]>();
-    for (const trade of closedTrades) {
-      if (!recentBotHistoryBySymbol.has(trade.symbol)) {
-        recentBotHistoryBySymbol.set(trade.symbol, trade);
-      }
+    const elapsedMs = Date.now() - startedAt;
+    if (elapsedMs > 5000) {
+      console.warn(`[PERF WARNING] /api/dashboard took ${elapsedMs}ms for userId=${userId}`);
     }
-    const alpacaSymbols = new Set(alpacaPositions.map((p) => p.symbol));
+    return res.json(payload);
 
-    // One row per Alpaca position; overlay open bot trade metadata when this app opened it.
-    const positions = alpacaPositions.map((pos) => {
-      const bot = openBotBySymbol.get(pos.symbol);
-      const priorBot = recentBotHistoryBySymbol.get(pos.symbol);
-      const isBotLeg = bot != null;
-      const source = isBotLeg
-        ? (bot.signal.startsWith("Recovered broker position") ? "recovered" : "bot")
-        : priorBot
-          ? "recovered"
-          : "external";
-      const dynamicExit = getRuntimeDynamicExitSnapshot(userId, pos.symbol);
-      const sector = resolveSectorForSymbol(pos.symbol);
-      return {
-        id: isBotLeg ? bot.id : 0,
-        symbol: pos.symbol,
-        sector,
-        source,
-        side: pos.side,
-        type: pos.asset_class === "us_option" ? "option" : pos.asset_class === "crypto" ? "crypto" : "stock",
-        strategy: isBotLeg ? bot.strategy : priorBot?.strategy ?? "existing",
-        quantity: parseFloat(pos.qty),
-        entryPrice: parseFloat(pos.avg_entry_price),
-        currentPrice: parseFloat(pos.current_price),
-        unrealizedPnl: parseFloat(pos.unrealized_pl),
-        unrealizedPnlPct: parseFloat(pos.unrealized_plpc) * 100,
-        confidence: isBotLeg ? bot.confidence : priorBot?.confidence ?? 0,
-        mlProbability: isBotLeg ? bot.mlProbability : priorBot?.mlProbability ?? null,
-        mlConfidence: isBotLeg ? bot.mlConfidence : priorBot?.mlConfidence ?? null,
-        mlDecision: isBotLeg ? normalizeMlDecision(bot.mlDecision) : priorBot ? normalizeMlDecision(priorBot.mlDecision) : "unknown",
-        mlModel: isBotLeg ? bot.mlModel : priorBot?.mlModel ?? null,
-        timestamp: isBotLeg ? bot.timestamp : priorBot?.timestamp ?? "",
-        signal: isBotLeg
-          ? bot.signal
-          : priorBot
-            ? `Recovered broker position. Prior bot trade history exists for ${pos.symbol}.`
-            : "Opened outside this bot (Alpaca position)",
-        marketValue: parseFloat(pos.market_value),
-        costBasis: parseFloat(pos.cost_basis),
-        dynamicStopLossPct: dynamicExit?.stopLossPct ?? null,
-        dynamicTakeProfitPct: dynamicExit?.takeProfitPct ?? null,
-        atrPct: dynamicExit?.atrPct ?? null,
-      };
-    });
-
-    // Bot-open rows only when Alpaca has not listed the position yet (timing / sync lag)
-    for (const trade of botOpenTrades) {
-      if (alpacaSymbols.has(trade.symbol)) continue;
-      const priceData = getRuntimeSymbolPrice(userId, trade.symbol);
-      if (!priceData) continue;
-      const unrealizedPnl = trade.side === "buy"
-        ? (priceData.price - trade.entryPrice) * trade.quantity
-        : (trade.entryPrice - priceData.price) * trade.quantity;
-      const dynamicExit = getRuntimeDynamicExitSnapshot(userId, trade.symbol);
-      const sector = resolveSectorForSymbol(trade.symbol);
-      positions.push({
-        id: trade.id,
-        symbol: trade.symbol,
-        sector,
-        source: "bot",
-        side: trade.side,
-        type: trade.type,
-        strategy: trade.strategy,
-        quantity: trade.quantity,
-        entryPrice: trade.entryPrice,
-        currentPrice: priceData.price,
-        unrealizedPnl: Math.round(unrealizedPnl * 100) / 100,
-        unrealizedPnlPct: trade.entryPrice > 0
-          ? Math.round((unrealizedPnl / (trade.entryPrice * trade.quantity)) * 10000) / 100
-          : 0,
-        confidence: trade.confidence,
-        mlProbability: trade.mlProbability,
-        mlConfidence: trade.mlConfidence,
-        mlDecision: normalizeMlDecision(trade.mlDecision),
-        mlModel: trade.mlModel,
-        timestamp: trade.timestamp,
-        signal: trade.signal,
-        marketValue: trade.quantity * priceData.price,
-        costBasis: trade.quantity * trade.entryPrice,
-        dynamicStopLossPct: dynamicExit?.stopLossPct ?? null,
-        dynamicTakeProfitPct: dynamicExit?.takeProfitPct ?? null,
-        atrPct: dynamicExit?.atrPct ?? null,
-      });
-    }
-
-    // Real account data
-    const accountData = alpacaAccount ? {
-      cash: parseFloat(alpacaAccount.cash),
-      equity: parseFloat(alpacaAccount.equity),
-      lastEquity: parseFloat(alpacaAccount.last_equity),
-      buyingPower: parseFloat(alpacaAccount.buying_power),
-      portfolioValue: parseFloat(alpacaAccount.portfolio_value),
-      longMarketValue: parseFloat(alpacaAccount.long_market_value),
-      optionsBuyingPower: parseFloat(alpacaAccount.options_buying_power),
-      patternDayTrader: alpacaAccount.pattern_day_trader,
-      tradingBlocked: alpacaAccount.trading_blocked,
-    } : null;
-
-    const portfolioValue = accountData?.portfolioValue ?? portfolio.totalValue;
-    const grossExposure = positions.reduce((sum, pos) => sum + Math.abs(pos.marketValue), 0);
-    const largestPositionValue = positions.reduce(
-      (max, pos) => Math.max(max, Math.abs(pos.marketValue)),
-      0,
-    );
-    const botRiskSymbols = botOpenTrades
-      .map((trade) => trade.symbol)
-      .filter((symbol) => getRuntimeHistoricalPriceSeries(userId, symbol).length >= 21);
-    const correlationSnapshot = summarizePortfolioCorrelation({
-      symbols: botRiskSymbols,
-      priceHistory: Object.fromEntries(
-        botRiskSymbols.map((symbol) => [symbol, getRuntimeHistoricalPriceSeries(userId, symbol)]),
-      ),
-      lookback: 20,
-      highCorrelationThreshold: 0.6,
-    });
-    const sectorExposure = summarizeSectorExposure({
-      positions: positions.map((pos) => ({
-        symbol: pos.symbol,
-        marketValue: pos.marketValue,
-      })),
-      portfolioValue,
-    });
-    const kellySnapshot = computeKellySizing({
-      winRate: agentReward?.winRate ?? 0,
-      totalTrades: agentReward?.totalTrades ?? 0,
-      rewardRiskRatio: Number(process.env.TRADE_TAKE_PROFIT_RR ?? "2") || 2,
-      kellyFraction: Number(process.env.KELLY_FRACTION ?? "0.3") || 0.3,
-      baseMaxPositionPct: Number(process.env.TRADE_MAX_POSITION_FRACTION ?? "0.05") || 0.05,
-    });
-    const avgDynamicStopLossPct =
-      positions.length > 0
-        ? positions.reduce((sum, pos) => sum + (pos.dynamicStopLossPct ?? 0), 0) / positions.length
-        : 0;
-    const avgDynamicTakeProfitPct =
-      positions.length > 0
-        ? positions.reduce((sum, pos) => sum + (pos.dynamicTakeProfitPct ?? 0), 0) / positions.length
-        : 0;
-    const estimatedPortfolioRiskPct =
-      portfolioValue > 0
-        ? positions.reduce((sum, pos) => {
-            const stopPct = pos.dynamicStopLossPct ?? 0;
-            return sum + Math.abs(pos.costBasis) * stopPct;
-          }, 0) / portfolioValue
-        : 0;
-    const enrichedSignals = signals.map((signal) => ({
-      ...signal,
-      rawDirection: signal.rawDirection ?? signal.direction,
-      rawStrength: signal.rawStrength ?? signal.strength,
-      status: normalizeSignalStatus(signal.status, signal.reason),
-      mlProbability: signal.mlProbability ?? null,
-      mlConfidence: signal.mlConfidence ?? null,
-      mlDecision: normalizeMlDecision(signal.mlDecision),
-      mlThreshold: signal.mlThreshold ?? null,
-      mlModel: signal.mlModel ?? null,
-      relativeStrengthTier: rsRankings.get(signal.symbol)?.tier ?? "neutral",
-      relativeStrengthDelta: rsRankings.get(signal.symbol)?.vsSpyDelta ?? null,
-    }));
-
-    res.json({
-      resolvedCalendarDay: calendarDay,
-      portfolio: {
-        ...portfolio,
-        // Override with real Alpaca data
-        cash: accountData?.cash ?? portfolio.cash,
-        totalValue: accountData?.portfolioValue ?? portfolio.totalValue,
-        dailyPnl: accountData ? Math.round((accountData.equity - accountData.lastEquity) * 100) / 100 : portfolio.dailyPnl,
-        totalPnl: accountData ? Math.round((accountData.equity - accountData.lastEquity) * 100) / 100 : portfolio.totalPnl,
-      },
-      accountData,
-      agentReward,
-      positions,
-      riskSummary: {
-        openPositionCount: positions.length,
-        grossExposure,
-        grossExposurePct: portfolioValue > 0 ? grossExposure / portfolioValue : 0,
-        largestPositionValue,
-        largestPositionPct: portfolioValue > 0 ? largestPositionValue / portfolioValue : 0,
-        estimatedPortfolioRiskPct,
-        avgDynamicStopLossPct,
-        avgDynamicTakeProfitPct,
-        maxPairCorrelation: correlationSnapshot.maxCorrelation,
-        averagePairCorrelation: correlationSnapshot.averageCorrelation,
-        highCorrelationPairs: correlationSnapshot.highCorrelationPairs,
-        sectorExposure: sectorExposure.slice(0, 5),
-        topSector: sectorExposure[0] ?? null,
-        kellyMultiplier: kellySnapshot.multiplier,
-        kellyRecommendedMaxPositionPct: kellySnapshot.recommendedMaxPositionPct,
-        kellyEnoughHistory: kellySnapshot.enoughHistory,
-      },
-      mlSummary,
-      mlTrainingReport,
-      shadowSummary,
-      circuitBreaker: circuitBreakerStatus,
-      signals: enrichedSignals,
-      equityCurve: equityCurve.slice(-100),
-      marketData,
-      marketRegime,
-      watchlistConfig,
-      isMarketOpen: clock?.is_open ?? false,
-      nextOpen: clock?.next_open ?? null,
-      nextClose: clock?.next_close ?? null,
-    });
   });
 
   // All trades (bot) — optional ?day=YYYY-MM-DD (Toronto calendar day, default today)
@@ -1667,13 +2004,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   // Engine control
   app.post("/api/engine/start", async (req, res) => {
-    await startUserEngine(getRequestUserId(req));
-    res.json({ status: "started", userId: getRequestUserId(req) });
+    const userId = getRequestUserId(req);
+    await startUserEngine(userId);
+    clearUserRouteCaches(userId);
+    res.json({ status: "started", userId });
   });
 
   app.post("/api/engine/stop", async (req, res) => {
-    await stopUserEngine(getRequestUserId(req));
-    res.json({ status: "stopped", userId: getRequestUserId(req) });
+    const userId = getRequestUserId(req);
+    await stopUserEngine(userId);
+    clearUserRouteCaches(userId);
+    res.json({ status: "stopped", userId });
   });
 
   // ============================================================
@@ -1689,7 +2030,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
 
   // Get batch sentiment for watchlist symbols
-  app.get("/api/sentiment", async (_req, res) => {
+  app.get("/api/sentiment", async (req, res) => {
     if (!isNewsApiConfigured()) {
       return res.status(503).json({
         error: "Finnhub API not configured",
@@ -1698,9 +2039,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
-      // Import watchlist from trading-engine
-      const { WATCHLIST_STOCKS } = await import("./trading-engine");
-      const sentiments = await getBatchSentiment(WATCHLIST_STOCKS, getRequestUserId(_req));
+      const userId = getRequestUserId(req);
+      const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+      const watchlistSymbols = runtimeSnapshot?.watchlistConfig?.stocks ?? getWatchlistConfig().stocks;
+      const sentiments = await getCachedRouteValue(
+        sentimentRouteCache,
+        userRouteCacheKey(userId, "sentiment:watchlist"),
+        SENTIMENT_ROUTE_CACHE_TTL_MS,
+        () => getFastBatchSentiment(watchlistSymbols, userId),
+      );
       res.json(sentiments);
     } catch (err) {
       console.error("[sentiment] Failed to fetch batch sentiment:", err);
@@ -1719,8 +2066,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     try {
       const { symbol } = req.params;
-      const sentiment = await getBatchSentiment([symbol], getRequestUserId(req));
-      res.json(sentiment[symbol] || null);
+      const userId = getRequestUserId(req);
+      const stored = mapStoredSentimentToResult(await storage.getLatestSentiment(symbol, userId));
+      if (stored) {
+        queueSentimentRefresh([symbol], userId);
+        return res.json(stored);
+      }
+      const result = await getSymbolSentiment(symbol, userId);
+      res.json(result ?? null);
     } catch (err) {
       console.error("[sentiment] Failed to fetch sentiment:", err);
       res.status(500).json({ error: "Failed to fetch sentiment data" });

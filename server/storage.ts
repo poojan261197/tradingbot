@@ -32,9 +32,9 @@ import type {
   SessionRow,
   InsertSession,
 } from "@shared/schema";
-import type { IStorage } from "./storage-types";
+import type { IStorage, MlReadinessStats, SignalHealth } from "./storage-types";
 import { DbStorage } from "./db-storage";
-import { torontoDateKeyFromIso } from "@shared/toronto-time";
+import { torontoDateKeyFromIso, torontoTodayYmd } from "@shared/toronto-time";
 
 export type { IStorage } from "./storage-types";
 
@@ -248,6 +248,34 @@ export class MemStorage implements IStorage {
     return Array.from(this.trades.values()).filter((t) => t.userId === userId && t.status === "closed");
   }
 
+  async getRecentClosedTrades(limit = 500, userId = 1): Promise<Trade[]> {
+    return Array.from(this.trades.values())
+      .filter((t) => t.userId === userId && t.status === "closed")
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+      .slice(0, Math.max(1, limit));
+  }
+
+  async getMLReadinessStats(userId = 1): Promise<MlReadinessStats> {
+    const closedTrades = Array.from(this.trades.values()).filter(
+      (trade) => trade.userId === userId && trade.status === "closed",
+    );
+    const featureRichTrades = closedTrades.filter(
+      (trade) => typeof trade.mlFeaturesJson === "string" && trade.mlFeaturesJson.trim().length > 0,
+    );
+    return {
+      totalClosed: closedTrades.length,
+      totalFeatureRich: featureRichTrades.length,
+      totalExploration: closedTrades.filter((trade) => trade.explorationTrade).length,
+      winRateOnFeatureRich:
+        featureRichTrades.length > 0
+          ? featureRichTrades.filter((trade) => (trade.pnl ?? 0) > 0).length / featureRichTrades.length
+          : null,
+      tradesWithMLMetadata: closedTrades.filter(
+        (trade) => trade.mlProbability != null && trade.mlModel != null,
+      ).length,
+    };
+  }
+
   async createTrade(trade: InsertTrade, userId = 1): Promise<Trade> {
     const id = this.tradeId++;
     const newTrade: Trade = {
@@ -384,6 +412,115 @@ export class MemStorage implements IStorage {
       .filter((signal) => signal.userId === userId && signal.outcomeResolvedAt != null)
       .sort((a, b) => new Date(b.outcomeResolvedAt ?? b.timestamp).getTime() - new Date(a.outcomeResolvedAt ?? a.timestamp).getTime())
       .slice(0, limit);
+  }
+
+  async getSignalHealth(userId = 1): Promise<SignalHealth> {
+    const userSignals = Array.from(this.signals.values()).filter((signal) => signal.userId === userId);
+    const nowMs = Date.now();
+    const last5Cutoff = nowMs - 5 * 60_000;
+    const last60Cutoff = nowMs - 60 * 60_000;
+    const todayYmd = torontoTodayYmd();
+    const buildWindow = (rows: Signal[]) => {
+      const total = rows.length;
+      const filtered = rows.filter((signal) => signal.status === "filtered").length;
+      const executionBlocked = rows.filter((signal) => signal.status === "execution_blocked").length;
+      const candidates = rows.filter((signal) => signal.status === "candidate").length;
+      const executed = rows.filter((signal) => signal.status === "executed").length;
+      return {
+        total,
+        filtered,
+        executionBlocked,
+        candidates,
+        executed,
+        filterRate: total > 0 ? filtered / total : 0,
+      };
+    };
+    const last5Signals = userSignals.filter((signal) => new Date(signal.timestamp).getTime() >= last5Cutoff);
+    const last60Signals = userSignals.filter((signal) => new Date(signal.timestamp).getTime() >= last60Cutoff);
+    const todaySignals = userSignals.filter((signal) => torontoDateKeyFromIso(signal.timestamp) === todayYmd);
+    const normalizeReason = (reason: string) => {
+      const lower = reason.toLowerCase();
+      if (lower.includes("ml confidence too low")) return "ML confidence too low";
+      if (lower.includes("options entries paused while regime confidence is low")) {
+        return "Options entries paused while regime confidence is low";
+      }
+      if (lower.includes("mean reversion blocked in uncertain regime")) {
+        return "Mean reversion blocked in uncertain regime";
+      }
+      if (lower.includes("effective confidence") && lower.includes("gate")) {
+        return "Effective confidence below execution gate";
+      }
+      if (lower.includes("entry guard active")) return "Entry guard active";
+      if (lower.includes("bearish crypto not executable on alpaca paper")) {
+        return "Bearish crypto not executable on Alpaca paper";
+      }
+      return reason
+        .replace(/^FILTERED:\s*/i, "")
+        .replace(/^EXECUTION BLOCKED:\s*/i, "")
+        .trim();
+    };
+    const blockerCounts = new Map<string, number>();
+    for (const signal of todaySignals) {
+      if (signal.status !== "filtered" && signal.status !== "execution_blocked") continue;
+      const key = normalizeReason(signal.reason);
+      blockerCounts.set(key, (blockerCounts.get(key) ?? 0) + 1);
+    }
+    const regimeCounts = new Map<string, number>();
+    for (const signal of last60Signals) {
+      const reason = signal.reason.toLowerCase();
+      const regime = reason.includes("uncertain")
+        ? "uncertain"
+        : reason.includes("volatile")
+          ? "volatile"
+          : reason.includes("ranging")
+            ? "ranging"
+            : reason.includes("trending")
+              ? "trending"
+              : "unknown";
+      regimeCounts.set(regime, (regimeCounts.get(regime) ?? 0) + 1);
+    }
+    const dominantRegime =
+      Array.from(regimeCounts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0] ??
+      "unknown";
+    const lastSignalAt =
+      userSignals.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())[0]?.timestamp ??
+      null;
+    const lastExecutedAt =
+      userSignals
+        .filter((signal) => signal.status === "executed")
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())[0]?.timestamp ?? null;
+
+    const last5min = buildWindow(last5Signals);
+    const last60min = buildWindow(last60Signals);
+    return {
+      last5min,
+      last60min,
+      today: buildWindow(todaySignals),
+      topBlockers: Array.from(blockerCounts.entries())
+        .map(([reason, count]) => ({ reason, count }))
+        .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason))
+        .slice(0, 5),
+      signalsPerMinute: Math.round(last5min.total / 5),
+      lastSignalAt,
+      lastExecutedAt,
+      dominantRegime,
+      uncertainRegimePct: last60min.total > 0 ? (regimeCounts.get("uncertain") ?? 0) / last60min.total : 0,
+    };
+  }
+
+  async getRecentCandidateSymbols(userId = 1, minutesBack: number): Promise<string[]> {
+    const cutoffMs = Date.now() - Math.max(1, minutesBack) * 60_000;
+    const buckets = new Map<string, number>();
+    for (const signal of Array.from(this.signals.values())) {
+      const signalMs = new Date(signal.timestamp).getTime();
+      if (signal.userId !== userId || signal.status !== "candidate" || signalMs < cutoffMs) continue;
+      const symbol = (signal.baseSymbol?.trim() || signal.symbol.trim()).toUpperCase();
+      const current = buckets.get(symbol) ?? 0;
+      buckets.set(symbol, Math.max(current, signalMs));
+    }
+    return Array.from(buckets.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([symbol]) => symbol);
   }
 
   async getSignalLearningStats(userId = 1): Promise<{

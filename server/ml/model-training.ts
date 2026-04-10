@@ -1,5 +1,6 @@
 import type { MlModelRow, Trade } from "@shared/schema";
 import { storage } from "../storage";
+import type { MlReadinessStats } from "../storage-types";
 import * as alpaca from "../alpaca-client";
 import {
   buildPriceDataFromHistoricalBars,
@@ -67,6 +68,15 @@ export interface MlFeatureQualitySummary {
   }>;
 }
 
+export interface SignalLabelQualitySummary {
+  totalResolved: number;
+  clearLabelRate: number;
+  neutralRate: number;
+  neutralBand: number;
+  labelHorizon: number;
+  recommendation: "label_rate_too_low" | "healthy" | "overtrained";
+}
+
 export interface MlTrainingSummary {
   model: string;
   generatedAt: string;
@@ -84,6 +94,7 @@ export interface MlTrainingSummary {
   featureInsights: MlFeatureInsight[];
   readiness: MlReadinessSummary;
   featureQuality: MlFeatureQualitySummary;
+  signalLabelQuality: SignalLabelQualitySummary;
 }
 
 export interface MlCalibrationReportBucket {
@@ -304,6 +315,10 @@ const CALIBRATION_REPORT_BUCKETS = [
 export function summarizeHistoricalMlPerformance(
   trades: Trade[],
   generatedAt = new Date().toISOString(),
+  options?: {
+    readinessStats?: MlReadinessStats;
+    signalLabelQuality?: SignalLabelQualitySummary;
+  },
 ): MlTrainingSummary {
   const closedTrades = trades.filter((trade) => trade.status === "closed");
   const telemetryTrades = closedTrades.filter(
@@ -354,8 +369,18 @@ export function summarizeHistoricalMlPerformance(
     }),
     strategyBreakdown: summarizeByStrategy(telemetryTrades),
     featureInsights: summarizeFeatureInsights(featureTrades),
-    readiness: summarizeReadiness(closedTrades, featureTrades, generatedAt),
+    readiness: summarizeReadiness(closedTrades, featureTrades, generatedAt, options?.readinessStats),
     featureQuality: summarizeFeatureQuality(featureTrades),
+    signalLabelQuality:
+      options?.signalLabelQuality ??
+      buildSignalLabelQualitySummary({
+        totalResolved: 0,
+        correctSignals: 0,
+        incorrectSignals: 0,
+        neutralSignals: 0,
+        neutralBand: 0.001,
+        labelHorizon: 15,
+      }),
   };
 }
 
@@ -624,9 +649,11 @@ function summarizeReadiness(
   closedTrades: Trade[],
   featureTrades: ParsedFeatureTrade[],
   generatedAt: string,
+  readinessStats?: MlReadinessStats,
 ): MlReadinessSummary {
-  const collectedTrades = featureTrades.length;
-  const explorationTrades = closedTrades.filter((trade) => trade.explorationTrade).length;
+  const collectedTrades = readinessStats?.totalFeatureRich ?? featureTrades.length;
+  const explorationTrades =
+    readinessStats?.totalExploration ?? closedTrades.filter((trade) => trade.explorationTrade).length;
   const remainingTrades = Math.max(0, ML_READY_TRADE_TARGET - collectedTrades);
   const recentTradeRatePerDay = computeRecentTradeRate(closedTrades, generatedAt);
   return {
@@ -636,9 +663,9 @@ function summarizeReadiness(
     remainingTrades,
     progressRatio: ML_READY_TRADE_TARGET > 0 ? collectedTrades / ML_READY_TRADE_TARGET : 0,
     status: collectedTrades >= ML_READY_TRADE_TARGET ? "ready_to_train" : "not_ready",
-    featureTradeWinRate: averageOf(
-      featureTrades.map((entry) => (isWinningTrade(entry.trade) ? 1 : 0)),
-    ),
+    featureTradeWinRate:
+      readinessStats?.winRateOnFeatureRich ??
+      averageOf(featureTrades.map((entry) => (isWinningTrade(entry.trade) ? 1 : 0))),
     recentTradeRatePerDay,
     estimatedDaysToTarget:
       remainingTrades === 0
@@ -646,6 +673,33 @@ function summarizeReadiness(
         : recentTradeRatePerDay && recentTradeRatePerDay > 0
           ? round(remainingTrades / recentTradeRatePerDay, 1)
           : null,
+  };
+}
+
+export function buildSignalLabelQualitySummary(params: {
+  totalResolved: number;
+  correctSignals: number;
+  incorrectSignals: number;
+  neutralSignals: number;
+  neutralBand: number;
+  labelHorizon: number;
+}): SignalLabelQualitySummary {
+  const clearSignals = params.correctSignals + params.incorrectSignals;
+  const clearLabelRate = params.totalResolved > 0 ? clearSignals / params.totalResolved : 0;
+  const neutralRate = params.totalResolved > 0 ? params.neutralSignals / params.totalResolved : 0;
+  const recommendation =
+    clearLabelRate < 0.1
+      ? "label_rate_too_low"
+      : clearLabelRate > 0.75
+        ? "overtrained"
+        : "healthy";
+  return {
+    totalResolved: params.totalResolved,
+    clearLabelRate: round(clearLabelRate, 4),
+    neutralRate: round(neutralRate, 4),
+    neutralBand: params.neutralBand,
+    labelHorizon: params.labelHorizon,
+    recommendation,
   };
 }
 

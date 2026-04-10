@@ -58,8 +58,8 @@ import type {
   ReconciliationLogRow,
   InsertReconciliationLog,
 } from "@shared/schema";
-import type { IStorage } from "./storage-types";
-import { torontoDateKeyFromIso } from "@shared/toronto-time";
+import type { IStorage, MlReadinessStats, SignalHealth, SignalHealthWindow } from "./storage-types";
+import { torontoDateKeyFromIso, torontoDayUtcRange } from "@shared/toronto-time";
 
 const DEFAULT_WEIGHTS = {
   momentum: 0.25,
@@ -91,6 +91,7 @@ export class DbStorage implements IStorage {
   async init(): Promise<void> {
     if (!this.initPromise) {
       this.initPromise = Promise.resolve().then(() => {
+        this.ensurePerformanceIndexes();
         this.seedIfEmpty();
       });
     }
@@ -184,6 +185,78 @@ export class DbStorage implements IStorage {
 
   private userEq<TColumn>(column: TColumn, userId?: number) {
     return userId == null ? undefined : eq(column as never, userId as never);
+  }
+
+  private ensurePerformanceIndexes(): void {
+    this.sqlite.exec(`
+      CREATE INDEX IF NOT EXISTS idx_trades_user_status_timestamp
+        ON trades(user_id, status, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_signals_user_timestamp
+        ON signals(user_id, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_signals_user_status_timestamp
+        ON signals(user_id, status, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_shadow_evaluations_user_entry
+        ON shadow_evaluations(user_id, entry_time DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_shadow_evaluations_user_resolved
+        ON shadow_evaluations(user_id, resolved_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_equity_curve_user_id
+        ON equity_curve(user_id, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_reconciliation_log_user_checked
+        ON reconciliation_log(user_id, checked_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_news_sentiment_user_symbol_timestamp
+        ON news_sentiment(user_id, symbol, timestamp DESC);
+    `);
+  }
+
+  private getSignalWindowCounts(
+    userId: number,
+    params: { sinceIso?: string; startIso?: string; endIso?: string },
+  ): SignalHealthWindow {
+    const conditions = [`user_id = @userId`];
+    if (params.sinceIso) conditions.push(`timestamp >= @sinceIso`);
+    if (params.startIso) conditions.push(`timestamp >= @startIso`);
+    if (params.endIso) conditions.push(`timestamp < @endIso`);
+    const whereClause = conditions.join(" and ");
+    const row = this.sqlite
+      .prepare(
+        `
+        select
+          count(*) as total,
+          sum(case when status = 'filtered' then 1 else 0 end) as filtered,
+          sum(case when status = 'execution_blocked' then 1 else 0 end) as execution_blocked,
+          sum(case when status = 'candidate' then 1 else 0 end) as candidates,
+          sum(case when status = 'executed' then 1 else 0 end) as executed
+        from signals
+        where ${whereClause}
+        `,
+      )
+      .get({
+        userId,
+        sinceIso: params.sinceIso,
+        startIso: params.startIso,
+        endIso: params.endIso,
+      }) as
+      | {
+          total?: number;
+          filtered?: number;
+          execution_blocked?: number;
+          candidates?: number;
+          executed?: number;
+        }
+      | undefined;
+    const total = Number(row?.total ?? 0);
+    const filtered = Number(row?.filtered ?? 0);
+    const executionBlocked = Number(row?.execution_blocked ?? 0);
+    const candidates = Number(row?.candidates ?? 0);
+    const executed = Number(row?.executed ?? 0);
+    return {
+      total,
+      filtered,
+      executionBlocked,
+      candidates,
+      executed,
+      filterRate: total > 0 ? filtered / total : 0,
+    };
   }
 
   async getUserById(userId: number): Promise<UserRow | undefined> {
@@ -309,8 +382,21 @@ export class DbStorage implements IStorage {
 
   async getTradesForTorontoDay(dayYmd: string, userId?: number): Promise<Trade[]> {
     await this.init();
-    const batch = await this.getTrades(userId);
-    return batch.filter((t) => torontoDateKeyFromIso(t.timestamp) === dayYmd);
+    const { startIso, endIso } = torontoDayUtcRange(dayYmd);
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(trades)
+        .where(sql`${trades.userId} = ${userId} and ${trades.timestamp} >= ${startIso} and ${trades.timestamp} < ${endIso}`)
+        .orderBy(desc(trades.timestamp))
+        .all();
+    }
+    return this.db
+      .select()
+      .from(trades)
+      .where(sql`${trades.timestamp} >= ${startIso} and ${trades.timestamp} < ${endIso}`)
+      .orderBy(desc(trades.timestamp))
+      .all();
   }
 
   async getOpenTrades(userId?: number): Promise<Trade[]> {
@@ -347,6 +433,68 @@ export class DbStorage implements IStorage {
       .where(eq(trades.status, "closed"))
       .orderBy(desc(trades.timestamp))
       .all();
+  }
+
+  async getRecentClosedTrades(limit = 500, userId?: number): Promise<Trade[]> {
+    await this.init();
+    const safeLimit = Math.max(1, limit);
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(trades)
+        .where(sql`${trades.userId} = ${userId} and ${trades.status} = 'closed'`)
+        .orderBy(desc(trades.timestamp))
+        .limit(safeLimit)
+        .all();
+    }
+    return this.db
+      .select()
+      .from(trades)
+      .where(eq(trades.status, "closed"))
+      .orderBy(desc(trades.timestamp))
+      .limit(safeLimit)
+      .all();
+  }
+
+  async getMLReadinessStats(userId = 1): Promise<MlReadinessStats> {
+    await this.init();
+    const row = this.sqlite
+      .prepare(
+        `
+        select
+          count(*) as totalClosed,
+          sum(case when ml_features_json is not null and trim(ml_features_json) <> '' then 1 else 0 end) as totalFeatureRich,
+          sum(case when exploration_trade = 1 then 1 else 0 end) as totalExploration,
+          avg(
+            case
+              when ml_features_json is not null and trim(ml_features_json) <> ''
+                then case when pnl > 0 then 1.0 else 0.0 end
+              else null
+            end
+          ) as winRateOnFeatureRich,
+          sum(case when ml_probability is not null and ml_model is not null then 1 else 0 end) as tradesWithMLMetadata
+        from trades
+        where user_id = @userId and status = 'closed'
+        `,
+      )
+      .get({ userId }) as
+      | {
+          totalClosed?: number;
+          totalFeatureRich?: number;
+          totalExploration?: number;
+          winRateOnFeatureRich?: number | null;
+          tradesWithMLMetadata?: number;
+        }
+      | undefined;
+
+    return {
+      totalClosed: Number(row?.totalClosed ?? 0),
+      totalFeatureRich: Number(row?.totalFeatureRich ?? 0),
+      totalExploration: Number(row?.totalExploration ?? 0),
+      winRateOnFeatureRich:
+        row?.winRateOnFeatureRich == null ? null : Number(row.winRateOnFeatureRich),
+      tradesWithMLMetadata: Number(row?.tradesWithMLMetadata ?? 0),
+    };
   }
 
   async createTrade(t: InsertTrade, userId = 1): Promise<Trade> {
@@ -452,25 +600,38 @@ export class DbStorage implements IStorage {
         .select()
         .from(signals)
         .where(eq(signals.userId, userId))
-        .orderBy(desc(signals.timestamp))
+        .orderBy(desc(signals.id))
         .limit(limit)
         .all();
     }
     return this.db
       .select()
       .from(signals)
-      .orderBy(desc(signals.timestamp))
+      .orderBy(desc(signals.id))
       .limit(limit)
       .all();
   }
 
   async getSignalsForTorontoDay(dayYmd: string, limit = 500, userId?: number): Promise<Signal[]> {
     await this.init();
-    const batchLimit = Math.max(12000, limit);
-    const batch = await this.getSignals(batchLimit, userId);
-    return batch
-      .filter((s) => torontoDateKeyFromIso(s.timestamp) === dayYmd)
-      .slice(0, limit);
+    const { startIso, endIso } = torontoDayUtcRange(dayYmd);
+    const safeLimit = Math.max(1, limit);
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(signals)
+        .where(sql`${signals.userId} = ${userId} and ${signals.timestamp} >= ${startIso} and ${signals.timestamp} < ${endIso}`)
+        .orderBy(desc(signals.id))
+        .limit(safeLimit)
+        .all();
+    }
+    return this.db
+      .select()
+      .from(signals)
+      .where(sql`${signals.timestamp} >= ${startIso} and ${signals.timestamp} < ${endIso}`)
+      .orderBy(desc(signals.id))
+      .limit(safeLimit)
+      .all();
   }
 
   async getSignalById(id: number, userId = 1): Promise<Signal | undefined> {
@@ -557,6 +718,134 @@ export class DbStorage implements IStorage {
       .orderBy(desc(signals.outcomeResolvedAt), desc(signals.id))
       .limit(limit)
       .all();
+  }
+
+  async getSignalHealth(userId = 1): Promise<SignalHealth> {
+    await this.init();
+    const now = new Date();
+    const last5Iso = new Date(now.getTime() - 5 * 60_000).toISOString();
+    const last60Iso = new Date(now.getTime() - 60 * 60_000).toISOString();
+    const todayRange = torontoDayUtcRange(torontoDateKeyFromIso(now.toISOString()));
+    const last5min = this.getSignalWindowCounts(userId, { sinceIso: last5Iso });
+    const last60min = this.getSignalWindowCounts(userId, { sinceIso: last60Iso });
+    const today = this.getSignalWindowCounts(userId, {
+      startIso: todayRange.startIso,
+      endIso: todayRange.endIso,
+    });
+
+    const timestampsRow = this.sqlite
+      .prepare(
+        `
+        select
+          max(timestamp) as lastSignalAt,
+          max(case when status = 'executed' then timestamp else null end) as lastExecutedAt
+        from signals
+        where user_id = @userId
+        `,
+      )
+      .get({ userId }) as
+      | {
+          lastSignalAt?: string | null;
+          lastExecutedAt?: string | null;
+        }
+      | undefined;
+
+    const topBlockers = (
+      this.sqlite
+        .prepare(
+          `
+          select
+            case
+              when lower(reason) like '%ml confidence too low%' then 'ML confidence too low'
+              when lower(reason) like '%options entries paused while regime confidence is low%' then 'Options entries paused while regime confidence is low'
+              when lower(reason) like '%mean reversion blocked in uncertain regime%' then 'Mean reversion blocked in uncertain regime'
+              when lower(reason) like '%effective confidence%' and lower(reason) like '%gate%' then 'Effective confidence below execution gate'
+              when lower(reason) like '%entry guard active%' then 'Entry guard active'
+              when lower(reason) like '%bearish crypto not executable on alpaca paper%' then 'Bearish crypto not executable on Alpaca paper'
+              else trim(replace(replace(reason, 'FILTERED: ', ''), 'EXECUTION BLOCKED: ', ''))
+            end as normalized_reason,
+            count(*) as count
+          from signals
+          where user_id = @userId
+            and timestamp >= @startIso
+            and timestamp < @endIso
+            and status in ('filtered', 'execution_blocked')
+          group by normalized_reason
+          order by count desc, normalized_reason asc
+          limit 5
+          `,
+        )
+        .all({
+          userId,
+          startIso: todayRange.startIso,
+          endIso: todayRange.endIso,
+        }) as Array<{ normalized_reason: string; count: number }>
+    ).map((row) => ({
+      reason: row.normalized_reason,
+      count: Number(row.count ?? 0),
+    }));
+
+    const regimeRows = this.sqlite
+      .prepare(
+        `
+        select
+          case
+            when lower(reason) like '%uncertain%' then 'uncertain'
+            when lower(reason) like '%volatile%' then 'volatile'
+            when lower(reason) like '%ranging%' then 'ranging'
+            when lower(reason) like '%trending%' then 'trending'
+            else 'unknown'
+          end as regime,
+          count(*) as count
+        from signals
+        where user_id = @userId
+          and timestamp >= @sinceIso
+        group by regime
+        order by count desc, regime asc
+        `,
+      )
+      .all({ userId, sinceIso: last60Iso }) as Array<{ regime: string; count: number }>;
+
+    const dominantRegime = regimeRows[0]?.regime ?? "unknown";
+    const uncertainRow = regimeRows.find((row) => row.regime === "uncertain");
+    const uncertainRegimePct =
+      last60min.total > 0 ? Number(uncertainRow?.count ?? 0) / last60min.total : 0;
+
+    return {
+      last5min,
+      last60min,
+      today,
+      topBlockers,
+      signalsPerMinute: Math.round(last5min.total / 5),
+      lastSignalAt: timestampsRow?.lastSignalAt ?? null,
+      lastExecutedAt: timestampsRow?.lastExecutedAt ?? null,
+      dominantRegime,
+      uncertainRegimePct,
+    };
+  }
+
+  async getRecentCandidateSymbols(userId = 1, minutesBack: number): Promise<string[]> {
+    await this.init();
+    const minutes = Math.max(1, Math.min(24 * 60, Math.floor(minutesBack)));
+    const sinceIso = new Date(Date.now() - minutes * 60_000).toISOString();
+    const rows = this.sqlite
+      .prepare(
+        `
+        select
+          upper(coalesce(nullif(base_symbol, ''), symbol)) as candidate_symbol,
+          max(timestamp) as latest_timestamp
+        from signals
+        where user_id = @userId
+          and status = 'candidate'
+          and timestamp >= @sinceIso
+        group by candidate_symbol
+        order by latest_timestamp desc
+        `,
+      )
+      .all({ userId, sinceIso }) as Array<{ candidate_symbol: string | null }>;
+    return rows
+      .map((row) => row.candidate_symbol?.trim())
+      .filter((symbol): symbol is string => Boolean(symbol));
   }
 
   async getSignalLearningStats(userId = 1): Promise<{
@@ -937,7 +1226,7 @@ export class DbStorage implements IStorage {
       .select()
       .from(shadowEvaluations)
       .where(eq(shadowEvaluations.userId, userId))
-      .orderBy(desc(shadowEvaluations.entryTime), desc(shadowEvaluations.id))
+      .orderBy(desc(shadowEvaluations.id))
       .limit(limit)
       .all();
   }
@@ -948,7 +1237,7 @@ export class DbStorage implements IStorage {
       .select()
       .from(shadowEvaluations)
       .where(sql`${shadowEvaluations.userId} = ${userId} and ${shadowEvaluations.tradeId} is not null and ${shadowEvaluations.outcome} is not null and ${shadowEvaluations.resolvedAt} is not null`)
-      .orderBy(desc(shadowEvaluations.resolvedAt), desc(shadowEvaluations.id))
+      .orderBy(desc(shadowEvaluations.id))
       .limit(limit)
       .all();
   }

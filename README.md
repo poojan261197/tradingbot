@@ -94,6 +94,8 @@ Recent signal-quality and observability additions:
 - daily reports now flag sessions where reconciliation divergence may make P&L less reliable
 - sentiment scoring now prefers Claude with a silent keyword fallback
 - earnings-risk blocking and relative-strength filtering are now part of the live pre-trade flow
+- signal replay analytics can now label historical signals and train a separate opportunity model
+- the opportunity model is shadow-scored on live signals, but it does not control entries yet
 
 Environment variables still matter because they provide:
 - global defaults for users who have no saved override
@@ -180,6 +182,10 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | `RS_LAGGARD_THRESHOLD_PENALTY` | Raise effective-confidence gate for laggards |
 | `ML_TRAINING_TARGET_TRADES` | Feature-rich trades needed before ML is train-ready |
 | `ML_LOGISTIC_EPOCHS` / `ML_LOGISTIC_LEARNING_RATE` / `ML_LOGISTIC_L2_PENALTY` | Logistic training knobs |
+| `SIGNAL_OUTCOME_NEUTRAL_BAND_PCT` | Neutral band used when labeling signal outcomes |
+| `SIGNAL_OUTCOME_BATCH_LIMIT` | Max signals to label in one backfill pass |
+| `SIGNAL_MODEL_MIN_SAMPLES` | Minimum clear labeled signals before opportunity-model training |
+| `SIGNAL_MODEL_EPOCHS` / `SIGNAL_MODEL_LEARNING_RATE` / `SIGNAL_MODEL_L2_PENALTY` | Signal opportunity model training knobs |
 | `WEIGHT_REDUCE_THRESHOLD` / `WEIGHT_BOOST_THRESHOLD` | Weight recommendation thresholds |
 | `WEIGHT_MIN_SAMPLE` / `WEIGHT_AUTO_SAMPLE` / `WEIGHT_ADJUSTMENT_STEP` | Recommendation sample gates and adjustment size |
 
@@ -217,6 +223,8 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 - Reconciliation health logging, `/api/health`, and dashboard sync visibility
 - Deferred liquidation sweep at next market open for after-hours option flatten cases
 - ML telemetry, feature snapshots, heuristic + logistic models, and shadow mode
+- Signal replay learning pipeline with per-signal feature snapshots, shadow snapshots, and forward outcome labels
+- Separate signal-opportunity model trained from labeled signals, shadow-scored in live runtime only
 - Uncertain-regime live safeguards: heuristic fallback, exploration sampling, momentum override, and strength-aware options pause
 - Startup recovery and broker-position reattachment for recovered bot positions
 - Stale close protection so ghost dashboard positions do not keep generating bogus exits
@@ -258,6 +266,11 @@ trading-agent/
 | GET | `/api/signals` | Signal log for a Toronto calendar day |
 | GET | `/api/sentiment` | Batch sentiment snapshot |
 | GET | `/api/sentiment/:symbol` | Sentiment history for one symbol |
+| GET | `/api/analytics/signal-learning/summary` | Signal-label coverage and latest opportunity-model summary |
+| GET | `/api/analytics/signal-replay` | Paged replay list of labeled signals |
+| GET | `/api/analytics/signal-replay/:id` | Single signal replay detail with chart and outcome ladder |
+| POST | `/api/admin/ml/backfill-signal-outcomes` | Label pending historical signals |
+| POST | `/api/admin/ml/train-signal-model` | Train the signal opportunity model |
 | GET | `/api/health` | Per-user engine health and latest reconciliation summary |
 | GET | `/api/reconciliation/history` | Recent reconciliation history for the signed-in user |
 | GET | `/api/circuit-breaker` | Current circuit breaker status |

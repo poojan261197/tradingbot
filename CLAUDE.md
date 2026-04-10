@@ -11,7 +11,7 @@ Primary product direction:
 ## Current Architecture
 
 ### Backend
-- Express 5 + TypeScript
+- Express 5 + TypeScript  
 - Drizzle ORM + better-sqlite3
 - SQLite persistence
 - Alpaca REST + WebSocket integration
@@ -44,18 +44,6 @@ Important runtime note:
 - live trading now runs concurrently through one worker process per active user
 - major trading/runtime tuning is loaded per user before that worker boots the engine
 - this is meant for a small controlled deployment, not a large horizontally scaled SaaS architecture
-
-## Phase Status
-
-**Signal Quality (Complete)**
-- LLM sentiment scoring via Claude Haiku with keyword fallback ✓
-- Earnings calendar blocking via Finnhub ✓
-- Relative strength pre-filter vs SPY ✓
-
-**Observability (Complete)**
-- Reconciliation health indicator on dashboard ✓
-- `/api/health` endpoint ✓
-- Daily report reconciliation reliability flag ✓
 
 ## Key Files
 
@@ -163,51 +151,6 @@ Notes:
 - tuning is still env-backed at the worker-process boundary, so some infra-style settings remain process/global rather than user-specific
 - this runtime is appropriate for a small controlled deployment on a single host, not for large-scale or HA multi-tenant operations
 
-## Recent Additions (April 6, 2026)
-
-### Reconciliation Visibility
-- `reconciliation_log` table persists every sync pass result per user
-- `GET /api/health` returns per-user engine status + last reconciliation summary
-- `GET /api/reconciliation/history` returns recent sync history
-- Dashboard top-nav shows a live sync pill (CLEAN / DIVERGED / ERROR / UNKNOWN)
-  with a popover showing broker vs DB position counts and diverged symbols
-- Daily report now includes `reconciliationSummary` with a P&L reliability warning
-  if divergence was detected during the session
-
-### LLM Sentiment Scoring
-- `server/sentiment/sentiment-scorer.ts` now prefers Claude (claude-haiku) over
-  keyword scoring
-- Falls back to keyword scorer silently if API key missing, rate limit hit, or
-  Claude call fails - never blocks trade evaluation
-- New fields persisted to `news_sentiment`: direction, reasoning, catalysts,
-  timeHorizon, modelUsed
-- Dashboard shows direction label, reasoning, and model badge on sentiment rows
-- Rate limit: `CLAUDE_SENTIMENT_RPM=30` (configurable)
-- Per-symbol cache: skips Claude call if same symbol scored within 10 minutes
-  with same article count
-
-### Earnings Guard
-- `server/sentiment/earnings-guard.ts` blocks entries within N hours of earnings
-- Uses Finnhub earnings calendar endpoint, cached 6 hours per symbol
-- Controlled by `EARNINGS_GUARD_ENABLED` and `EARNINGS_GUARD_HOURS`
-- Logged as: `[EARNINGS GUARD] {symbol} blocked - earnings {date}`
-
-### Relative Strength Pre-filter
-- `server/market/relative-strength.ts` ranks watchlist symbols vs SPY intraday
-- Refreshes every 5 minutes during market hours
-- Leaders (top 20%): confidence threshold lowered by `RS_LEADER_THRESHOLD_BONUS`
-- Laggards (bottom 20%): confidence threshold raised by `RS_LAGGARD_THRESHOLD_PENALTY`
-- Signal rows show LEADER / NEUTRAL / LAGGARD badge in dashboard
-
-### New .env.example keys added
-- `ANTHROPIC_API_KEY`
-- `CLAUDE_SENTIMENT_RPM`
-- `EARNINGS_GUARD_ENABLED`
-- `EARNINGS_GUARD_HOURS`
-- `RS_FILTER_ENABLED`
-- `RS_LEADER_THRESHOLD_BONUS`
-- `RS_LAGGARD_THRESHOLD_PENALTY`
-
 ## Analytics Page
 - Route: `/analytics`
 - Uses:
@@ -222,6 +165,43 @@ Notes:
   - more inspection-oriented trade log
   - recovered/external/bot-tracked source labeling on positions
   - daily-report style review tooling layered on top of per-user analytics data
+
+## Observability Pass (April 9, 2026)
+
+### ML Readiness Fix
+- dashboard ML readiness now uses direct DB aggregate counts via `getMLReadinessStats()`
+  instead of the recent-500 trade slice
+- true count: 939 feature-rich trades as of April 9, 2026
+
+### Signal Health Widget
+- `GET /api/signals/health` returns aggregate counts for last 5 min / 60 min / today
+- no row fetching; this is built from aggregate count queries for performance
+- Dashboard Signals tab now shows a live Signal Health widget polling every 15 seconds
+- widget shows signals/min, filter rate, top blockers, last signal timestamp, and flow state
+
+### Signal Label Quality
+- `GET /api/ml/signal-label-stats` surfaces clear vs neutral label distribution
+- neutral band and label horizon are now per-user tunables in `server/tuning-config.ts`
+- label quality is surfaced in the ML Readiness section of the dashboard
+- added a 5-minute fallback horizon: if the 15-minute outcome is neutral, check 5-minute
+- current live user tuning after this pass is `signalNeutralBand=0.001` and `signalLabelHorizonMinutes=15`
+- current clear-label rate is still low, so signal labeling remains a live improvement area
+
+### Finnhub 429 Reduction
+- sentiment TTL increased to 20 minutes
+- refresh now batches 5 symbols with 2s delay between batches
+- sentiment refresh prioritizes symbols with recent candidate signals plus stale entries
+- new env knobs:
+  - `SENTIMENT_TTL_MINUTES`
+  - `SENTIMENT_BATCH_SIZE`
+  - `SENTIMENT_BATCH_DELAY_MS`
+
+### New .env.example Keys
+- `SIGNAL_NEUTRAL_BAND`
+- `SIGNAL_LABEL_HORIZON_MINUTES`
+- `SENTIMENT_TTL_MINUTES`
+- `SENTIMENT_BATCH_SIZE`
+- `SENTIMENT_BATCH_DELAY_MS`
 
 ## Testing Commands
 

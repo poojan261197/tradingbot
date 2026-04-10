@@ -17,6 +17,41 @@ export function torontoTodayYmd(): string {
   return torontoCalendarYmd(new Date());
 }
 
+function torontoOffsetMinutesForApproximateUtc(date: Date): number {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: DISPLAY_TIMEZONE,
+    timeZoneName: "shortOffset",
+    hour: "2-digit",
+  });
+  const offsetLabel =
+    formatter.formatToParts(date).find((part) => part.type === "timeZoneName")?.value ?? "GMT-5";
+  const match = offsetLabel.match(/^GMT([+-])(\d{1,2})(?::?(\d{2}))?$/i);
+  if (!match) return -5 * 60;
+  const sign = match[1] === "-" ? -1 : 1;
+  const hours = parseInt(match[2] ?? "0", 10);
+  const minutes = parseInt(match[3] ?? "0", 10);
+  return sign * (hours * 60 + minutes);
+}
+
+function torontoMidnightUtc(dayYmd: string): Date {
+  const [year, month, day] = dayYmd.split("-").map((part) => parseInt(part, 10));
+  const approximateUtc = new Date(Date.UTC(year, month - 1, day, 5, 0, 0));
+  const offsetMinutes = torontoOffsetMinutesForApproximateUtc(approximateUtc);
+  return new Date(Date.UTC(year, month - 1, day, 0, 0, 0) - offsetMinutes * 60_000);
+}
+
+export function torontoDayUtcRange(dayYmd: string): { startIso: string; endIso: string } {
+  const start = torontoMidnightUtc(dayYmd);
+  const [year, month, day] = dayYmd.split("-").map((part) => parseInt(part, 10));
+  const nextLocalMidnight = new Date(Date.UTC(year, month - 1, day + 1, 5, 0, 0));
+  const nextDayYmd = torontoCalendarYmd(nextLocalMidnight);
+  const end = torontoMidnightUtc(nextDayYmd);
+  return {
+    startIso: start.toISOString(),
+    endIso: end.toISOString(),
+  };
+}
+
 /**
  * Map an ISO timestamp to YYYY-MM-DD in Toronto (for day-bucketing signals/trades).
  */
