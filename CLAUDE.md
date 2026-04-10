@@ -203,6 +203,35 @@ Notes:
 - `SENTIMENT_BATCH_SIZE`
 - `SENTIMENT_BATCH_DELAY_MS`
 
+## Dashboard Performance + Market Status Fixes (April 10, 2026)
+
+### Market Status Source of Truth
+- the dashboard top-bar market badge now reads from `GET /api/health`, not the heavier
+  `/api/dashboard` payload
+- `/api/health` now returns `marketStatus`, `isMarketOpen`, `nextOpen`, and `nextClose`
+- if the market-clock lookup is missing or stale, the UI now shows `unknown` instead of
+  falsely showing `closed`
+
+### Dashboard Performance Hardening
+- SQLite performance indexes are now created automatically at startup for:
+  - trades
+  - signals
+  - shadow evaluations
+  - equity curve
+  - reconciliation log
+  - news sentiment
+- dashboard cache TTL increased to 60 seconds
+- dashboard payload trimmed to lighter recent slices:
+  - 500 recent signals
+  - 250 recent shadow evaluations
+  - 150 resolved shadow evaluations
+- frontend polling eased:
+  - `/api/dashboard` every 30 seconds
+  - `/api/trades` every 30 seconds
+  - `/api/health` every 15 seconds
+- post-restart live verification showed dashboard latency improving from the old
+  9-12 second range to about 2.6 seconds on a warm authenticated fetch
+
 ## Testing Commands
 
 ```bash

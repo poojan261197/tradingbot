@@ -91,6 +91,14 @@ The Admin tuning UI now also supports a per-user **daily trade floor**:
 Recent signal-quality and observability additions:
 - reconciliation health is now persisted per user and surfaced through `/api/health`
 - the dashboard top bar now shows a live sync pill with broker-vs-DB reconciliation status
+- the market-open badge now uses `/api/health` as its source of truth instead of the
+  heavier dashboard payload
+- dashboard ML readiness now uses direct DB aggregate counts instead of the recent-500
+  trade slice
+- the Signals tab now includes a live Signal Health widget built from aggregate counts
+  over the last 5 minutes, 60 minutes, and the current Toronto day
+- dashboard and analytics reads are now backed by lighter payload slices plus automatic
+  SQLite indexes created at startup for the heaviest query paths
 - daily reports now flag sessions where reconciliation divergence may make P&L less reliable
 - sentiment scoring now prefers Claude with a silent keyword fallback
 - earnings-risk blocking and relative-strength filtering are now part of the live pre-trade flow
@@ -159,7 +167,7 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | `CIRCUIT_BREAKER_DAILY_LOSS_PCT` | Daily drawdown trip threshold |
 | `CIRCUIT_BREAKER_CONSECUTIVE_LOSSES` | Consecutive-loss trip threshold |
 | `CIRCUIT_BREAKER_COOLDOWN_MINUTES` | Auto-resume cooldown |
-| `BREAKER_RESET_COOLDOWN_MINUTES` | Entry cooldown after a manual breaker reset |
+| `BREAKER_RESET_COOLDOWN_MINUTES` | Legacy/manual-reset knob; runtime now defaults this to `0` so reset resumes immediately |
 | `STARTUP_WARMUP_SECONDS` | Startup safe-mode delay before new entries |
 | `RESTART_ENTRY_BLOCK_MINUTES` | Extra restart entry block window |
 | `ML_PREDICTION_THRESHOLD` | Minimum ML probability to allow a trade |
@@ -182,12 +190,19 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | `RS_LAGGARD_THRESHOLD_PENALTY` | Raise effective-confidence gate for laggards |
 | `ML_TRAINING_TARGET_TRADES` | Feature-rich trades needed before ML is train-ready |
 | `ML_LOGISTIC_EPOCHS` / `ML_LOGISTIC_LEARNING_RATE` / `ML_LOGISTIC_L2_PENALTY` | Logistic training knobs |
-| `SIGNAL_OUTCOME_NEUTRAL_BAND_PCT` | Neutral band used when labeling signal outcomes |
+| `SIGNAL_NEUTRAL_BAND` | Neutral band used when labeling signal outcomes |
+| `SIGNAL_LABEL_HORIZON_MINUTES` | Primary signal-label horizon before the 5-minute fallback check |
 | `SIGNAL_OUTCOME_BATCH_LIMIT` | Max signals to label in one backfill pass |
 | `SIGNAL_MODEL_MIN_SAMPLES` | Minimum clear labeled signals before opportunity-model training |
 | `SIGNAL_MODEL_EPOCHS` / `SIGNAL_MODEL_LEARNING_RATE` / `SIGNAL_MODEL_L2_PENALTY` | Signal opportunity model training knobs |
+| `SENTIMENT_TTL_MINUTES` | Cached sentiment lifetime before a symbol is considered stale |
+| `SENTIMENT_BATCH_SIZE` | Number of symbols to refresh per Finnhub sentiment batch |
+| `SENTIMENT_BATCH_DELAY_MS` | Delay between Finnhub sentiment refresh batches |
 | `WEIGHT_REDUCE_THRESHOLD` / `WEIGHT_BOOST_THRESHOLD` | Weight recommendation thresholds |
 | `WEIGHT_MIN_SAMPLE` / `WEIGHT_AUTO_SAMPLE` / `WEIGHT_ADJUSTMENT_STEP` | Recommendation sample gates and adjustment size |
+
+Legacy env name still supported for signal labeling:
+- `SIGNAL_OUTCOME_NEUTRAL_BAND_PCT`
 
 ---
 
@@ -264,8 +279,10 @@ trading-agent/
 | GET | `/api/dashboard` | Aggregated dashboard payload |
 | GET | `/api/trades` | Bot trades |
 | GET | `/api/signals` | Signal log for a Toronto calendar day |
+| GET | `/api/signals/health` | Aggregate signal flow, blocker, and recency metrics |
 | GET | `/api/sentiment` | Batch sentiment snapshot |
 | GET | `/api/sentiment/:symbol` | Sentiment history for one symbol |
+| GET | `/api/ml/signal-label-stats` | Clear-vs-neutral signal label distribution and recommendation |
 | GET | `/api/analytics/signal-learning/summary` | Signal-label coverage and latest opportunity-model summary |
 | GET | `/api/analytics/signal-replay` | Paged replay list of labeled signals |
 | GET | `/api/analytics/signal-replay/:id` | Single signal replay detail with chart and outcome ladder |
@@ -335,6 +352,9 @@ This distinction matters because `candidate` no longer implies "guaranteed to pl
 
 - Reconciliation pill shows `UNKNOWN` or stale data
   Check `/api/health`. Grey means the engine is stopped, the sync is stale, or no reconciliation pass has been written yet.
+
+- Market badge says `Closed` during US market hours
+  `/api/health` is now the source of truth for market status. If the browser still shows stale status after a deploy, hard refresh the page so it picks up the latest frontend bundle.
 
 - `Port 127.0.0.1:5000 is already in use`
   Another dev server is already running. Stop it before launching another `npm run dev`.
