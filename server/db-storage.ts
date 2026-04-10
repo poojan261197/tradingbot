@@ -497,6 +497,29 @@ export class DbStorage implements IStorage {
     };
   }
 
+  async getTodayTradeCountBySymbol(userId: number, symbol: string, dayYmd: string): Promise<number> {
+    await this.init();
+    const { startIso, endIso } = torontoDayUtcRange(dayYmd);
+    const row = this.sqlite
+      .prepare(
+        `
+        select count(*) as tradeCount
+        from trades
+        where user_id = @userId
+          and symbol = @symbol
+          and timestamp >= @startIso
+          and timestamp < @endIso
+        `,
+      )
+      .get({
+        userId,
+        symbol,
+        startIso,
+        endIso,
+      }) as { tradeCount?: number } | undefined;
+    return Number(row?.tradeCount ?? 0);
+  }
+
   async createTrade(t: InsertTrade, userId = 1): Promise<Trade> {
     await this.init();
     const row = this.db

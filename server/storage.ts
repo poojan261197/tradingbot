@@ -276,6 +276,15 @@ export class MemStorage implements IStorage {
     };
   }
 
+  async getTodayTradeCountBySymbol(userId: number, symbol: string, dayYmd: string): Promise<number> {
+    return Array.from(this.trades.values()).filter(
+      (trade) =>
+        trade.userId === userId &&
+        trade.symbol === symbol &&
+        torontoDateKeyFromIso(trade.timestamp) === dayYmd,
+    ).length;
+  }
+
   async createTrade(trade: InsertTrade, userId = 1): Promise<Trade> {
     const id = this.tradeId++;
     const newTrade: Trade = {

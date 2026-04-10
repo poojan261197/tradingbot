@@ -255,6 +255,13 @@ const OPTIONS_TRADING_ENABLED =
   process.env.OPTIONS_TRADING !== "0" && process.env.OPTIONS_TRADING !== "false";
 const PREFER_LISTED_OPTIONS =
   process.env.PREFER_LISTED_OPTIONS !== "0" && process.env.PREFER_LISTED_OPTIONS !== "false";
+const CONTRACT_DAILY_MAX = parseEnvInt("CONTRACT_DAILY_MAX", 1, {
+  min: 1,
+  max: 20,
+});
+const BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN =
+  process.env.BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN !== "0" &&
+  process.env.BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN !== "false";
 const OPTION_MULTIPLIER = 100; // shares per contract
 const MAX_OPTION_CONTRACTS = Math.min(
   10,
@@ -279,6 +286,10 @@ const RESTART_ENTRY_BLOCK_MINUTES = parseEnvInt("RESTART_ENTRY_BLOCK_MINUTES", 5
 const SIGNAL_OUTCOME_REFRESH_MS = parseEnvInt("SIGNAL_OUTCOME_REFRESH_MS", 120_000, {
   min: 30_000,
   max: 3_600_000,
+});
+const REGIME_REFRESH_MINUTES = parseEnvInt("REGIME_REFRESH_MINUTES", 15, {
+  min: 5,
+  max: 120,
 });
 let activeTradingEngineUserId = 1;
 
@@ -660,8 +671,24 @@ async function fetchAndCachePrices(): Promise<void> {
 // Also seed historical bars at startup
 async function seedHistoricalBars(): Promise<void> {
   try {
-    const bars = await alpaca.getStockBars(WATCHLIST_STOCKS, "1Day", 50, currentEngineUserId());
-    for (const [sym, barList] of Object.entries(bars)) {
+    // Alpaca's multi-symbol 1Day bars endpoint without an explicit range can return only
+    // the latest daily bar per symbol, which leaves the regime classifier permanently stuck
+    // in "Insufficient data". Seed daily regime history with an explicit time range instead.
+    const regimeSeedCalendarDays = Math.max(60, parseEnvInt("REGIME_LOOKBACK_DAYS", 20, {
+      min: 10,
+      max: 50,
+    }) * 4);
+    const endIso = new Date().toISOString();
+    const startIso = new Date(Date.now() - regimeSeedCalendarDays * 24 * 60 * 60 * 1000).toISOString();
+
+    const bars = await alpaca.getStockBarsRange(
+      WATCHLIST_STOCKS,
+      "1Day",
+      startIso,
+      endIso,
+      currentEngineUserId(),
+    );
+    for (const [sym, barList] of Array.from(bars.entries())) {
       historicalBars[sym] = barList.map((b) => b.c);
       historicalRegimeBars[sym] = barList.map((b) => ({
         high: b.h,
@@ -670,8 +697,15 @@ async function seedHistoricalBars(): Promise<void> {
         timestamp: b.t,
       }));
     }
-    const cryptoBars = await alpaca.getCryptoBars(CRYPTO_SYMBOLS, "1Day", 50, currentEngineUserId());
-    for (const [sym, barList] of Object.entries(cryptoBars)) {
+
+    const cryptoBars = await alpaca.getCryptoBarsRange(
+      CRYPTO_SYMBOLS,
+      "1Day",
+      startIso,
+      endIso,
+      currentEngineUserId(),
+    );
+    for (const [sym, barList] of Array.from(cryptoBars.entries())) {
       historicalBars[sym] = barList.map((b) => b.c);
       historicalRegimeBars[sym] = barList.map((b) => ({
         high: b.h,
@@ -681,9 +715,71 @@ async function seedHistoricalBars(): Promise<void> {
       }));
     }
     refreshAllRegimes();
+
+    const stockCounts = WATCHLIST_STOCKS.map((sym) => historicalRegimeBars[sym]?.length ?? 0);
+    const cryptoCounts = CRYPTO_SYMBOLS.map((sym) => historicalRegimeBars[sym]?.length ?? 0);
+    const stockMin = stockCounts.length > 0 ? Math.min(...stockCounts) : 0;
+    const stockMax = stockCounts.length > 0 ? Math.max(...stockCounts) : 0;
+    const cryptoMin = cryptoCounts.length > 0 ? Math.min(...cryptoCounts) : 0;
+    const cryptoMax = cryptoCounts.length > 0 ? Math.max(...cryptoCounts) : 0;
+    const primaryRegime = getPrimaryMarketRegime();
+    console.log(
+      `[REGIME] Seeded daily bars for ${WATCHLIST_STOCKS.length} stocks and ${CRYPTO_SYMBOLS.length} crypto symbols ` +
+        `(stocks min/max=${stockMin}/${stockMax}, crypto min/max=${cryptoMin}/${cryptoMax}).`,
+    );
+    if (primaryRegime) {
+      console.log(
+        `[REGIME] Primary regime after seed: ${primaryRegime.symbol} -> ${primaryRegime.summary} ` +
+          `(ADX ${primaryRegime.adx}, ATR% ${(primaryRegime.atrPercent * 100).toFixed(2)}%, confidence ${(primaryRegime.confidence * 100).toFixed(0)}%)`,
+      );
+    }
     console.log("Historical bars seeded for indicators");
   } catch (err) {
     console.error("Error seeding historical bars:", err);
+  }
+}
+
+async function refreshIntradayRegimeBars(): Promise<void> {
+  try {
+    const [stockSnaps, cryptoSnaps] = await Promise.all([
+      alpaca.getStockSnapshots(WATCHLIST_STOCKS, currentEngineUserId()),
+      alpaca.getCryptoSnapshots(CRYPTO_SYMBOLS, currentEngineUserId()),
+    ]);
+
+    let stockUpdated = 0;
+    for (const [sym, snap] of Object.entries(stockSnaps)) {
+      if (!snap.dailyBar) continue;
+      upsertRegimeBar(sym, {
+        h: snap.dailyBar.h,
+        l: snap.dailyBar.l,
+        c: snap.dailyBar.c,
+        t: snap.dailyBar.t,
+      });
+      stockUpdated += 1;
+    }
+
+    let cryptoUpdated = 0;
+    for (const [sym, snap] of Object.entries(cryptoSnaps)) {
+      if (!snap.dailyBar) continue;
+      upsertRegimeBar(sym, {
+        h: snap.dailyBar.h,
+        l: snap.dailyBar.l,
+        c: snap.dailyBar.c,
+        t: snap.dailyBar.t,
+      });
+      cryptoUpdated += 1;
+    }
+
+    refreshAllRegimes();
+    const primaryRegime = getPrimaryMarketRegime();
+    console.log(
+      `[REGIME] Intraday refresh complete. Stocks=${stockUpdated}, crypto=${cryptoUpdated}` +
+        (primaryRegime ? `, ${primaryRegime.symbol} -> ${primaryRegime.summary}` : ""),
+    );
+  } catch (error) {
+    console.warn(
+      `[REGIME] Intraday refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }
 
@@ -744,6 +840,23 @@ function resolveTradeTypeFromBrokerPosition(position: alpaca.AlpacaPosition): "o
   if (isOptionAsset(position.symbol, position.asset_class)) return "option";
   if (position.asset_class === "crypto") return "crypto";
   return "stock";
+}
+
+function resolveRegimeGuardLabel(
+  marketRegime: MarketRegimeSnapshot | null | undefined,
+): "trending" | "ranging" | "uncertain" | "insufficient_data" {
+  if (!marketRegime) return "insufficient_data";
+  if (marketRegime.summary === "Insufficient data") return "insufficient_data";
+  return marketRegime.regime;
+}
+
+function wouldRouteSignalToListedOptions(signal: StrategySignal): boolean {
+  return (
+    OPTIONS_TRADING_ENABLED &&
+    !signal.symbol.includes("/") &&
+    WATCHLIST_STOCKS.includes(signal.symbol) &&
+    (signal.strategy === "options" || PREFER_LISTED_OPTIONS)
+  );
 }
 
 async function importRecoveredBrokerPosition(
@@ -1660,6 +1773,38 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       tradeType = isCrypto ? "crypto" : "stock";
       orderType = "market";
       limitPrice = undefined;
+    }
+
+    const todayContractTrades = await storage.getTodayTradeCountBySymbol(
+      currentEngineUserId(),
+      orderSymbol,
+      torontoTodayYmd(),
+    );
+    if (todayContractTrades >= CONTRACT_DAILY_MAX) {
+      await storage.createSignal(
+        {
+          symbol: orderSymbol,
+          strategy: signal.strategy,
+          ...buildSignalPersistenceMetadata(
+            {
+              symbol: orderSymbol,
+              baseSymbol: signal.baseSymbol ?? signal.symbol,
+              assetType: signal.assetType ?? (signal.symbol.includes("/") ? "crypto" : "stock"),
+              referencePrice: entryUnitPrice,
+              mlFeatures: signal.mlFeatures,
+            },
+            null,
+          ),
+          reason: appendRegimeContext(
+            `FILTERED: Contract daily cap: ${orderSymbol} already traded ${todayContractTrades}x today. ${signal.reason}`,
+            marketRegime,
+          ),
+          ...buildSignalSnapshotFields(signal, "filtered"),
+          timestamp: new Date().toISOString(),
+        },
+        currentEngineUserId(),
+      );
+      return null;
     }
 
     console.log(
@@ -2941,6 +3086,7 @@ export async function resetCircuitBreakerManually() { await circuitBreaker.reset
 
 let tradingInterval: ReturnType<typeof setInterval> | null = null;
 let lastSignalOutcomeRefreshAt = 0;
+let lastRegimeRefreshAt = 0;
 
 /**
  * CircuitBreaker resolves userId via activeTradingEngineUserId (default 1). If user 1 was deleted
@@ -2988,6 +3134,7 @@ export async function startTradingEngine(userId = 1) {
     console.warn(`[SIGNAL OUTCOMES] Startup labeling failed: ${error instanceof Error ? error.message : String(error)}`);
   });
   lastSignalOutcomeRefreshAt = Date.now();
+  lastRegimeRefreshAt = Date.now();
   await syncOpenOrdersFromBroker();
   console.log("Trading engine started (Alpaca live mode)");
 
@@ -3021,6 +3168,10 @@ export async function startTradingEngine(userId = 1) {
           console.warn(`[SIGNAL OUTCOMES] Label refresh failed: ${error instanceof Error ? error.message : String(error)}`);
         });
         lastSignalOutcomeRefreshAt = Date.now();
+      }
+      if (Date.now() - lastRegimeRefreshAt >= REGIME_REFRESH_MINUTES * 60_000) {
+        await refreshIntradayRegimeBars();
+        lastRegimeRefreshAt = Date.now();
       }
 
       // Update portfolio from real account
@@ -3107,6 +3258,35 @@ export async function startTradingEngine(userId = 1) {
             runtimeNotes.push(
               `RS ${relativeStrength.tier} ${relativeStrength.vsSpyDelta >= 0 ? "+" : ""}${relativeStrength.vsSpyDelta.toFixed(2)}% vs SPY`,
             );
+          }
+          const currentRegime = resolveRegimeGuardLabel(marketRegime);
+          const isUncertainRegime =
+            currentRegime === "uncertain" || currentRegime === "insufficient_data";
+          if (
+            BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN &&
+            sig.strategy === "mean_reversion" &&
+            wouldRouteSignalToListedOptions(sig) &&
+            isUncertainRegime
+          ) {
+            const blockedSignal: StrategySignal = {
+              ...sig,
+              reason: `${sig.reason} [Mean reversion options blocked in ${currentRegime} regime]`,
+              relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+              relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            };
+            return {
+              signal: blockedSignal,
+              allowed: false,
+              status: "filtered" as const,
+              direction: "neutral" as const,
+              strength: 0,
+              mlProbability: null,
+              reason: appendRegimeContext(
+                `FILTERED: Mean reversion options blocked: regime=${currentRegime}. ${blockedSignal.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot: null,
+            };
           }
           const momentumOverrideActive =
             sig.strategy === "momentum" &&
@@ -3257,29 +3437,31 @@ export async function startTradingEngine(userId = 1) {
         for (const evaluated of signalsToPersist) {
           try {
             const entryTime = new Date().toISOString();
-            const shadowEvaluation = await storage.createShadowEvaluation({
-              tradeId: null,
-              symbol: evaluated.signal.symbol,
-              strategy: evaluated.signal.strategy,
-              direction: evaluated.signal.direction,
-              strength: evaluated.signal.strength,
-              liveModel: evaluated.shadowSnapshot.liveModel,
-              liveProbability: evaluated.shadowSnapshot.livePrediction.probability,
-              liveDecision: evaluated.shadowSnapshot.liveDecision,
-              heuristicProbability: evaluated.shadowSnapshot.heuristicPrediction.probability,
-              heuristicDecision: evaluated.shadowSnapshot.heuristicDecision,
-              logisticProbability: evaluated.shadowSnapshot.logisticPrediction?.probability ?? null,
-              logisticDecision:
-                evaluated.shadowSnapshot.logisticDecision === "unknown"
-                  ? null
-                  : evaluated.shadowSnapshot.logisticDecision,
-              agreedOnDecision: evaluated.shadowSnapshot.agreedOnDecision ? 1 : 0,
-              outcome: null,
-              pnl: null,
-              entryTime,
-              resolvedAt: null,
-            }, currentEngineUserId());
-            evaluated.signal.shadowEvaluationId = shadowEvaluation.id;
+            if (evaluated.shadowSnapshot) {
+              const shadowEvaluation = await storage.createShadowEvaluation({
+                tradeId: null,
+                symbol: evaluated.signal.symbol,
+                strategy: evaluated.signal.strategy,
+                direction: evaluated.signal.direction,
+                strength: evaluated.signal.strength,
+                liveModel: evaluated.shadowSnapshot.liveModel,
+                liveProbability: evaluated.shadowSnapshot.livePrediction.probability,
+                liveDecision: evaluated.shadowSnapshot.liveDecision,
+                heuristicProbability: evaluated.shadowSnapshot.heuristicPrediction.probability,
+                heuristicDecision: evaluated.shadowSnapshot.heuristicDecision,
+                logisticProbability: evaluated.shadowSnapshot.logisticPrediction?.probability ?? null,
+                logisticDecision:
+                  evaluated.shadowSnapshot.logisticDecision === "unknown"
+                    ? null
+                    : evaluated.shadowSnapshot.logisticDecision,
+                agreedOnDecision: evaluated.shadowSnapshot.agreedOnDecision ? 1 : 0,
+                outcome: null,
+                pnl: null,
+                entryTime,
+                resolvedAt: null,
+              }, currentEngineUserId());
+              evaluated.signal.shadowEvaluationId = shadowEvaluation.id;
+            }
             await storage.createSignal({
               symbol: evaluated.signal.symbol,
               strategy: evaluated.signal.strategy,

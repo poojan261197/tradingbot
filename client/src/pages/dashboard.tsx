@@ -421,10 +421,12 @@ interface UserTuningSettings {
   optionsMaxContracts: number;
   optionsMinDte: number;
   optionsMaxDte: number;
+  contractDailyMax: number;
   regimeLookbackDays: number;
   volatilityThreshold: number;
   optionsUncertainMinSignalStrength: number;
   blockMeanReversionInUncertain: boolean;
+  blockMeanReversionOptionsUncertain: boolean;
   circuitBreakerEnabled: boolean;
   circuitBreakerDailyLossPct: number;
   circuitBreakerConsecutiveLosses: number;
@@ -587,6 +589,7 @@ const TUNING_SECTIONS: Array<{
       { key: "tradeAtrStopMultiplier", label: "ATR stop multiplier", description: "ATR-driven stop width multiplier.", kind: "number", step: "0.05", min: 0.25, max: 5 },
       { key: "tradeTakeProfitRr", label: "Take-profit R/R", description: "Reward-to-risk ratio target.", kind: "number", step: "0.1", min: 0.5, max: 5 },
       { key: "symbolCooldownMinutes", label: "Symbol cooldown (min)", description: "Minutes before re-entering the same underlying.", kind: "integer", step: "1", min: 0, max: 1440 },
+      { key: "contractDailyMax", label: "Contract daily max", description: "Max times the same exact symbol or option contract can trade in one Toronto day.", kind: "integer", step: "1", min: 1, max: 20 },
     ],
   },
   {
@@ -614,6 +617,7 @@ const TUNING_SECTIONS: Array<{
       { key: "volatilityThreshold", label: "Volatility threshold", description: "ATR percent threshold for high-vol regime handling.", kind: "number", step: "0.001", min: 0.005, max: 0.2 },
       { key: "optionsUncertainMinSignalStrength", label: "Options min strength in uncertain regime", description: "Minimum strength required for options in uncertain regime.", kind: "number", step: "0.01", min: 0.3, max: 1 },
       { key: "blockMeanReversionInUncertain", label: "Block mean reversion in uncertain regime", description: "Disable mean reversion when market regime is uncertain.", kind: "boolean" },
+      { key: "blockMeanReversionOptionsUncertain", label: "Block mean reversion options in uncertain regime", description: "Disable mean-reversion signals that would route into listed options when regime is uncertain or seeded as insufficient.", kind: "boolean" },
     ],
   },
   {

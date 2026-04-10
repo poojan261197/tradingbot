@@ -232,6 +232,42 @@ Notes:
 - post-restart live verification showed dashboard latency improving from the old
   9-12 second range to about 2.6 seconds on a warm authenticated fetch
 
+## Regime Initialization + Option Safety Guards (April 10, 2026)
+
+### Regime Seed Root Cause
+- the all-day `Regime: Insufficient data` pattern was caused by startup seeding in
+  `server/trading-engine.ts` using the plain `getStockBars(..., "1Day", 50)` /
+  `getCryptoBars(..., "1Day", 50)` path
+- in live runtime this returned only 1 daily bar per symbol, while
+  `classifyMarketRegime()` in `server/regime/market-regime.ts` needs at least
+  `REGIME_LOOKBACK_DAYS + 5` bars to initialize a valid regime
+- startup seeding now uses explicit range-based daily bars instead:
+  - `alpaca.getStockBarsRange(...)`
+  - `alpaca.getCryptoBarsRange(...)`
+- the seed window is now widened enough to satisfy the current regime lookback and
+  startup logs now print seeded stock/crypto bar counts plus the primary SPY regime
+
+### New Live Guards
+- same-contract daily cap:
+  - `CONTRACT_DAILY_MAX` added to per-user tuning and `.env.example`
+  - enforced in `executeTrade()` after the exact order symbol / OCC contract is known
+  - blocks repeated trades on the same contract or symbol within one Toronto day
+- mean-reversion options uncertainty block:
+  - `BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN` added to per-user tuning and `.env.example`
+  - blocks mean-reversion signals that would route into listed options when regime is
+    `uncertain` or `Insufficient data`
+  - implemented before ML scoring so the risky path is removed early
+
+### Restart Verification
+- clean restart showed:
+  - `[REGIME] Seeded daily bars for 61 stocks and 7 crypto symbols (stocks min/max=56/56, crypto min/max=80/80).`
+  - `[REGIME] Primary regime after seed: SPY -> Sideways Trend | Normal vol (ADX 34.9, ATR% 1.50%, confidence 100%)`
+- this confirms the prior all-day uncertain pattern was a seed-history failure, not a
+  regime-threshold calibration issue
+- intraday regime refresh is now also scheduled every 15 minutes via
+  `REGIME_REFRESH_MINUTES`, so the engine does not stay pinned to the opening seed for
+  the whole session
+
 ## Testing Commands
 
 ```bash

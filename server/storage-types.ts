@@ -86,6 +86,7 @@ export interface IStorage {
   getClosedTrades(userId?: number): Promise<Trade[]>;
   getRecentClosedTrades(limit?: number, userId?: number): Promise<Trade[]>;
   getMLReadinessStats(userId?: number): Promise<MlReadinessStats>;
+  getTodayTradeCountBySymbol(userId: number, symbol: string, dayYmd: string): Promise<number>;
   createTrade(trade: InsertTrade, userId?: number): Promise<Trade>;
   updateTrade(id: number, updates: Partial<Trade>, userId?: number): Promise<Trade | undefined>;
 

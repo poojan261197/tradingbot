@@ -73,10 +73,12 @@ export const userTuningSettingsSchema = z.object({
   optionsMaxContracts: z.number().int().min(1).max(10),
   optionsMinDte: z.number().int().min(0).max(30),
   optionsMaxDte: z.number().int().min(1).max(365),
+  contractDailyMax: z.number().int().min(1).max(20),
   regimeLookbackDays: z.number().int().min(10).max(50),
   volatilityThreshold: z.number().min(0.005).max(0.2),
   optionsUncertainMinSignalStrength: z.number().min(0.3).max(1),
   blockMeanReversionInUncertain: z.boolean(),
+  blockMeanReversionOptionsUncertain: z.boolean(),
   circuitBreakerEnabled: z.boolean(),
   circuitBreakerDailyLossPct: z.number().min(0.001).max(0.25),
   circuitBreakerConsecutiveLosses: z.number().int().min(1).max(20),
@@ -175,6 +177,7 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
     optionsMaxContracts: parseIntEnv("OPTIONS_MAX_CONTRACTS", 5, { min: 1, max: 10 }),
     optionsMinDte: parseIntEnv("OPTIONS_MIN_DTE", 1, { min: 0, max: 30 }),
     optionsMaxDte: parseIntEnv("OPTIONS_MAX_DTE", 60, { min: 1, max: 365 }),
+    contractDailyMax: parseIntEnv("CONTRACT_DAILY_MAX", 1, { min: 1, max: 20 }),
     regimeLookbackDays: parseIntEnv("REGIME_LOOKBACK_DAYS", 20, { min: 10, max: 50 }),
     volatilityThreshold: parseFloatEnv("VOLATILITY_THRESHOLD", 0.025, { min: 0.005, max: 0.2 }),
     optionsUncertainMinSignalStrength: parseFloatEnv("OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH", 0.75, {
@@ -182,6 +185,7 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       max: 1,
     }),
     blockMeanReversionInUncertain: parseBooleanEnv("BLOCK_MEAN_REVERSION_IN_UNCERTAIN", true),
+    blockMeanReversionOptionsUncertain: parseBooleanEnv("BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN", true),
     circuitBreakerEnabled: parseBooleanEnv("CIRCUIT_BREAKER_ENABLED", true),
     circuitBreakerDailyLossPct: parseFloatEnv("CIRCUIT_BREAKER_DAILY_LOSS_PCT", 0.03, {
       min: 0.001,
@@ -268,10 +272,12 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.OPTIONS_MAX_CONTRACTS = String(settings.optionsMaxContracts);
   process.env.OPTIONS_MIN_DTE = String(settings.optionsMinDte);
   process.env.OPTIONS_MAX_DTE = String(settings.optionsMaxDte);
+  process.env.CONTRACT_DAILY_MAX = String(settings.contractDailyMax);
   process.env.REGIME_LOOKBACK_DAYS = String(settings.regimeLookbackDays);
   process.env.VOLATILITY_THRESHOLD = String(settings.volatilityThreshold);
   process.env.OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH = String(settings.optionsUncertainMinSignalStrength);
   process.env.BLOCK_MEAN_REVERSION_IN_UNCERTAIN = settings.blockMeanReversionInUncertain ? "true" : "false";
+  process.env.BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN = settings.blockMeanReversionOptionsUncertain ? "true" : "false";
   process.env.CIRCUIT_BREAKER_ENABLED = settings.circuitBreakerEnabled ? "true" : "false";
   process.env.CIRCUIT_BREAKER_DAILY_LOSS_PCT = String(settings.circuitBreakerDailyLossPct);
   process.env.CIRCUIT_BREAKER_CONSECUTIVE_LOSSES = String(settings.circuitBreakerConsecutiveLosses);
