@@ -347,6 +347,10 @@ export async function getOrders(
   return alpacaFetch(`${BASE_URL}/orders?status=${status}&limit=${limit}&direction=desc`, {}, userId);
 }
 
+export async function getOrder(orderId: string, userId?: number): Promise<AlpacaOrder> {
+  return alpacaFetch(`${BASE_URL}/orders/${encodeURIComponent(orderId)}`, {}, userId);
+}
+
 /** Open (working) orders for a symbol — used to clear wash-trade conflicts. */
 export interface AlpacaActivityFill {
   id: string;

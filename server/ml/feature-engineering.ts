@@ -1,3 +1,4 @@
+import type { TradingViewIndicatorSnapshot } from "@shared/indicators/tradingview-hybrid";
 import type { MarketRegimeSnapshot } from "../regime/market-regime";
 
 export interface MlSignalContext {
@@ -42,6 +43,20 @@ export interface MlFeatureVector {
   strategyIsMeanReversion: number;
   strategyIsSentiment: number;
   strategyIsOptions: number;
+  qqeBias: number;
+  qqePrimaryDelta: number;
+  qqeSecondaryDelta: number;
+  qqeUpSignal: number;
+  qqeDownSignal: number;
+  sslBaselineBias: number;
+  sslContinuationBias: number;
+  sslExitBias: number;
+  sslRiskHigh: number;
+  sslRiskLow: number;
+  sslEntryExtended: number;
+  sslEntryFar: number;
+  tvConfluenceBias: number;
+  tvConfluenceScore: number;
 }
 
 export function buildFeatureVector(params: {
@@ -49,8 +64,9 @@ export function buildFeatureVector(params: {
   price: MlPriceSnapshot;
   marketRegime: MarketRegimeSnapshot | null;
   explorationTrade?: boolean;
+  tradingViewIndicators?: TradingViewIndicatorSnapshot | null;
 }): MlFeatureVector {
-  const { signal, price, marketRegime } = params;
+  const { signal, price, marketRegime, tradingViewIndicators } = params;
   const directionSign =
     signal.direction === "bullish" ? 1 : signal.direction === "bearish" ? -1 : 0;
   const trendBiasRaw =
@@ -78,6 +94,12 @@ export function buildFeatureVector(params: {
     }
   }
 
+  const qqeBias = encodeBias(tradingViewIndicators?.qqe.bias);
+  const sslBaselineBias = encodeBias(tradingViewIndicators?.ssl.baselineBias);
+  const sslContinuationBias = encodeBias(tradingViewIndicators?.ssl.continuationBias);
+  const sslExitBias = encodeBias(tradingViewIndicators?.ssl.exitBias);
+  const tvConfluenceBias = encodeBias(tradingViewIndicators?.confluenceBias);
+
   return {
     symbol: signal.symbol,
     strategy: signal.strategy,
@@ -99,6 +121,20 @@ export function buildFeatureVector(params: {
     strategyIsMeanReversion: signal.strategy === "mean_reversion" ? 1 : 0,
     strategyIsSentiment: signal.strategy === "sentiment" ? 1 : 0,
     strategyIsOptions: signal.strategy === "options" ? 1 : 0,
+    qqeBias,
+    qqePrimaryDelta: clamp((tradingViewIndicators?.qqe.primaryDelta ?? 0) / 10, -1, 1),
+    qqeSecondaryDelta: clamp((tradingViewIndicators?.qqe.secondaryDelta ?? 0) / 10, -1, 1),
+    qqeUpSignal: tradingViewIndicators?.qqe.upSignal ? 1 : 0,
+    qqeDownSignal: tradingViewIndicators?.qqe.downSignal ? 1 : 0,
+    sslBaselineBias,
+    sslContinuationBias,
+    sslExitBias,
+    sslRiskHigh: tradingViewIndicators?.ssl.riskLevel === "high" ? 1 : 0,
+    sslRiskLow: tradingViewIndicators?.ssl.riskLevel === "low" ? 1 : 0,
+    sslEntryExtended: tradingViewIndicators?.ssl.entryDistance === "extended" ? 1 : 0,
+    sslEntryFar: tradingViewIndicators?.ssl.entryDistance === "far" ? 1 : 0,
+    tvConfluenceBias,
+    tvConfluenceScore: clamp(tradingViewIndicators?.confluenceScore ?? 0, -1, 1),
   };
 }
 
@@ -114,4 +150,10 @@ function safeRatio(numerator: number, denominator: number): number {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+function encodeBias(value: "bullish" | "bearish" | "neutral" | null | undefined): number {
+  if (value === "bullish") return 1;
+  if (value === "bearish") return -1;
+  return 0;
 }

@@ -422,6 +422,9 @@ interface UserTuningSettings {
   optionsMinDte: number;
   optionsMaxDte: number;
   contractDailyMax: number;
+  underlyingCooldownMinutes: number;
+  minHoldBeforeCloseSeconds: number;
+  optionsCutoffHour: number;
   regimeLookbackDays: number;
   volatilityThreshold: number;
   optionsUncertainMinSignalStrength: number;
@@ -590,6 +593,8 @@ const TUNING_SECTIONS: Array<{
       { key: "tradeTakeProfitRr", label: "Take-profit R/R", description: "Reward-to-risk ratio target.", kind: "number", step: "0.1", min: 0.5, max: 5 },
       { key: "symbolCooldownMinutes", label: "Symbol cooldown (min)", description: "Minutes before re-entering the same underlying.", kind: "integer", step: "1", min: 0, max: 1440 },
       { key: "contractDailyMax", label: "Contract daily max", description: "Max times the same exact symbol or option contract can trade in one Toronto day.", kind: "integer", step: "1", min: 1, max: 20 },
+      { key: "underlyingCooldownMinutes", label: "Underlying cooldown (min)", description: "Minimum minutes before any new trade on the same underlying after a close.", kind: "integer", step: "1", min: 0, max: 1440 },
+      { key: "minHoldBeforeCloseSeconds", label: "Min hold before close (sec)", description: "Minimum seconds an auto-managed position must be held before stop/take-profit exits can fire.", kind: "integer", step: "1", min: 0, max: 600 },
     ],
   },
   {
@@ -613,6 +618,7 @@ const TUNING_SECTIONS: Array<{
       { key: "optionsMaxContracts", label: "Max option contracts", description: "Per-trade cap on option contracts.", kind: "integer", step: "1", min: 1, max: 10 },
       { key: "optionsMinDte", label: "Min option DTE", description: "Minimum days-to-expiry for new option entries.", kind: "integer", step: "1", min: 0, max: 30 },
       { key: "optionsMaxDte", label: "Max option DTE", description: "Maximum days-to-expiry for new option entries.", kind: "integer", step: "1", min: 1, max: 365 },
+      { key: "optionsCutoffHour", label: "Options cutoff hour", description: "No new dedicated options-strategy entries at or after this Toronto hour.", kind: "integer", step: "1", min: 0, max: 23 },
       { key: "regimeLookbackDays", label: "Regime lookback days", description: "Bars used when classifying market regime.", kind: "integer", step: "1", min: 10, max: 50 },
       { key: "volatilityThreshold", label: "Volatility threshold", description: "ATR percent threshold for high-vol regime handling.", kind: "number", step: "0.001", min: 0.005, max: 0.2 },
       { key: "optionsUncertainMinSignalStrength", label: "Options min strength in uncertain regime", description: "Minimum strength required for options in uncertain regime.", kind: "number", step: "0.01", min: 0.3, max: 1 },
@@ -778,6 +784,59 @@ function formatCompact(value: number): string {
 
 function formatPct(value: number): string {
   return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
+}
+
+function formatTradeQuantity(quantity: number): string {
+  return new Intl.NumberFormat("en-US", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: quantity < 1 ? 5 : 2,
+  }).format(quantity);
+}
+
+function getTradePriceMultiplier(type: string): number {
+  return type === "option" ? 100 : 1;
+}
+
+function getTradeInvestedAmount(trade: BotTradeRecord): number {
+  return trade.quantity * trade.entryPrice * getTradePriceMultiplier(trade.type);
+}
+
+function getTradeExitAmount(trade: BotTradeRecord): number | null {
+  if (trade.exitPrice == null) return null;
+  return trade.quantity * trade.exitPrice * getTradePriceMultiplier(trade.type);
+}
+
+function getTradeOutcomeBadge(trade: BotTradeRecord): {
+  label: string;
+  className: string;
+} {
+  if (trade.status === "open") {
+    return {
+      label: "OPEN",
+      className: "bg-amber-500/15 text-amber-600 border-amber-500/30",
+    };
+  }
+  if (trade.pnl == null) {
+    return {
+      label: "CLOSED",
+      className: "border-border/50 text-muted-foreground",
+    };
+  }
+  if (Math.abs(trade.pnl) < 0.005) {
+    return {
+      label: "FLAT",
+      className: "border-border/50 bg-muted/20 text-muted-foreground",
+    };
+  }
+  return trade.pnl > 0
+    ? {
+        label: "WIN",
+        className: "bg-green-500/15 text-green-500 border-green-500/30",
+      }
+    : {
+        label: "LOSS",
+        className: "bg-red-500/15 text-red-500 border-red-500/30",
+      };
 }
 
 function formatRatioPct(value: number): string {
@@ -2348,15 +2407,22 @@ export default function Dashboard() {
                           <th className="text-left p-3 text-muted-foreground font-medium">Symbol</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Side</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Strategy</th>
-                          <th className="text-right p-3 text-muted-foreground font-medium">Entry</th>
-                          <th className="text-right p-3 text-muted-foreground font-medium">Exit</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Qty</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Entry Px</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Invested</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Exit Px</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">Returned</th>
                           <th className="text-right p-3 text-muted-foreground font-medium">P&L</th>
-                          <th className="text-right p-3 text-muted-foreground font-medium">Status</th>
+                          <th className="text-right p-3 text-muted-foreground font-medium">State</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {botTrades.map((trade) => (
-                          <tr key={trade.id} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
+                        {botTrades.map((trade) => {
+                          const investedAmount = getTradeInvestedAmount(trade);
+                          const returnedAmount = getTradeExitAmount(trade);
+                          const outcome = getTradeOutcomeBadge(trade);
+                          return (
+                            <tr key={trade.id} className="border-b border-border/30 hover:bg-muted/20 transition-colors">
                             <td className="p-3 text-muted-foreground tabular-nums">{formatTime(trade.timestamp)}</td>
                             <td className="p-3 font-medium">{trade.symbol}</td>
                             <td className="p-3">
@@ -2369,26 +2435,42 @@ export default function Dashboard() {
                                 {STRATEGY_LABELS[trade.strategy] ?? trade.strategy}
                               </Badge>
                             </td>
-                            <td className="p-3 text-right tabular-nums">{formatCurrency(trade.entryPrice)}</td>
+                            <td className="p-3 text-right tabular-nums">{formatTradeQuantity(trade.quantity)}</td>
+                            <td className="p-3 text-right tabular-nums">
+                              <div>{formatCurrency(trade.entryPrice)}</div>
+                              <div className="text-[10px] text-muted-foreground">
+                                {trade.type === "option" ? "per contract share" : "per unit"}
+                              </div>
+                            </td>
+                            <td className="p-3 text-right tabular-nums">
+                              <div className="font-medium">{formatCurrency(investedAmount)}</div>
+                              <div className="text-[10px] text-muted-foreground">capital in</div>
+                            </td>
                             <td className="p-3 text-right tabular-nums">{trade.exitPrice != null ? formatCurrency(trade.exitPrice) : "—"}</td>
+                            <td className="p-3 text-right tabular-nums">
+                              {returnedAmount != null ? (
+                                <>
+                                  <div className="font-medium">{formatCurrency(returnedAmount)}</div>
+                                  <div className="text-[10px] text-muted-foreground">after exit</div>
+                                </>
+                              ) : "—"}
+                            </td>
                             <td className={`p-3 text-right tabular-nums font-medium ${trade.pnl == null ? "" : trade.pnl >= 0 ? "text-profit" : "text-loss"}`}>
                               {trade.pnl != null ? formatCurrency(trade.pnl) : "—"}
                             </td>
                             <td className="p-3 text-right">
-                              {trade.status === "open" ? (
-                                <Badge className="text-[10px] bg-amber-500/15 text-amber-600 border-amber-500/30" variant="outline">
-                                  OPEN
+                              <div className="flex flex-col items-end gap-1">
+                                <Badge className={`text-[10px] ${outcome.className}`} variant="outline">
+                                  {outcome.label}
                                 </Badge>
-                              ) : trade.pnl != null ? (
-                                <Badge className={`text-[10px] ${trade.pnl >= 0 ? "bg-green-500/15 text-green-500 border-green-500/30" : "bg-red-500/15 text-red-500 border-red-500/30"}`} variant="outline">
-                                  {trade.pnl >= 0 ? "WIN" : "LOSS"}
-                                </Badge>
-                              ) : (
-                                <Badge variant="outline" className="text-[10px]">CLOSED</Badge>
-                              )}
+                                <span className="text-[10px] text-muted-foreground tabular-nums">
+                                  {trade.closedAt ? `Exited ${formatTime(trade.closedAt)}` : "Still open"}
+                                </span>
+                              </div>
                             </td>
                           </tr>
-                        ))}
+                        );
+                        })}
                       </tbody>
                     </table>
                   </div>

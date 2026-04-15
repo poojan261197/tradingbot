@@ -68,6 +68,15 @@ const DEFAULT_WEIGHTS = {
   options: 0.25,
 };
 
+function extractUnderlyingSymbolKey(symbol: string): string {
+  const trimmed = symbol.trim().toUpperCase();
+  const optionMatch = trimmed.match(/^([A-Z]+)\d{6}[CP]\d{8}$/);
+  if (optionMatch) return optionMatch[1];
+  const prefixedLetters = trimmed.match(/^([A-Z]+)\d/);
+  if (prefixedLetters) return prefixedLetters[1];
+  return trimmed.replace(/[^A-Z0-9]/g, "");
+}
+
 const EQUITY_LIMIT = Math.min(
   100_000,
   Math.max(1000, parseInt(process.env.EQUITY_CURVE_MAX_POINTS || "25000", 10)),
@@ -191,6 +200,8 @@ export class DbStorage implements IStorage {
     this.sqlite.exec(`
       CREATE INDEX IF NOT EXISTS idx_trades_user_status_timestamp
         ON trades(user_id, status, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_trades_user_pending_close
+        ON trades(user_id, status, pending_close_order_id, pending_close_since DESC);
       CREATE INDEX IF NOT EXISTS idx_signals_user_timestamp
         ON signals(user_id, timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_signals_user_status_timestamp
@@ -520,6 +531,49 @@ export class DbStorage implements IStorage {
     return Number(row?.tradeCount ?? 0);
   }
 
+  async getLastCloseTimeForUnderlying(userId: number, underlying: string): Promise<Date | null> {
+    await this.init();
+    const rows = this.sqlite
+      .prepare(
+        `
+        select symbol, coalesce(closed_at, timestamp) as closed_at
+        from trades
+        where user_id = @userId
+          and status = 'closed'
+          and coalesce(closed_at, timestamp) is not null
+        order by coalesce(closed_at, timestamp) desc
+        limit 1000
+        `,
+      )
+      .all({ userId }) as Array<{ symbol?: string; closed_at?: string | null }>;
+
+    const normalizedUnderlying = extractUnderlyingSymbolKey(underlying);
+    for (const row of rows) {
+      const symbol = row.symbol?.trim();
+      const closedAt = row.closed_at;
+      if (!symbol || !closedAt) continue;
+      if (extractUnderlyingSymbolKey(symbol) !== normalizedUnderlying) continue;
+      const parsed = new Date(closedAt);
+      if (Number.isNaN(parsed.getTime())) continue;
+      return parsed;
+    }
+    return null;
+  }
+
+  async getTradesWithPendingClose(userId = 1): Promise<Trade[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(trades)
+      .where(
+        sql`${trades.userId} = ${userId}
+          and ${trades.status} = 'open'
+          and ${trades.pendingCloseOrderId} is not null`,
+      )
+      .orderBy(desc(trades.pendingCloseSince), desc(trades.id))
+      .all();
+  }
+
   async createTrade(t: InsertTrade, userId = 1): Promise<Trade> {
     await this.init();
     const row = this.db
@@ -546,10 +600,81 @@ export class DbStorage implements IStorage {
         explorationTrade: t.explorationTrade ?? false,
         timestamp: t.timestamp,
         closedAt: t.closedAt ?? null,
+        pendingCloseOrderId: t.pendingCloseOrderId ?? null,
+        pendingCloseSince: t.pendingCloseSince ?? null,
       })
       .returning()
       .get();
     return row;
+  }
+
+  async createTradeIfBelowDailySymbolCap(
+    t: InsertTrade,
+    userId: number,
+    dayYmd: string,
+    maxTrades: number,
+  ): Promise<{ trade: Trade | null; currentCount: number }> {
+    await this.init();
+    const { startIso, endIso } = torontoDayUtcRange(dayYmd);
+    const runTransaction = this.sqlite.transaction(() => {
+      const row = this.sqlite
+        .prepare(
+          `
+          select count(*) as tradeCount
+          from trades
+          where user_id = @userId
+            and symbol = @symbol
+            and timestamp >= @startIso
+            and timestamp < @endIso
+          `,
+        )
+        .get({
+          userId,
+          symbol: t.symbol,
+          startIso,
+          endIso,
+        }) as { tradeCount?: number } | undefined;
+      const currentCount = Number(row?.tradeCount ?? 0);
+      if (currentCount >= maxTrades) {
+        return { trade: null, currentCount };
+      }
+
+      const inserted = this.db
+        .insert(trades)
+        .values({
+          userId,
+          symbol: t.symbol,
+          side: t.side,
+          type: t.type,
+          strategy: t.strategy,
+          quantity: t.quantity,
+          entryPrice: t.entryPrice,
+          exitPrice: t.exitPrice ?? null,
+          pnl: t.pnl ?? null,
+          status: t.status ?? "open",
+          signal: t.signal,
+          confidence: t.confidence,
+          mlProbability: t.mlProbability ?? null,
+          mlConfidence: t.mlConfidence ?? null,
+          mlDecision: t.mlDecision ?? null,
+          mlThreshold: t.mlThreshold ?? null,
+          mlModel: t.mlModel ?? null,
+          mlFeaturesJson: t.mlFeaturesJson ?? null,
+          explorationTrade: t.explorationTrade ?? false,
+          timestamp: t.timestamp,
+          closedAt: t.closedAt ?? null,
+          pendingCloseOrderId: t.pendingCloseOrderId ?? null,
+          pendingCloseSince: t.pendingCloseSince ?? null,
+        })
+        .returning()
+        .get();
+      return {
+        trade: inserted,
+        currentCount: currentCount + 1,
+      };
+    });
+
+    return runTransaction();
   }
 
   async updateTrade(id: number, updates: Partial<Trade>, userId?: number): Promise<Trade | undefined> {
@@ -564,6 +689,47 @@ export class DbStorage implements IStorage {
       ? this.db.update(trades).set(data).where(sql`${trades.id} = ${id} and ${trades.userId} = ${userId}`).returning().get()
       : this.db.update(trades).set(data).where(eq(trades.id, id)).returning().get();
     return row;
+  }
+
+  async setPendingCloseOrder(tradeId: number, orderId: string, userId?: number): Promise<void> {
+    await this.updateTrade(
+      tradeId,
+      {
+        pendingCloseOrderId: orderId,
+        pendingCloseSince: new Date().toISOString(),
+      },
+      userId,
+    );
+  }
+
+  async clearPendingCloseOrder(tradeId: number, userId?: number): Promise<void> {
+    await this.updateTrade(
+      tradeId,
+      {
+        pendingCloseOrderId: null,
+        pendingCloseSince: null,
+      },
+      userId,
+    );
+  }
+
+  async confirmTradeClosed(
+    tradeId: number,
+    fillPrice: number,
+    fillTime: string,
+    userId?: number,
+  ): Promise<void> {
+    await this.updateTrade(
+      tradeId,
+      {
+        exitPrice: fillPrice,
+        status: "closed",
+        closedAt: fillTime,
+        pendingCloseOrderId: null,
+        pendingCloseSince: null,
+      },
+      userId,
+    );
   }
 
   async getAgentReward(userId = 1): Promise<AgentReward | undefined> {

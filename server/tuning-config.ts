@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DEFAULT_CRYPTO_WATCHLIST, DEFAULT_STOCK_WATCHLIST } from "./default-watchlists";
+import type { IStorage } from "./storage-types";
 
 function parseBooleanEnv(key: string, fallback: boolean): boolean {
   const raw = process.env[key];
@@ -74,6 +75,9 @@ export const userTuningSettingsSchema = z.object({
   optionsMinDte: z.number().int().min(0).max(30),
   optionsMaxDte: z.number().int().min(1).max(365),
   contractDailyMax: z.number().int().min(1).max(20),
+  underlyingCooldownMinutes: z.number().int().min(0).max(24 * 60),
+  minHoldBeforeCloseSeconds: z.number().int().min(0).max(600),
+  optionsCutoffHour: z.number().int().min(0).max(23),
   regimeLookbackDays: z.number().int().min(10).max(50),
   volatilityThreshold: z.number().min(0.005).max(0.2),
   optionsUncertainMinSignalStrength: z.number().min(0.3).max(1),
@@ -178,6 +182,18 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
     optionsMinDte: parseIntEnv("OPTIONS_MIN_DTE", 1, { min: 0, max: 30 }),
     optionsMaxDte: parseIntEnv("OPTIONS_MAX_DTE", 60, { min: 1, max: 365 }),
     contractDailyMax: parseIntEnv("CONTRACT_DAILY_MAX", 1, { min: 1, max: 20 }),
+    underlyingCooldownMinutes: parseIntEnv("UNDERLYING_COOLDOWN_MINUTES", 30, {
+      min: 0,
+      max: 24 * 60,
+    }),
+    minHoldBeforeCloseSeconds: parseIntEnv("MIN_HOLD_BEFORE_CLOSE_SECONDS", 120, {
+      min: 0,
+      max: 600,
+    }),
+    optionsCutoffHour: parseIntEnv("OPTIONS_CUTOFF_HOUR", 11, {
+      min: 0,
+      max: 23,
+    }),
     regimeLookbackDays: parseIntEnv("REGIME_LOOKBACK_DAYS", 20, { min: 10, max: 50 }),
     volatilityThreshold: parseFloatEnv("VOLATILITY_THRESHOLD", 0.025, { min: 0.005, max: 0.2 }),
     optionsUncertainMinSignalStrength: parseFloatEnv("OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH", 0.75, {
@@ -235,6 +251,52 @@ export function resolveEffectiveUserTuningSettings(settingsJson: string | null |
   };
 }
 
+type TuningStorage = Pick<IStorage, "getUserTuningConfig" | "saveUserTuningConfig">;
+
+export async function ensureTuningKeysExist(
+  userId: number,
+  storage: TuningStorage,
+): Promise<UserTuningSettings> {
+  const existing = await storage.getUserTuningConfig(userId);
+  const defaults = getDefaultUserTuningSettings();
+
+  let rawSettings: Record<string, unknown> = {};
+  let parsedRaw = false;
+  if (existing?.settingsJson) {
+    try {
+      const parsed = JSON.parse(existing.settingsJson);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        rawSettings = parsed as Record<string, unknown>;
+        parsedRaw = true;
+      }
+    } catch {
+      parsedRaw = false;
+    }
+  }
+
+  const merged = resolveEffectiveUserTuningSettings(existing?.settingsJson);
+  const missingKeys = Object.keys(defaults).filter((key) => !(key in rawSettings));
+  const needsSave =
+    !existing ||
+    !parsedRaw ||
+    missingKeys.length > 0 ||
+    rawSettings.breakerResetCooldownMinutes !== 0;
+
+  if (needsSave) {
+    for (const key of missingKeys) {
+      console.log(
+        `[TUNING] Seeded missing key ${key} = ${String(defaults[key as keyof UserTuningSettings])} for user ${userId}`,
+      );
+    }
+    if (rawSettings.breakerResetCooldownMinutes !== 0) {
+      console.log(`[TUNING] Normalized breakerResetCooldownMinutes = 0 for user ${userId}`);
+    }
+    await storage.saveUserTuningConfig(serializeUserTuningSettings(merged), userId);
+  }
+
+  return merged;
+}
+
 export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void {
   process.env.TRADE_WATCHLIST = settings.tradeWatchlistStocks;
   process.env.TRADE_CRYPTO_SYMBOLS = settings.tradeCryptoSymbols;
@@ -273,6 +335,9 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.OPTIONS_MIN_DTE = String(settings.optionsMinDte);
   process.env.OPTIONS_MAX_DTE = String(settings.optionsMaxDte);
   process.env.CONTRACT_DAILY_MAX = String(settings.contractDailyMax);
+  process.env.UNDERLYING_COOLDOWN_MINUTES = String(settings.underlyingCooldownMinutes);
+  process.env.MIN_HOLD_BEFORE_CLOSE_SECONDS = String(settings.minHoldBeforeCloseSeconds);
+  process.env.OPTIONS_CUTOFF_HOUR = String(settings.optionsCutoffHour);
   process.env.REGIME_LOOKBACK_DAYS = String(settings.regimeLookbackDays);
   process.env.VOLATILITY_THRESHOLD = String(settings.volatilityThreshold);
   process.env.OPTIONS_UNCERTAIN_MIN_SIGNAL_STRENGTH = String(settings.optionsUncertainMinSignalStrength);

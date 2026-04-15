@@ -182,7 +182,21 @@ type OpportunityFeatureKey =
   | "strategyIsMomentum"
   | "strategyIsMeanReversion"
   | "strategyIsSentiment"
-  | "strategyIsOptions";
+  | "strategyIsOptions"
+  | "qqeBias"
+  | "qqePrimaryDelta"
+  | "qqeSecondaryDelta"
+  | "qqeUpSignal"
+  | "qqeDownSignal"
+  | "sslBaselineBias"
+  | "sslContinuationBias"
+  | "sslExitBias"
+  | "sslRiskHigh"
+  | "sslRiskLow"
+  | "sslEntryExtended"
+  | "sslEntryFar"
+  | "tvConfluenceBias"
+  | "tvConfluenceScore";
 
 type OpportunityFeatureRecord = Record<OpportunityFeatureKey, number | null>;
 
@@ -251,6 +265,20 @@ const FEATURE_KEYS: OpportunityFeatureKey[] = [
   "strategyIsMeanReversion",
   "strategyIsSentiment",
   "strategyIsOptions",
+  "qqeBias",
+  "qqePrimaryDelta",
+  "qqeSecondaryDelta",
+  "qqeUpSignal",
+  "qqeDownSignal",
+  "sslBaselineBias",
+  "sslContinuationBias",
+  "sslExitBias",
+  "sslRiskHigh",
+  "sslRiskLow",
+  "sslEntryExtended",
+  "sslEntryFar",
+  "tvConfluenceBias",
+  "tvConfluenceScore",
 ];
 
 function normalizeSignalLabelHorizon(minutes: number): SignalLabelConfig["primaryHorizon"] {
@@ -861,6 +889,20 @@ function buildFallbackFeatureSnapshot(signal: Signal): OpportunityFeatureRecord 
     strategyIsMeanReversion: signal.strategy === "mean_reversion" ? 1 : 0,
     strategyIsSentiment: signal.strategy === "sentiment" ? 1 : 0,
     strategyIsOptions: signal.strategy === "options" ? 1 : 0,
+    qqeBias: 0,
+    qqePrimaryDelta: 0,
+    qqeSecondaryDelta: 0,
+    qqeUpSignal: 0,
+    qqeDownSignal: 0,
+    sslBaselineBias: 0,
+    sslContinuationBias: 0,
+    sslExitBias: 0,
+    sslRiskHigh: 0,
+    sslRiskLow: 0,
+    sslEntryExtended: 0,
+    sslEntryFar: 0,
+    tvConfluenceBias: 0,
+    tvConfluenceScore: 0,
   };
 }
 

@@ -465,6 +465,41 @@ function getMetricTone(value: number): string {
   return value >= 0 ? "text-emerald-400" : "text-rose-400";
 }
 
+const TRADINGVIEW_FEATURE_KEYS = [
+  "qqeBias",
+  "qqePrimaryDelta",
+  "qqeSecondaryDelta",
+  "qqeUpSignal",
+  "qqeDownSignal",
+  "sslBaselineBias",
+  "sslContinuationBias",
+  "sslExitBias",
+  "sslRiskHigh",
+  "sslRiskLow",
+  "sslEntryExtended",
+  "sslEntryFar",
+  "tvConfluenceBias",
+  "tvConfluenceScore",
+] as const;
+
+function prioritizeFeatureEntries(
+  snapshot: Record<string, unknown> | null,
+  limit: number,
+): Array<[string, unknown]> {
+  if (!snapshot) return [];
+  const entries = Object.entries(snapshot);
+  return entries
+    .sort(([leftKey], [rightKey]) => {
+      const leftIndex = TRADINGVIEW_FEATURE_KEYS.indexOf(leftKey as (typeof TRADINGVIEW_FEATURE_KEYS)[number]);
+      const rightIndex = TRADINGVIEW_FEATURE_KEYS.indexOf(rightKey as (typeof TRADINGVIEW_FEATURE_KEYS)[number]);
+      const normalizedLeft = leftIndex === -1 ? Number.MAX_SAFE_INTEGER : leftIndex;
+      const normalizedRight = rightIndex === -1 ? Number.MAX_SAFE_INTEGER : rightIndex;
+      if (normalizedLeft !== normalizedRight) return normalizedLeft - normalizedRight;
+      return leftKey.localeCompare(rightKey);
+    })
+    .slice(0, limit);
+}
+
 function getOutcomeRowTone(outcome: TradeLogEntry["outcome"]): string {
   if (outcome === "win") return "bg-emerald-500/[0.04]";
   if (outcome === "loss") return "bg-rose-500/[0.04]";
@@ -1604,7 +1639,7 @@ export default function AnalyticsPage() {
                   <DetailPanel title="Feature Snapshot">
                     {selectedSignal.featureSnapshot ? (
                       <div className="grid gap-2 sm:grid-cols-2">
-                        {Object.entries(selectedSignal.featureSnapshot).slice(0, 16).map(([key, value]) => (
+                        {prioritizeFeatureEntries(selectedSignal.featureSnapshot, 18).map(([key, value]) => (
                           <div key={key} className="rounded border border-slate-900 bg-[#030712] px-2 py-2">
                             <div className="text-[10px] uppercase tracking-[0.14em] text-slate-500">{key}</div>
                             <div className="mt-1 font-mono text-[11px] text-slate-200">
@@ -1836,7 +1871,7 @@ export default function AnalyticsPage() {
                               <DetailPanel title="Feature Snapshot">
                                 {trade.featureSnapshot ? (
                                   <div className="grid gap-2 sm:grid-cols-2">
-                                    {Object.entries(trade.featureSnapshot).slice(0, 12).map(([key, value]) => (
+                                    {prioritizeFeatureEntries(trade.featureSnapshot, 12).map(([key, value]) => (
                                       <div key={key} className="rounded border border-slate-900 bg-[#030712] px-2 py-2">
                                         <div className="text-[10px] uppercase tracking-[0.14em] text-slate-500">{key}</div>
                                         <div className="mt-1 font-mono text-[11px] text-slate-200">

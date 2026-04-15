@@ -1,16 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
+import {
+  computeTradingViewIndicatorSnapshot,
+  computeSslHybrid,
+  type IndicatorBar,
+  type TradingViewIndicatorSnapshot,
+} from "@shared/indicators/tradingview-hybrid";
 import { DISPLAY_TIMEZONE } from "@shared/toronto-time";
 import {
   createChart,
   CandlestickSeries,
+  LineSeries,
   ColorType,
   isBusinessDay,
   TickMarkType,
   type IChartApi,
   type ISeriesApi,
   type CandlestickData,
+  type LineData,
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
@@ -168,6 +176,26 @@ function barsToCandles(rows: BarRow[]): CandlestickData[] {
   }));
 }
 
+function candlesToIndicatorBars(rows: CandlestickData[]): IndicatorBar[] {
+  return rows.map((row) => ({
+    o: row.open,
+    h: row.high,
+    l: row.low,
+    c: row.close,
+    t: typeof row.time === "number" ? new Date(row.time * 1000).toISOString() : String(row.time),
+  }));
+}
+
+function mapLineSeriesData(
+  candles: CandlestickData[],
+  values: Array<number | null>,
+): LineData<Time>[] {
+  return candles.flatMap((candle, index) => {
+    const value = values[index];
+    return value == null ? [] : [{ time: candle.time, value }];
+  });
+}
+
 function SymbolCandles({
   symbol,
   initialRows,
@@ -182,7 +210,26 @@ function SymbolCandles({
   const wrapRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const baselineSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const sslSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const exitSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const candlesRef = useRef<CandlestickData[]>([]);
+  const [indicatorSnapshot, setIndicatorSnapshot] = useState<TradingViewIndicatorSnapshot | null>(null);
+
+  const updateIndicatorState = (candles: CandlestickData[]) => {
+    const indicatorBars = candlesToIndicatorBars(candles);
+    const snapshot = computeTradingViewIndicatorSnapshot({
+      qqeBars: indicatorBars,
+      sslBars: indicatorBars,
+      qqeTimeframe: timeframe,
+      sslTimeframe: timeframe,
+    });
+    const ssl = computeSslHybrid(indicatorBars);
+    baselineSeriesRef.current?.setData(mapLineSeriesData(candles, ssl.series.baseline));
+    sslSeriesRef.current?.setData(mapLineSeriesData(candles, ssl.series.ssl1));
+    exitSeriesRef.current?.setData(mapLineSeriesData(candles, ssl.series.exitLine));
+    setIndicatorSnapshot(snapshot);
+  };
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -217,9 +264,31 @@ function SymbolCandles({
       wickUpColor: "#22c55e",
       wickDownColor: "#ef4444",
     });
+    const baselineSeries = chart.addSeries(LineSeries, {
+      color: "#00c3ff",
+      lineWidth: 2,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+    const sslSeries = chart.addSeries(LineSeries, {
+      color: "#94a3b8",
+      lineWidth: 1,
+      lineStyle: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+    const exitSeries = chart.addSeries(LineSeries, {
+      color: "#ff0062",
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
 
     chartRef.current = chart;
     seriesRef.current = series;
+    baselineSeriesRef.current = baselineSeries;
+    sslSeriesRef.current = sslSeries;
+    exitSeriesRef.current = exitSeries;
 
     const ro = new ResizeObserver(() => {
       if (!wrapRef.current || !chartRef.current) return;
@@ -232,6 +301,9 @@ function SymbolCandles({
       chart.remove();
       chartRef.current = null;
       seriesRef.current = null;
+      baselineSeriesRef.current = null;
+      sslSeriesRef.current = null;
+      exitSeriesRef.current = null;
       candlesRef.current = [];
     };
   }, [symbol, timeframe]);
@@ -242,6 +314,7 @@ function SymbolCandles({
     const cd = barsToCandles(initialRows);
     candlesRef.current = cd;
     series.setData(cd);
+    updateIndicatorState(cd);
     chartRef.current?.timeScale().fitContent();
   }, [initialRows]);
 
@@ -264,6 +337,7 @@ function SymbolCandles({
       };
       candlesRef.current = [...list, bar];
       series.update(bar);
+      updateIndicatorState(candlesRef.current);
       return;
     }
 
@@ -277,14 +351,56 @@ function SymbolCandles({
       };
       candlesRef.current = [...list.slice(0, -1), bar];
       series.update(bar);
+      updateIndicatorState(candlesRef.current);
     }
   }, [liveTick, timeframe]);
 
   return (
-    <div
-      ref={wrapRef}
-      className="w-full min-h-[280px] rounded-md border border-border/60 bg-zinc-950"
-    />
+    <div className="space-y-2">
+      {indicatorSnapshot ? (
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+          <Badge
+            variant="outline"
+            className={
+              indicatorSnapshot.qqe.upSignal
+                ? "border-cyan-500/40 text-cyan-400"
+                : indicatorSnapshot.qqe.downSignal
+                  ? "border-rose-500/40 text-rose-400"
+                  : "border-slate-700/60 text-slate-300"
+            }
+          >
+            {indicatorSnapshot.qqe.upSignal
+              ? "QQE UP"
+              : indicatorSnapshot.qqe.downSignal
+                ? "QQE DOWN"
+                : `QQE ${indicatorSnapshot.qqe.bias.toUpperCase()}`}
+          </Badge>
+          <Badge
+            variant="outline"
+            className={
+              indicatorSnapshot.ssl.baselineBias === "bullish"
+                ? "border-cyan-500/40 text-cyan-400"
+                : indicatorSnapshot.ssl.baselineBias === "bearish"
+                  ? "border-rose-500/40 text-rose-400"
+                  : "border-slate-700/60 text-slate-300"
+            }
+          >
+            SSL {indicatorSnapshot.ssl.baselineBias.toUpperCase()}
+          </Badge>
+          <Badge variant="outline" className="border-slate-700/60 text-slate-300">
+            Risk {indicatorSnapshot.ssl.riskLevel.toUpperCase()}
+          </Badge>
+          <Badge variant="outline" className="border-slate-700/60 text-slate-300">
+            Entry {indicatorSnapshot.ssl.entryDistance.toUpperCase()}
+          </Badge>
+          <span className="text-[10px] text-muted-foreground">{indicatorSnapshot.summary}</span>
+        </div>
+      ) : null}
+      <div
+        ref={wrapRef}
+        className="w-full min-h-[280px] rounded-md border border-border/60 bg-zinc-950"
+      />
+    </div>
   );
 }
 

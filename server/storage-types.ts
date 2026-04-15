@@ -87,8 +87,19 @@ export interface IStorage {
   getRecentClosedTrades(limit?: number, userId?: number): Promise<Trade[]>;
   getMLReadinessStats(userId?: number): Promise<MlReadinessStats>;
   getTodayTradeCountBySymbol(userId: number, symbol: string, dayYmd: string): Promise<number>;
+  getLastCloseTimeForUnderlying(userId: number, underlying: string): Promise<Date | null>;
+  getTradesWithPendingClose(userId?: number): Promise<Trade[]>;
   createTrade(trade: InsertTrade, userId?: number): Promise<Trade>;
+  createTradeIfBelowDailySymbolCap(
+    trade: InsertTrade,
+    userId: number,
+    dayYmd: string,
+    maxTrades: number,
+  ): Promise<{ trade: Trade | null; currentCount: number }>;
   updateTrade(id: number, updates: Partial<Trade>, userId?: number): Promise<Trade | undefined>;
+  setPendingCloseOrder(tradeId: number, orderId: string, userId?: number): Promise<void>;
+  clearPendingCloseOrder(tradeId: number, userId?: number): Promise<void>;
+  confirmTradeClosed(tradeId: number, fillPrice: number, fillTime: string, userId?: number): Promise<void>;
 
   getAgentReward(userId?: number): Promise<AgentReward | undefined>;
   updateAgentReward(reward: Partial<InsertAgentReward>, userId?: number): Promise<AgentReward>;

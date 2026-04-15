@@ -176,7 +176,15 @@ type MlTelemetryFeatureKey =
   | "volatilityPct"
   | "volumeBias"
   | "regimeConfidence"
-  | "regimeBias";
+  | "regimeBias"
+  | "qqeBias"
+  | "qqePrimaryDelta"
+  | "qqeSecondaryDelta"
+  | "sslBaselineBias"
+  | "sslContinuationBias"
+  | "sslExitBias"
+  | "tvConfluenceBias"
+  | "tvConfluenceScore";
 
 type MlTrainingFeatureKey =
   | "signalStrength"
@@ -189,7 +197,21 @@ type MlTrainingFeatureKey =
   | "strategyIsMomentum"
   | "strategyIsMeanReversion"
   | "strategyIsSentiment"
-  | "strategyIsOptions";
+  | "strategyIsOptions"
+  | "qqeBias"
+  | "qqePrimaryDelta"
+  | "qqeSecondaryDelta"
+  | "qqeUpSignal"
+  | "qqeDownSignal"
+  | "sslBaselineBias"
+  | "sslContinuationBias"
+  | "sslExitBias"
+  | "sslRiskHigh"
+  | "sslRiskLow"
+  | "sslEntryExtended"
+  | "sslEntryFar"
+  | "tvConfluenceBias"
+  | "tvConfluenceScore";
 
 type MlTelemetryFeatureRecord = Record<MlTelemetryFeatureKey, number | null>;
 type MlTrainingFeatureRecord = Record<MlTrainingFeatureKey, number | null>;
@@ -271,6 +293,14 @@ const TELEMETRY_FEATURE_LABELS: Record<MlTelemetryFeatureKey, string> = {
   volumeBias: "Volume bias",
   regimeConfidence: "Regime confidence",
   regimeBias: "Regime bias",
+  qqeBias: "QQE bias",
+  qqePrimaryDelta: "QQE primary delta",
+  qqeSecondaryDelta: "QQE secondary delta",
+  sslBaselineBias: "SSL baseline bias",
+  sslContinuationBias: "SSL continuation bias",
+  sslExitBias: "SSL exit bias",
+  tvConfluenceBias: "TV confluence bias",
+  tvConfluenceScore: "TV confluence score",
 };
 
 const TRAINING_FEATURE_LABELS: Record<MlTrainingFeatureKey, string> = {
@@ -285,6 +315,20 @@ const TRAINING_FEATURE_LABELS: Record<MlTrainingFeatureKey, string> = {
   strategyIsMeanReversion: "Strategy is mean reversion",
   strategyIsSentiment: "Strategy is sentiment",
   strategyIsOptions: "Strategy is options",
+  qqeBias: "QQE bias",
+  qqePrimaryDelta: "QQE primary delta",
+  qqeSecondaryDelta: "QQE secondary delta",
+  qqeUpSignal: "QQE up signal",
+  qqeDownSignal: "QQE down signal",
+  sslBaselineBias: "SSL baseline bias",
+  sslContinuationBias: "SSL continuation bias",
+  sslExitBias: "SSL exit bias",
+  sslRiskHigh: "SSL high risk",
+  sslRiskLow: "SSL low risk",
+  sslEntryExtended: "SSL entry extended",
+  sslEntryFar: "SSL entry far",
+  tvConfluenceBias: "TV confluence bias",
+  tvConfluenceScore: "TV confluence score",
 };
 
 const TELEMETRY_FEATURE_KEYS = Object.keys(TELEMETRY_FEATURE_LABELS) as MlTelemetryFeatureKey[];
@@ -1390,6 +1434,20 @@ function deriveTrainingFeatures(
     strategyIsMeanReversion: strategy === "mean_reversion" ? 1 : 0,
     strategyIsSentiment: strategy === "sentiment" ? 1 : 0,
     strategyIsOptions: strategy === "options" ? 1 : 0,
+    qqeBias: readNumericFeature(parsed, "qqeBias"),
+    qqePrimaryDelta: readNumericFeature(parsed, "qqePrimaryDelta"),
+    qqeSecondaryDelta: readNumericFeature(parsed, "qqeSecondaryDelta"),
+    qqeUpSignal: readNumericFeature(parsed, "qqeUpSignal"),
+    qqeDownSignal: readNumericFeature(parsed, "qqeDownSignal"),
+    sslBaselineBias: readNumericFeature(parsed, "sslBaselineBias"),
+    sslContinuationBias: readNumericFeature(parsed, "sslContinuationBias"),
+    sslExitBias: readNumericFeature(parsed, "sslExitBias"),
+    sslRiskHigh: readNumericFeature(parsed, "sslRiskHigh"),
+    sslRiskLow: readNumericFeature(parsed, "sslRiskLow"),
+    sslEntryExtended: readNumericFeature(parsed, "sslEntryExtended"),
+    sslEntryFar: readNumericFeature(parsed, "sslEntryFar"),
+    tvConfluenceBias: readNumericFeature(parsed, "tvConfluenceBias"),
+    tvConfluenceScore: readNumericFeature(parsed, "tvConfluenceScore"),
   };
 }
 

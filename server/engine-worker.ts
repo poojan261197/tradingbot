@@ -3,7 +3,7 @@ import { initStorage, storage } from "./storage";
 import type { EngineRuntimeSnapshot } from "./trading-engine";
 import {
   applyUserTuningSettingsToEnv,
-  resolveEffectiveUserTuningSettings,
+  ensureTuningKeysExist,
 } from "./tuning-config";
 
 type WorkerMessage =
@@ -62,8 +62,7 @@ async function shutdown(): Promise<void> {
 
 async function main(): Promise<void> {
   await initStorage();
-  const savedTuning = await storage.getUserTuningConfig(userId);
-  const effectiveTuning = resolveEffectiveUserTuningSettings(savedTuning?.settingsJson);
+  const effectiveTuning = await ensureTuningKeysExist(userId, storage);
   applyUserTuningSettingsToEnv(effectiveTuning);
   tradingEngine = await import("./trading-engine");
   await tradingEngine.startTradingEngine(userId);

@@ -38,6 +38,15 @@ import { torontoDateKeyFromIso, torontoTodayYmd } from "@shared/toronto-time";
 
 export type { IStorage } from "./storage-types";
 
+function extractUnderlyingSymbolKey(symbol: string): string {
+  const trimmed = symbol.trim().toUpperCase();
+  const optionMatch = trimmed.match(/^([A-Z]+)\d{6}[CP]\d{8}$/);
+  if (optionMatch) return optionMatch[1];
+  const prefixedLetters = trimmed.match(/^([A-Z]+)\d/);
+  if (prefixedLetters) return prefixedLetters[1];
+  return trimmed.replace(/[^A-Z0-9]/g, "");
+}
+
 export class MemStorage implements IStorage {
   private users: Map<number, UserRow> = new Map();
   private userId = 1;
@@ -285,6 +294,37 @@ export class MemStorage implements IStorage {
     ).length;
   }
 
+  async getLastCloseTimeForUnderlying(userId: number, underlying: string): Promise<Date | null> {
+    const normalizedUnderlying = extractUnderlyingSymbolKey(underlying);
+    const mostRecent = Array.from(this.trades.values())
+      .filter((trade) => trade.userId === userId && trade.status === "closed")
+      .sort(
+        (a, b) =>
+          new Date(b.closedAt ?? b.timestamp).getTime() - new Date(a.closedAt ?? a.timestamp).getTime(),
+      )
+      .find((trade) => extractUnderlyingSymbolKey(trade.symbol) === normalizedUnderlying);
+
+    if (!mostRecent) return null;
+    const parsed = new Date(mostRecent.closedAt ?? mostRecent.timestamp);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  async getTradesWithPendingClose(userId = 1): Promise<Trade[]> {
+    return Array.from(this.trades.values())
+      .filter(
+        (trade) =>
+          trade.userId === userId &&
+          trade.status === "open" &&
+          typeof trade.pendingCloseOrderId === "string" &&
+          trade.pendingCloseOrderId.trim().length > 0,
+      )
+      .sort(
+        (a, b) =>
+          new Date(b.pendingCloseSince ?? b.timestamp).getTime() -
+          new Date(a.pendingCloseSince ?? a.timestamp).getTime(),
+      );
+  }
+
   async createTrade(trade: InsertTrade, userId = 1): Promise<Trade> {
     const id = this.tradeId++;
     const newTrade: Trade = {
@@ -302,9 +342,28 @@ export class MemStorage implements IStorage {
       mlModel: trade.mlModel ?? null,
       mlFeaturesJson: trade.mlFeaturesJson ?? null,
       explorationTrade: trade.explorationTrade ?? false,
+      pendingCloseOrderId: trade.pendingCloseOrderId ?? null,
+      pendingCloseSince: trade.pendingCloseSince ?? null,
     };
     this.trades.set(id, newTrade);
     return newTrade;
+  }
+
+  async createTradeIfBelowDailySymbolCap(
+    trade: InsertTrade,
+    userId: number,
+    dayYmd: string,
+    maxTrades: number,
+  ): Promise<{ trade: Trade | null; currentCount: number }> {
+    const currentCount = await this.getTodayTradeCountBySymbol(userId, trade.symbol, dayYmd);
+    if (currentCount >= maxTrades) {
+      return { trade: null, currentCount };
+    }
+    const created = await this.createTrade(trade, userId);
+    return {
+      trade: created,
+      currentCount: currentCount + 1,
+    };
   }
 
   async updateTrade(id: number, updates: Partial<Trade>, userId = 1): Promise<Trade | undefined> {
@@ -313,6 +372,47 @@ export class MemStorage implements IStorage {
     const updated = { ...trade, ...updates };
     this.trades.set(id, updated);
     return updated;
+  }
+
+  async setPendingCloseOrder(tradeId: number, orderId: string, userId = 1): Promise<void> {
+    await this.updateTrade(
+      tradeId,
+      {
+        pendingCloseOrderId: orderId,
+        pendingCloseSince: new Date().toISOString(),
+      },
+      userId,
+    );
+  }
+
+  async clearPendingCloseOrder(tradeId: number, userId = 1): Promise<void> {
+    await this.updateTrade(
+      tradeId,
+      {
+        pendingCloseOrderId: null,
+        pendingCloseSince: null,
+      },
+      userId,
+    );
+  }
+
+  async confirmTradeClosed(
+    tradeId: number,
+    fillPrice: number,
+    fillTime: string,
+    userId = 1,
+  ): Promise<void> {
+    await this.updateTrade(
+      tradeId,
+      {
+        exitPrice: fillPrice,
+        status: "closed",
+        closedAt: fillTime,
+        pendingCloseOrderId: null,
+        pendingCloseSince: null,
+      },
+      userId,
+    );
   }
 
   async getAgentReward(userId = 1): Promise<AgentReward | undefined> {

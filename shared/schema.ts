@@ -45,6 +45,8 @@ export const trades = sqliteTable("trades", {
   explorationTrade: integer("exploration_trade", { mode: "boolean" }).notNull().default(false),
   timestamp: text("timestamp").notNull(),
   closedAt: text("closed_at"),
+  pendingCloseOrderId: text("pending_close_order_id"),
+  pendingCloseSince: text("pending_close_since"),
 });
 
 export const agentRewards = sqliteTable("agent_rewards", {

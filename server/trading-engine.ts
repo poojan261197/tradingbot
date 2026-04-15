@@ -1,7 +1,12 @@
 import { storage } from "./storage";
 import type { Trade, InsertTrade, InsertSignal, MlRuntimeConfigRow } from "@shared/schema";
 import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
-import { torontoCalendarYmd, torontoTodayYmd } from "@shared/toronto-time";
+import {
+  computeTradingViewIndicatorSnapshot,
+  type IndicatorBar,
+  type TradingViewIndicatorSnapshot,
+} from "@shared/indicators/tradingview-hybrid";
+import { DISPLAY_TIMEZONE, torontoCalendarYmd, torontoTodayYmd } from "@shared/toronto-time";
 import { DEFAULT_CRYPTO_WATCHLIST, DEFAULT_STOCK_WATCHLIST } from "./default-watchlists";
 import * as alpaca from "./alpaca-client";
 import * as alpacaMarketStream from "./alpaca-market-stream";
@@ -259,6 +264,30 @@ const CONTRACT_DAILY_MAX = parseEnvInt("CONTRACT_DAILY_MAX", 1, {
   min: 1,
   max: 20,
 });
+const UNDERLYING_COOLDOWN_MINUTES = parseEnvInt("UNDERLYING_COOLDOWN_MINUTES", 30, {
+  min: 0,
+  max: 24 * 60,
+});
+const MIN_HOLD_BEFORE_CLOSE_SECONDS = parseEnvInt("MIN_HOLD_BEFORE_CLOSE_SECONDS", 120, {
+  min: 0,
+  max: 600,
+});
+const OPTIONS_CUTOFF_HOUR = parseEnvInt("OPTIONS_CUTOFF_HOUR", 11, {
+  min: 0,
+  max: 23,
+});
+const TV_INDICATORS_ENABLED =
+  process.env.TV_INDICATORS_ENABLED !== "0" && process.env.TV_INDICATORS_ENABLED !== "false";
+const TV_QQE_TIMEFRAME = (process.env.TV_QQE_TIMEFRAME || "15Min").trim();
+const TV_SSL_TIMEFRAME = (process.env.TV_SSL_TIMEFRAME || "1Hour").trim();
+const TV_INDICATOR_BAR_LIMIT = parseEnvInt("TV_INDICATOR_BAR_LIMIT", 160, {
+  min: 50,
+  max: 500,
+});
+const TV_INDICATOR_REFRESH_MS = parseEnvInt("TV_INDICATOR_REFRESH_MS", 300_000, {
+  min: 60_000,
+  max: 3_600_000,
+});
 const BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN =
   process.env.BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN !== "0" &&
   process.env.BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN !== "false";
@@ -287,6 +316,7 @@ const SIGNAL_OUTCOME_REFRESH_MS = parseEnvInt("SIGNAL_OUTCOME_REFRESH_MS", 120_0
   min: 30_000,
   max: 3_600_000,
 });
+const PENDING_CLOSE_POLL_MS = 10_000;
 const REGIME_REFRESH_MINUTES = parseEnvInt("REGIME_REFRESH_MINUTES", 15, {
   min: 5,
   max: 120,
@@ -350,9 +380,12 @@ const WS_HEALTH_MAX_AGE_MS = Math.min(
 let historicalBars: Record<string, number[]> = {};
 let historicalRegimeBars: Record<string, RegimeBar[]> = {};
 let cachedMarketRegimes: Record<string, MarketRegimeSnapshot> = {};
+let cachedTradingViewIndicators: Record<string, TradingViewIndicatorSnapshot> = {};
+let lastTradingViewIndicatorRefreshAt = 0;
 
 // Marks (premium per share) for open option legs — refreshed each engine tick
 let cachedOptionMarks: Record<string, number> = {};
+const activeTradeSubmissionLocks = new Set<string>();
 
 async function refreshOpenOptionMarks(): Promise<void> {
   const open = await storage.getOpenTrades(currentEngineUserId());
@@ -421,6 +454,34 @@ function refreshAllRegimes(): void {
   for (const symbol of [...WATCHLIST_STOCKS, ...CRYPTO_SYMBOLS]) {
     refreshRegime(symbol);
   }
+}
+
+function toIndicatorBars(bars: alpaca.StockBar[]): IndicatorBar[] {
+  return [...bars]
+    .sort((left, right) => new Date(left.t).getTime() - new Date(right.t).getTime())
+    .map((bar) => ({
+    o: bar.o,
+    h: bar.h,
+    l: bar.l,
+    c: bar.c,
+    v: bar.v,
+    t: bar.t,
+    }));
+}
+
+function getTradingViewIndicatorSnapshot(symbol: string): TradingViewIndicatorSnapshot | null {
+  return cachedTradingViewIndicators[symbol] ?? null;
+}
+
+function buildTradingViewRuntimeNote(
+  snapshot: TradingViewIndicatorSnapshot | null | undefined,
+): string | null {
+  if (!snapshot || (!snapshot.qqe.available && !snapshot.ssl.available)) return null;
+  const confluence =
+    snapshot.confluenceBias === "neutral"
+      ? "TV neutral"
+      : `TV ${snapshot.confluenceBias} ${Math.round(Math.abs(snapshot.confluenceScore) * 100)}%`;
+  return `${confluence} [${snapshot.summary}]`;
 }
 
 function appendRegimeContext(
@@ -739,6 +800,64 @@ async function seedHistoricalBars(): Promise<void> {
   }
 }
 
+async function refreshTradingViewIndicatorSnapshots(force = false): Promise<void> {
+  if (!TV_INDICATORS_ENABLED) return;
+  const now = Date.now();
+  if (!force && now - lastTradingViewIndicatorRefreshAt < TV_INDICATOR_REFRESH_MS) {
+    return;
+  }
+
+  const stockTimeframes = new Set([TV_QQE_TIMEFRAME, TV_SSL_TIMEFRAME]);
+  const cryptoTimeframes = new Set([TV_QQE_TIMEFRAME, TV_SSL_TIMEFRAME]);
+  const stockBarsByTimeframe = new Map<string, Record<string, alpaca.StockBar[]>>();
+  const cryptoBarsByTimeframe = new Map<string, Record<string, alpaca.StockBar[]>>();
+
+  try {
+    for (const timeframe of Array.from(stockTimeframes)) {
+      stockBarsByTimeframe.set(
+        timeframe,
+        await alpaca.getStockBars(
+          WATCHLIST_STOCKS,
+          timeframe,
+          TV_INDICATOR_BAR_LIMIT,
+          currentEngineUserId(),
+        ),
+      );
+    }
+    for (const timeframe of Array.from(cryptoTimeframes)) {
+      cryptoBarsByTimeframe.set(
+        timeframe,
+        await alpaca.getCryptoBars(
+          CRYPTO_SYMBOLS,
+          timeframe,
+          TV_INDICATOR_BAR_LIMIT,
+          currentEngineUserId(),
+        ),
+      );
+    }
+
+    const nextSnapshots: Record<string, TradingViewIndicatorSnapshot> = {};
+    for (const symbol of [...WATCHLIST_STOCKS, ...CRYPTO_SYMBOLS]) {
+      const barsByTimeframe = symbol.includes("/") ? cryptoBarsByTimeframe : stockBarsByTimeframe;
+      const qqeBars = toIndicatorBars(barsByTimeframe.get(TV_QQE_TIMEFRAME)?.[symbol] ?? []);
+      const sslBars = toIndicatorBars(barsByTimeframe.get(TV_SSL_TIMEFRAME)?.[symbol] ?? []);
+      nextSnapshots[symbol] = computeTradingViewIndicatorSnapshot({
+        qqeBars,
+        sslBars,
+        qqeTimeframe: TV_QQE_TIMEFRAME,
+        sslTimeframe: TV_SSL_TIMEFRAME,
+      });
+    }
+
+    cachedTradingViewIndicators = nextSnapshots;
+    lastTradingViewIndicatorRefreshAt = now;
+  } catch (error) {
+    console.warn(
+      `[TV INDICATORS] Refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 async function refreshIntradayRegimeBars(): Promise<void> {
   try {
     const [stockSnaps, cryptoSnaps] = await Promise.all([
@@ -798,6 +917,22 @@ function resolveUnderlyingSymbolKey(symbol: string): string {
   const prefixedLetters = trimmed.match(/^([A-Z]+)\d/);
   if (prefixedLetters) return prefixedLetters[1];
   return normalizeBrokerSymbol(trimmed);
+}
+
+function getTorontoHour(date: Date = new Date()): number {
+  const hour = parseInt(
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: DISPLAY_TIMEZONE,
+      hour: "2-digit",
+      hour12: false,
+    }).format(date),
+    10,
+  );
+  return Number.isFinite(hour) ? hour : 0;
+}
+
+function buildTradeSubmissionLockKey(symbol: string): string {
+  return `${currentEngineUserId()}:${torontoTodayYmd()}:${normalizeBrokerSymbol(symbol)}`;
 }
 
 function findRecentSymbolCooldownTrade(
@@ -1775,6 +1910,7 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       limitPrice = undefined;
     }
 
+    const baseUnderlying = resolveUnderlyingSymbolKey(orderSymbol);
     const todayContractTrades = await storage.getTodayTradeCountBySymbol(
       currentEngineUserId(),
       orderSymbol,
@@ -1807,79 +1943,167 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       return null;
     }
 
-    console.log(
-      `[TRADE] Submitting ${orderSide} ${quantity} ${orderSymbol} @ ~$${entryUnitPrice} (${signal.strategy}, conf=${effectiveConfidence.toFixed(2)}, type=${tradeType})`,
-    );
-
-    await alpaca.cancelOppositeSideOpenOrders(orderSymbol, orderSide, currentEngineUserId());
-
-    const order = await alpaca.submitOrder({
-      symbol: orderSymbol,
-      qty: quantity,
-      side: orderSide,
-      type: orderType,
-      time_in_force: isCrypto ? "gtc" : "day",
-      limit_price: limitPrice,
-    }, currentEngineUserId());
-
-    const filledQty = parseFloat(order.filled_qty);
-    if (!Number.isNaN(filledQty) && filledQty > 0) {
-      quantity = filledQty;
+    if (UNDERLYING_COOLDOWN_MINUTES > 0) {
+      const lastUnderlyingClose = await storage.getLastCloseTimeForUnderlying(
+        currentEngineUserId(),
+        baseUnderlying,
+      );
+      if (lastUnderlyingClose) {
+        const minutesSinceClose = (Date.now() - lastUnderlyingClose.getTime()) / 60_000;
+        if (minutesSinceClose >= 0 && minutesSinceClose < UNDERLYING_COOLDOWN_MINUTES) {
+          await storage.createSignal(
+            {
+              symbol: orderSymbol,
+              strategy: signal.strategy,
+              ...buildSignalPersistenceMetadata(
+                {
+                  symbol: orderSymbol,
+                  baseSymbol: signal.baseSymbol ?? signal.symbol,
+                  assetType: signal.assetType ?? (signal.symbol.includes("/") ? "crypto" : "stock"),
+                  referencePrice: entryUnitPrice,
+                  mlFeatures: signal.mlFeatures,
+                },
+                null,
+              ),
+              reason: appendRegimeContext(
+                `FILTERED: Underlying cooldown: ${baseUnderlying} last closed ${minutesSinceClose.toFixed(0)}m ago. ${signal.reason}`,
+                marketRegime,
+              ),
+              ...buildSignalSnapshotFields(signal, "filtered"),
+              timestamp: new Date().toISOString(),
+            },
+            currentEngineUserId(),
+          );
+          return null;
+        }
+      }
     }
 
-    const filledAvgPrice = parseFloat(order.filled_avg_price ?? "");
-    if (!Number.isNaN(filledAvgPrice) && filledAvgPrice > 0) {
-      entryUnitPrice = filledAvgPrice;
-    }
-
-    const tradeFeatures =
-      signal.mlFeatures == null
-        ? null
-        : {
-            ...signal.mlFeatures,
-            explorationTrade: signal.explorationTrade ? 1 : 0,
-          };
-
-    const trade: InsertTrade = {
-      symbol: orderSymbol,
-      side: orderSide,
-      type: tradeType,
-      strategy: signal.strategy,
-      quantity,
-      entryPrice: entryUnitPrice,
-      exitPrice: null,
-      pnl: null,
-      status: "open",
-      signal: `${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}`,
-      confidence: effectiveConfidence,
-      ...mlTelemetry,
-      mlFeaturesJson: serializeMlFeatures(tradeFeatures),
-      explorationTrade: signal.explorationTrade ?? false,
-      timestamp: new Date().toISOString(),
-      closedAt: null,
-    };
-
-    const created = await storage.createTrade(trade, currentEngineUserId());
-    if (signal.shadowEvaluationId != null) {
-      await storage.updateShadowEvaluation(signal.shadowEvaluationId, {
-        tradeId: created.id,
-      }, currentEngineUserId());
-    }
-
-    try {
+    const tradeLockKey = buildTradeSubmissionLockKey(orderSymbol);
+    if (activeTradeSubmissionLocks.has(tradeLockKey)) {
       await storage.createSignal({
-        symbol: signal.symbol,
+        symbol: orderSymbol,
         strategy: signal.strategy,
-        ...buildSignalPersistenceMetadata(signal),
-        reason: `EXECUTED: ${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote} (Order ID: ${order.id}; ${orderSymbol})${marketRegime ? ` [Regime: ${marketRegime.summary}]` : ""}`,
-        ...buildSignalSnapshotFields(signal, "executed"),
+        ...buildSignalPersistenceMetadata(
+          {
+            symbol: orderSymbol,
+            baseSymbol: signal.baseSymbol ?? signal.symbol,
+            assetType: signal.assetType ?? (signal.symbol.includes("/") ? "crypto" : "stock"),
+            referencePrice: entryUnitPrice,
+            mlFeatures: signal.mlFeatures,
+          },
+          null,
+        ),
+        reason: appendRegimeContext(
+          `EXECUTION BLOCKED: Trade submission already in progress for ${orderSymbol}. ${signal.reason}`,
+          marketRegime,
+        ),
+        ...buildSignalSnapshotFields(signal, "execution_blocked"),
         timestamp: new Date().toISOString(),
       }, currentEngineUserId());
-    } catch (e) {
-      console.error("[signals] createSignal (executed) failed:", e);
+      return null;
     }
 
-    return created;
+    activeTradeSubmissionLocks.add(tradeLockKey);
+
+    try {
+      console.log(
+        `[TRADE] Submitting ${orderSide} ${quantity} ${orderSymbol} @ ~$${entryUnitPrice} (${signal.strategy}, conf=${effectiveConfidence.toFixed(2)}, type=${tradeType})`,
+      );
+
+      await alpaca.cancelOppositeSideOpenOrders(orderSymbol, orderSide, currentEngineUserId());
+
+      const order = await alpaca.submitOrder({
+        symbol: orderSymbol,
+        qty: quantity,
+        side: orderSide,
+        type: orderType,
+        time_in_force: isCrypto ? "gtc" : "day",
+        limit_price: limitPrice,
+      }, currentEngineUserId());
+
+      const filledQty = parseFloat(order.filled_qty);
+      if (!Number.isNaN(filledQty) && filledQty > 0) {
+        quantity = filledQty;
+      }
+
+      const filledAvgPrice = parseFloat(order.filled_avg_price ?? "");
+      if (!Number.isNaN(filledAvgPrice) && filledAvgPrice > 0) {
+        entryUnitPrice = filledAvgPrice;
+      }
+
+      const tradeFeatures =
+        signal.mlFeatures == null
+          ? null
+          : {
+              ...signal.mlFeatures,
+              explorationTrade: signal.explorationTrade ? 1 : 0,
+            };
+
+      const trade: InsertTrade = {
+        symbol: orderSymbol,
+        side: orderSide,
+        type: tradeType,
+        strategy: signal.strategy,
+        quantity,
+        entryPrice: entryUnitPrice,
+        exitPrice: null,
+        pnl: null,
+        status: "open",
+        signal: `${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}`,
+        confidence: effectiveConfidence,
+        ...mlTelemetry,
+        mlFeaturesJson: serializeMlFeatures(tradeFeatures),
+        explorationTrade: signal.explorationTrade ?? false,
+        timestamp: new Date().toISOString(),
+        closedAt: null,
+        pendingCloseOrderId: null,
+        pendingCloseSince: null,
+      };
+
+      const atomicCreate = await storage.createTradeIfBelowDailySymbolCap(
+        trade,
+        currentEngineUserId(),
+        torontoTodayYmd(),
+        CONTRACT_DAILY_MAX,
+      );
+      const created =
+        atomicCreate.trade ??
+        await storage.createTrade(
+          {
+            ...trade,
+            signal: `${trade.signal} [Atomic cap fallback after submit]`,
+          },
+          currentEngineUserId(),
+        );
+      if (atomicCreate.trade == null) {
+        console.warn(
+          `[TRADE] ${orderSymbol} order ${order.id} was accepted after the daily cap window closed; inserted tracking row to avoid orphaning the broker position`,
+        );
+      }
+      if (signal.shadowEvaluationId != null) {
+        await storage.updateShadowEvaluation(signal.shadowEvaluationId, {
+          tradeId: created.id,
+        }, currentEngineUserId());
+      }
+
+      try {
+        await storage.createSignal({
+          symbol: signal.symbol,
+          strategy: signal.strategy,
+          ...buildSignalPersistenceMetadata(signal),
+          reason: `EXECUTED: ${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote} (Order ID: ${order.id}; ${orderSymbol})${marketRegime ? ` [Regime: ${marketRegime.summary}]` : ""}`,
+          ...buildSignalSnapshotFields(signal, "executed"),
+          timestamp: new Date().toISOString(),
+        }, currentEngineUserId());
+      } catch (e) {
+        console.error("[signals] createSignal (executed) failed:", e);
+      }
+
+      return created;
+    } finally {
+      activeTradeSubmissionLocks.delete(tradeLockKey);
+    }
   } catch (err) {
     if (
       isCryptoSignal &&
@@ -2070,12 +2294,15 @@ async function finalizeClosedTrade(
     console.warn(`[CLOSE] Fill reconciliation failed for ${trade.symbol} (${params.logContext}):`, error);
   }
 
-  await storage.updateTrade(trade.id, {
-    exitPrice,
-    pnl: totalPnl,
-    status: "closed",
-    closedAt: params.closedAtIso,
-  }, currentEngineUserId());
+  await storage.confirmTradeClosed(trade.id, exitPrice, params.closedAtIso, currentEngineUserId());
+  await storage.updateTrade(
+    trade.id,
+    {
+      entryPrice,
+      pnl: totalPnl,
+    },
+    currentEngineUserId(),
+  );
   const resolvedShadowRows = await storage.resolveShadowEvaluationsForTrade(trade.id, {
     outcome: totalPnl > 0 ? "win" : "loss",
     pnl: totalPnl,
@@ -2130,7 +2357,7 @@ async function submitOptionCloseOrder(params: {
   side: "buy" | "sell";
   fallbackMark?: number | null;
   reason: string;
-}): Promise<void> {
+}): Promise<alpaca.AlpacaOrder> {
   const snapshots = await alpaca.getOptionContractSnapshots([params.symbol], currentEngineUserId());
   const snapshot = snapshots[params.symbol];
   const bid = snapshot?.latestQuote?.bp ?? 0;
@@ -2147,7 +2374,7 @@ async function submitOptionCloseOrder(params: {
     throw new Error(`No usable option quote available to close ${params.symbol}`);
   }
 
-  await alpaca.submitOrder({
+  const order = await alpaca.submitOrder({
     symbol: params.symbol,
     qty: params.qty,
     side: params.side,
@@ -2159,29 +2386,7 @@ async function submitOptionCloseOrder(params: {
   console.log(
     `[CLOSE] Submitted option limit ${params.side} ${params.qty} ${params.symbol} @ ${limitPrice} (${params.reason})`,
   );
-}
-
-async function closeOptionPositionViaBrokerPosition(params: {
-  trade: Trade;
-  matchedPosition?: alpaca.AlpacaPosition;
-  reason: string;
-}): Promise<boolean> {
-  if (!params.matchedPosition) {
-    return false;
-  }
-  try {
-    await alpaca.closePosition(params.trade.symbol, currentEngineUserId());
-    console.log(
-      `[CLOSE] Submitted broker close for option position ${params.trade.symbol} (${params.reason})`,
-    );
-    return true;
-  } catch (error) {
-    console.warn(
-      `[CLOSE] Broker close endpoint failed for ${params.trade.symbol}; falling back to option order`,
-      error,
-    );
-    return false;
-  }
+  return order;
 }
 
 async function markTradeClosedBySyncCorrection(
@@ -2189,12 +2394,14 @@ async function markTradeClosedBySyncCorrection(
   reason: string,
 ): Promise<boolean> {
   const closedAt = new Date().toISOString();
-  await storage.updateTrade(trade.id, {
-    exitPrice: trade.entryPrice,
-    pnl: trade.pnl ?? 0,
-    status: "closed",
-    closedAt,
-  }, currentEngineUserId());
+  await storage.confirmTradeClosed(trade.id, trade.entryPrice, closedAt, currentEngineUserId());
+  await storage.updateTrade(
+    trade.id,
+    {
+      pnl: trade.pnl ?? 0,
+    },
+    currentEngineUserId(),
+  );
   const resolvedShadowRows = await storage.resolveShadowEvaluationsForTrade(trade.id, {
     outcome: "loss",
     pnl: 0,
@@ -2243,6 +2450,12 @@ async function liquidateBotTrade(
       await syncAlpacaState();
       matchedPosition = findMatchingPosition(trade.symbol, cachedAlpacaPositions);
       if (!matchedPosition) {
+        if (trade.pendingCloseOrderId) {
+          console.log(
+            `[CLOSE] ${trade.symbol} broker position absent while pending close ${trade.pendingCloseOrderId} is in flight; awaiting fill confirmation`,
+          );
+          return false;
+        }
         return await markTradeClosedWithBrokerFillReconciliation(
           trade,
           `${reason}; broker position absent after live resync`,
@@ -2253,6 +2466,12 @@ async function liquidateBotTrade(
       await syncAlpacaState();
       matchedPosition = findMatchingPosition(trade.symbol, cachedAlpacaPositions);
       if (!matchedPosition) {
+        if (trade.pendingCloseOrderId) {
+          console.log(
+            `[CLOSE] ${trade.symbol} broker option position absent while pending close ${trade.pendingCloseOrderId} is in flight; awaiting fill confirmation`,
+          );
+          return false;
+        }
         return await markTradeClosedWithBrokerFillReconciliation(
           trade,
           `${reason}; broker position absent on live close confirmation`,
@@ -2286,29 +2505,24 @@ async function liquidateBotTrade(
     const sameSideOpenOrders = await alpaca.getOpenOrdersForSymbol(trade.symbol, 100, currentEngineUserId());
     const existingCloseOrder = sameSideOpenOrders.find((order) => order.side === side);
     if (existingCloseOrder) {
+      await storage.setPendingCloseOrder(trade.id, existingCloseOrder.id, currentEngineUserId());
       console.log(
         `[CLOSE] Existing ${side} close order ${existingCloseOrder.id} already open for ${trade.symbol}; waiting for fill`,
       );
       return false;
     }
 
+    let closeOrder: alpaca.AlpacaOrder;
     if (trade.type === "option" || isOptionAsset(trade.symbol, matchedPosition?.asset_class)) {
-      const closedViaBrokerPosition = await closeOptionPositionViaBrokerPosition({
-        trade,
-        matchedPosition,
+      closeOrder = await submitOptionCloseOrder({
+        symbol: trade.symbol,
+        qty: closeQty,
+        side: side as "buy" | "sell",
+        fallbackMark: mark,
         reason,
       });
-      if (!closedViaBrokerPosition) {
-        await submitOptionCloseOrder({
-          symbol: trade.symbol,
-          qty: closeQty,
-          side: side as "buy" | "sell",
-          fallbackMark: mark,
-          reason,
-        });
-      }
     } else {
-      await alpaca.submitOrder({
+      closeOrder = await alpaca.submitOrder({
         symbol: trade.symbol,
         qty: closeQty,
         side: side as "buy" | "sell",
@@ -2317,23 +2531,11 @@ async function liquidateBotTrade(
       }, currentEngineUserId());
     }
 
-    await syncAlpacaState();
-    const refreshedPosition = findMatchingPosition(trade.symbol, cachedAlpacaPositions);
-    if (refreshedPosition) {
-      console.log(
-        `[CLOSE] Exit order accepted for ${trade.symbol}, but broker still shows an open position; keeping trade open until reconciliation`,
-      );
-      return false;
-    }
-
-    return await finalizeClosedTrade(
-      { ...trade, quantity: closeQty } as Trade,
-      {
-        fallbackExitPrice: mark,
-        closedAtIso: new Date().toISOString(),
-        logContext: `liquidateBotTrade: ${reason}`,
-      },
+    await storage.setPendingCloseOrder(trade.id, closeOrder.id, currentEngineUserId());
+    console.log(
+      `[CLOSE] Close order ${closeOrder.id} submitted for ${trade.symbol}; waiting for fill confirmation (${reason})`,
     );
+    return false;
 
     const pnlPerUnit =
       trade.side === "buy"
@@ -2399,6 +2601,42 @@ async function liquidateBotTrade(
   } catch (err) {
     console.error(`[CLOSE ERROR] ${trade.symbol}:`, err);
     return false;
+  }
+}
+
+async function checkPendingCloseOrders(): Promise<void> {
+  const pendingTrades = await storage.getTradesWithPendingClose(currentEngineUserId());
+  if (pendingTrades.length === 0) return;
+
+  for (const trade of pendingTrades) {
+    const orderId = trade.pendingCloseOrderId?.trim();
+    if (!orderId) continue;
+
+    try {
+      const order = await alpaca.getOrder(orderId, currentEngineUserId());
+      const status = order.status?.toLowerCase?.() ?? "";
+
+      if (status === "filled") {
+        const fillPrice = parseFloat(order.filled_avg_price ?? "");
+        const fillTime = order.filled_at ?? new Date().toISOString();
+        await finalizeClosedTrade(trade, {
+          fallbackExitPrice: Number.isFinite(fillPrice) && fillPrice > 0 ? fillPrice : trade.entryPrice,
+          closedAtIso: fillTime,
+          logContext: `pending close order ${orderId}`,
+        });
+        console.log(
+          `[CLOSE CONFIRMED] ${trade.symbol} filled at ${Number.isFinite(fillPrice) && fillPrice > 0 ? fillPrice : trade.entryPrice}`,
+        );
+        continue;
+      }
+
+      if (status === "canceled" || status === "expired" || status === "rejected") {
+        await storage.clearPendingCloseOrder(trade.id, currentEngineUserId());
+        console.warn(`[CLOSE CANCELED] ${trade.symbol} close order ${status} - re-queuing`);
+      }
+    } catch (err) {
+      console.warn(`[CLOSE MONITOR] Failed to inspect pending close for ${trade.symbol}:`, err);
+    }
   }
 }
 
@@ -2697,6 +2935,10 @@ async function checkAndCloseTrades() {
     if (tradeAge > 1800) { shouldClose = true; reason = "Time-based exit (30min)"; }
 
     if (shouldClose) {
+      const holdSeconds = (Date.now() - new Date(trade.timestamp).getTime()) / 1000;
+      if (holdSeconds < MIN_HOLD_BEFORE_CLOSE_SECONDS) {
+        continue;
+      }
       await liquidateBotTrade(trade, reason, positions, priceData.price);
     }
   }
@@ -2839,6 +3081,12 @@ async function syncPositionsFromBroker(): Promise<void> {
       (position) => normalizeBrokerSymbol(position.symbol) === normalizeBrokerSymbol(trade.symbol),
     );
     if (atBroker) continue;
+    if (trade.pendingCloseOrderId) {
+      console.log(
+        `[SYNC] ${trade.symbol} absent at broker during startup sync but close order ${trade.pendingCloseOrderId} is pending - waiting for fill confirmation`,
+      );
+      continue;
+    }
     await markTradeClosedWithBrokerFillReconciliation(
       trade,
       "startup sync; broker position absent",
@@ -2895,8 +3143,13 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
     }
 
     const dbBySymbol = new Map<string, { symbol: string; qty: number }>();
+    let effectiveDbPositionCount = 0;
     for (const trade of dbPositions) {
       const normalized = normalizeBrokerSymbol(trade.symbol);
+      if (trade.pendingCloseOrderId && !brokerBySymbol.has(normalized)) {
+        continue;
+      }
+      effectiveDbPositionCount += 1;
       const current = dbBySymbol.get(normalized);
       dbBySymbol.set(normalized, {
         symbol: trade.symbol,
@@ -2919,7 +3172,7 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
 
     return {
       brokerPositionCount: brokerPositions.length,
-      dbPositionCount: dbPositions.length,
+      dbPositionCount: effectiveDbPositionCount,
       divergenceDetails,
       resolvedCount: 0,
     };
@@ -2941,6 +3194,12 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
         (position) => normalizeBrokerSymbol(position.symbol) === normalizeBrokerSymbol(trade.symbol),
       );
       if (atBroker) continue;
+      if (trade.pendingCloseOrderId) {
+        console.log(
+          `[SYNC] ${trade.symbol} absent at broker but close order ${trade.pendingCloseOrderId} is pending - waiting for fill confirmation`,
+        );
+        continue;
+      }
       await markTradeClosedWithBrokerFillReconciliation(
         trade,
         "continuous sync; broker position absent",
@@ -3085,6 +3344,7 @@ export async function resetCircuitBreakerManually() { await circuitBreaker.reset
 // ============================================================
 
 let tradingInterval: ReturnType<typeof setInterval> | null = null;
+let pendingCloseInterval: ReturnType<typeof setInterval> | null = null;
 let lastSignalOutcomeRefreshAt = 0;
 let lastRegimeRefreshAt = 0;
 
@@ -3127,9 +3387,13 @@ export async function startTradingEngine(userId = 1) {
     crypto: CRYPTO_SYMBOLS,
   });
   await seedHistoricalBars();
+  await refreshTradingViewIndicatorSnapshots(true);
   await fetchAndCachePrices();
   await syncAlpacaState();
   await syncPositionsFromBrokerSafely({ verboseSummary: true });
+  await checkPendingCloseOrders().catch((error) => {
+    console.warn(`[CLOSE MONITOR] Startup check failed: ${error instanceof Error ? error.message : String(error)}`);
+  });
   await labelPendingSignalOutcomes(currentEngineUserId()).catch((error) => {
     console.warn(`[SIGNAL OUTCOMES] Startup labeling failed: ${error instanceof Error ? error.message : String(error)}`);
   });
@@ -3160,6 +3424,7 @@ export async function startTradingEngine(userId = 1) {
     try {
       // Refresh prices and account state
       await fetchAndCachePrices();
+      await refreshTradingViewIndicatorSnapshots();
       await refreshOpenOptionMarks();
       await syncAlpacaState();
       await syncPositionsFromBrokerSafely({ verboseSummary: false });
@@ -3251,6 +3516,7 @@ export async function startTradingEngine(userId = 1) {
         if (!symbol.includes("/")) strategySignals.push(optionsStrategy(priceData));
         const marketRegime = getSymbolMarketRegime(symbol);
         const relativeStrength = !symbol.includes("/") ? rsRankings.get(symbol) ?? null : null;
+        const tradingViewIndicators = getTradingViewIndicatorSnapshot(symbol);
         const opportunityModel = await getLatestSignalOpportunityModelForRuntime(currentEngineUserId());
         const evaluatedSignals = strategySignals.map((sig) => {
           const runtimeNotes: string[] = [];
@@ -3288,6 +3554,27 @@ export async function startTradingEngine(userId = 1) {
               shadowSnapshot: null,
             };
           }
+          if (sig.strategy === "options" && getTorontoHour() >= OPTIONS_CUTOFF_HOUR) {
+            const blockedSignal: StrategySignal = {
+              ...sig,
+              reason: `${sig.reason} [Options cutoff: past ${OPTIONS_CUTOFF_HOUR}:00 ET]`,
+              relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+              relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            };
+            return {
+              signal: blockedSignal,
+              allowed: false,
+              status: "filtered" as const,
+              direction: "neutral" as const,
+              strength: 0,
+              mlProbability: null,
+              reason: appendRegimeContext(
+                `FILTERED: Options cutoff: past ${OPTIONS_CUTOFF_HOUR}:00 ET. ${blockedSignal.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot: null,
+            };
+          }
           const momentumOverrideActive =
             sig.strategy === "momentum" &&
             marketRegime?.regime === "uncertain" &&
@@ -3297,10 +3584,15 @@ export async function startTradingEngine(userId = 1) {
               `Strong momentum override (${Math.round(MOMENTUM_OVERRIDE_THRESHOLD * 100)}%+)`,
             );
           }
+          const tradingViewRuntimeNote = buildTradingViewRuntimeNote(tradingViewIndicators);
+          if (tradingViewRuntimeNote) {
+            runtimeNotes.push(tradingViewRuntimeNote);
+          }
           const mlFeatures = buildFeatureVector({
             signal: sig,
             price: priceData,
             marketRegime,
+            tradingViewIndicators,
           });
           const heuristicPrediction = predictSignalProbability(mlFeatures);
           const logisticPrediction = latestMlModel
@@ -3513,6 +3805,12 @@ export async function startTradingEngine(userId = 1) {
       console.error("Trading engine error:", error);
     }
   }, 30000); // Run every 30 seconds
+
+  pendingCloseInterval = setInterval(() => {
+    void checkPendingCloseOrders().catch((error) => {
+      console.warn(`[CLOSE MONITOR] Poll failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }, PENDING_CLOSE_POLL_MS);
 }
 
 export function stopTradingEngine() {
@@ -3520,6 +3818,10 @@ export function stopTradingEngine() {
     clearInterval(tradingInterval);
     tradingInterval = null;
     console.log("Trading engine stopped");
+  }
+  if (pendingCloseInterval) {
+    clearInterval(pendingCloseInterval);
+    pendingCloseInterval = null;
   }
   alpacaMarketStream.stopMarketDataStreams();
 }
