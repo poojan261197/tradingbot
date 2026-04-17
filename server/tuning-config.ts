@@ -67,6 +67,10 @@ export const userTuningSettingsSchema = z.object({
   mlUncertainExplorationRate: z.number().min(0).max(0.5),
   signalNeutralBand: z.number().min(0.0001).max(0.05),
   signalLabelHorizonMinutes: z.number().int().min(5).max(60),
+  signalLabelHorizonMomentumMinutes: z.number().int().min(5).max(60),
+  signalLabelHorizonMeanReversionMinutes: z.number().int().min(5).max(60),
+  signalLabelHorizonSentimentMinutes: z.number().int().min(5).max(60),
+  signalLabelHorizonOptionsMinutes: z.number().int().min(5).max(60),
   momentumOverrideThreshold: z.number().min(0).max(1),
   symbolCooldownMinutes: z.number().int().min(0).max(24 * 60),
   optionsTradingEnabled: z.boolean(),
@@ -77,6 +81,7 @@ export const userTuningSettingsSchema = z.object({
   contractDailyMax: z.number().int().min(1).max(20),
   underlyingCooldownMinutes: z.number().int().min(0).max(24 * 60),
   minHoldBeforeCloseSeconds: z.number().int().min(0).max(600),
+  recoveryCloseGraceSeconds: z.number().int().min(0).max(3600),
   optionsCutoffHour: z.number().int().min(0).max(23),
   regimeLookbackDays: z.number().int().min(10).max(50),
   volatilityThreshold: z.number().min(0.005).max(0.2),
@@ -174,6 +179,22 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       min: 5,
       max: 60,
     }),
+    signalLabelHorizonMomentumMinutes: parseIntEnv("SIGNAL_LABEL_HORIZON_MOMENTUM_MINUTES", 5, {
+      min: 5,
+      max: 60,
+    }),
+    signalLabelHorizonMeanReversionMinutes: parseIntEnv("SIGNAL_LABEL_HORIZON_MEAN_REVERSION_MINUTES", 30, {
+      min: 5,
+      max: 60,
+    }),
+    signalLabelHorizonSentimentMinutes: parseIntEnv("SIGNAL_LABEL_HORIZON_SENTIMENT_MINUTES", 60, {
+      min: 5,
+      max: 60,
+    }),
+    signalLabelHorizonOptionsMinutes: parseIntEnv("SIGNAL_LABEL_HORIZON_OPTIONS_MINUTES", 15, {
+      min: 5,
+      max: 60,
+    }),
     momentumOverrideThreshold: parseFloatEnv("MOMENTUM_OVERRIDE_THRESHOLD", 0.8, { min: 0, max: 1 }),
     symbolCooldownMinutes: parseIntEnv("SYMBOL_COOLDOWN_MINUTES", 30, { min: 0, max: 24 * 60 }),
     optionsTradingEnabled: parseBooleanEnv("OPTIONS_TRADING", true),
@@ -189,6 +210,10 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
     minHoldBeforeCloseSeconds: parseIntEnv("MIN_HOLD_BEFORE_CLOSE_SECONDS", 120, {
       min: 0,
       max: 600,
+    }),
+    recoveryCloseGraceSeconds: parseIntEnv("RECOVERY_CLOSE_GRACE_SECONDS", 300, {
+      min: 0,
+      max: 3600,
     }),
     optionsCutoffHour: parseIntEnv("OPTIONS_CUTOFF_HOUR", 11, {
       min: 0,
@@ -327,6 +352,10 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.ML_UNCERTAIN_EXPLORATION_RATE = String(settings.mlUncertainExplorationRate);
   process.env.SIGNAL_NEUTRAL_BAND = String(settings.signalNeutralBand);
   process.env.SIGNAL_LABEL_HORIZON_MINUTES = String(settings.signalLabelHorizonMinutes);
+  process.env.SIGNAL_LABEL_HORIZON_MOMENTUM_MINUTES = String(settings.signalLabelHorizonMomentumMinutes);
+  process.env.SIGNAL_LABEL_HORIZON_MEAN_REVERSION_MINUTES = String(settings.signalLabelHorizonMeanReversionMinutes);
+  process.env.SIGNAL_LABEL_HORIZON_SENTIMENT_MINUTES = String(settings.signalLabelHorizonSentimentMinutes);
+  process.env.SIGNAL_LABEL_HORIZON_OPTIONS_MINUTES = String(settings.signalLabelHorizonOptionsMinutes);
   process.env.MOMENTUM_OVERRIDE_THRESHOLD = String(settings.momentumOverrideThreshold);
   process.env.SYMBOL_COOLDOWN_MINUTES = String(settings.symbolCooldownMinutes);
   process.env.OPTIONS_TRADING = settings.optionsTradingEnabled ? "true" : "false";
@@ -337,6 +366,7 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.CONTRACT_DAILY_MAX = String(settings.contractDailyMax);
   process.env.UNDERLYING_COOLDOWN_MINUTES = String(settings.underlyingCooldownMinutes);
   process.env.MIN_HOLD_BEFORE_CLOSE_SECONDS = String(settings.minHoldBeforeCloseSeconds);
+  process.env.RECOVERY_CLOSE_GRACE_SECONDS = String(settings.recoveryCloseGraceSeconds);
   process.env.OPTIONS_CUTOFF_HOUR = String(settings.optionsCutoffHour);
   process.env.REGIME_LOOKBACK_DAYS = String(settings.regimeLookbackDays);
   process.env.VOLATILITY_THRESHOLD = String(settings.volatilityThreshold);

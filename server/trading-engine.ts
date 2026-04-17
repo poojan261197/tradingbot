@@ -288,6 +288,14 @@ const TV_INDICATOR_REFRESH_MS = parseEnvInt("TV_INDICATOR_REFRESH_MS", 300_000, 
   min: 60_000,
   max: 3_600_000,
 });
+const RECONCILIATION_QTY_TOLERANCE = parseEnvFloat("RECONCILIATION_QTY_TOLERANCE", 0.0001, {
+  min: 0,
+  max: 1,
+});
+const RECOVERY_CLOSE_GRACE_SECONDS = parseEnvInt("RECOVERY_CLOSE_GRACE_SECONDS", 300, {
+  min: 0,
+  max: 3600,
+});
 const BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN =
   process.env.BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN !== "0" &&
   process.env.BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN !== "false";
@@ -382,6 +390,8 @@ let historicalRegimeBars: Record<string, RegimeBar[]> = {};
 let cachedMarketRegimes: Record<string, MarketRegimeSnapshot> = {};
 let cachedTradingViewIndicators: Record<string, TradingViewIndicatorSnapshot> = {};
 let lastTradingViewIndicatorRefreshAt = 0;
+let persistedPrimaryRegimeFallback: MarketRegimeSnapshot | null = null;
+const lastRegimeDebugAtBySymbol = new Map<string, number>();
 
 // Marks (premium per share) for open option legs — refreshed each engine tick
 let cachedOptionMarks: Record<string, number> = {};
@@ -444,6 +454,23 @@ function upsertRegimeBar(
   historicalRegimeBars[symbol] = history;
 }
 
+function isInsufficientRegimeSnapshot(
+  regime: MarketRegimeSnapshot | null | undefined,
+): boolean {
+  return !regime || regime.summary === "Insufficient data";
+}
+
+function cloneRegimeFallbackForSymbol(
+  regime: MarketRegimeSnapshot,
+  symbol: string,
+): MarketRegimeSnapshot {
+  return {
+    ...regime,
+    symbol,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 function refreshRegime(symbol: string): void {
   const bars = historicalRegimeBars[symbol];
   if (!bars || bars.length === 0) return;
@@ -456,17 +483,117 @@ function refreshAllRegimes(): void {
   }
 }
 
+async function persistPrimaryMarketRegime(): Promise<void> {
+  const primaryRegime = getPrimaryMarketRegime();
+  if (isInsufficientRegimeSnapshot(primaryRegime)) return;
+  const validPrimaryRegime = primaryRegime as MarketRegimeSnapshot;
+  persistedPrimaryRegimeFallback = validPrimaryRegime;
+  try {
+    await storage.upsertRegimeState(currentEngineUserId(), validPrimaryRegime);
+  } catch (error) {
+    console.warn(
+      `[REGIME] Failed to persist primary regime: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function loadPersistedPrimaryMarketRegimeFallback(): Promise<void> {
+  try {
+    const saved = await storage.getRegimeState(currentEngineUserId());
+    if (!saved) return;
+    persistedPrimaryRegimeFallback = saved;
+    if (isInsufficientRegimeSnapshot(getPrimaryMarketRegime())) {
+      cachedMarketRegimes[saved.symbol] = saved;
+    }
+    console.log(`[REGIME] Loaded persisted regime fallback: ${saved.symbol} -> ${saved.summary}`);
+  } catch (error) {
+    console.warn(
+      `[REGIME] Failed to load persisted regime fallback: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function maybeLogRegimeDebug(
+  symbol: string,
+  regime: MarketRegimeSnapshot | null | undefined,
+): void {
+  if (!isInsufficientRegimeSnapshot(regime)) return;
+  const now = Date.now();
+  const normalizedSymbol = resolveUnderlyingSymbolKey(symbol);
+  const lastLoggedAt = lastRegimeDebugAtBySymbol.get(normalizedSymbol) ?? 0;
+  if (now - lastLoggedAt < 60_000) return;
+  lastRegimeDebugAtBySymbol.set(normalizedSymbol, now);
+  const barsAvailable =
+    historicalRegimeBars[normalizedSymbol]?.length ??
+    historicalRegimeBars[symbol]?.length ??
+    0;
+  console.warn(
+    `[REGIME DEBUG] ${normalizedSymbol} regime is ${regime?.summary ?? "null"} at ${new Date(now).toISOString()} — bars available: ${barsAvailable}`,
+  );
+}
+
 function toIndicatorBars(bars: alpaca.StockBar[]): IndicatorBar[] {
   return [...bars]
     .sort((left, right) => new Date(left.t).getTime() - new Date(right.t).getTime())
     .map((bar) => ({
-    o: bar.o,
+      o: bar.o,
     h: bar.h,
     l: bar.l,
     c: bar.c,
     v: bar.v,
-    t: bar.t,
-    }));
+      t: bar.t,
+      }));
+}
+
+function parseIndicatorTimeframeMinutes(timeframe: string): number | null {
+  const normalized = timeframe.trim();
+  const match = normalized.match(/^(\d+)(Min|Hour|Day)$/i);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  if (unit === "min") return amount;
+  if (unit === "hour") return amount * 60;
+  if (unit === "day") return amount * 60 * 24;
+  return null;
+}
+
+function computeIndicatorLookbackStartIso(
+  timeframe: string,
+  limit: number,
+  assetClass: "stock" | "crypto",
+  now: Date = new Date(),
+): string {
+  const minutes = parseIndicatorTimeframeMinutes(timeframe);
+  let calendarDays = assetClass === "crypto" ? 14 : 45;
+
+  if (minutes != null) {
+    if (assetClass === "crypto") {
+      calendarDays = Math.max(3, Math.ceil((minutes * limit) / (60 * 24)) + 3);
+    } else if (minutes >= 60 * 24) {
+      const tradingDays = Math.max(3, limit);
+      calendarDays = Math.ceil((tradingDays * 7) / 5) + 5;
+    } else {
+      const barsPerTradingDay = Math.max(1, Math.floor(390 / minutes));
+      const tradingDays = Math.max(3, Math.ceil(limit / barsPerTradingDay));
+      calendarDays = Math.ceil((tradingDays * 7) / 5) + 5;
+    }
+  }
+
+  return new Date(now.getTime() - calendarDays * 24 * 60 * 60 * 1000).toISOString();
+}
+
+function trimBarsToLimit(
+  barsBySymbol: Map<string, alpaca.StockBar[]>,
+  symbols: string[],
+  limit: number,
+): Record<string, alpaca.StockBar[]> {
+  return Object.fromEntries(
+    symbols.map((symbol) => {
+      const bars = barsBySymbol.get(symbol) ?? [];
+      return [symbol, bars.length > limit ? bars.slice(-limit) : bars];
+    }),
+  );
 }
 
 function getTradingViewIndicatorSnapshot(symbol: string): TradingViewIndicatorSnapshot | null {
@@ -794,6 +921,7 @@ async function seedHistoricalBars(): Promise<void> {
           `(ADX ${primaryRegime.adx}, ATR% ${(primaryRegime.atrPercent * 100).toFixed(2)}%, confidence ${(primaryRegime.confidence * 100).toFixed(0)}%)`,
       );
     }
+    await persistPrimaryMarketRegime();
     console.log("Historical bars seeded for indicators");
   } catch (err) {
     console.error("Error seeding historical bars:", err);
@@ -813,25 +941,49 @@ async function refreshTradingViewIndicatorSnapshots(force = false): Promise<void
   const cryptoBarsByTimeframe = new Map<string, Record<string, alpaca.StockBar[]>>();
 
   try {
+    const endIso = new Date(now).toISOString();
+
     for (const timeframe of Array.from(stockTimeframes)) {
+      const startIso = computeIndicatorLookbackStartIso(
+        timeframe,
+        TV_INDICATOR_BAR_LIMIT,
+        "stock",
+        new Date(now),
+      );
       stockBarsByTimeframe.set(
         timeframe,
-        await alpaca.getStockBars(
+        trimBarsToLimit(
+          await alpaca.getStockBarsRange(
+            WATCHLIST_STOCKS,
+            timeframe,
+            startIso,
+            endIso,
+            currentEngineUserId(),
+          ),
           WATCHLIST_STOCKS,
-          timeframe,
           TV_INDICATOR_BAR_LIMIT,
-          currentEngineUserId(),
         ),
       );
     }
     for (const timeframe of Array.from(cryptoTimeframes)) {
+      const startIso = computeIndicatorLookbackStartIso(
+        timeframe,
+        TV_INDICATOR_BAR_LIMIT,
+        "crypto",
+        new Date(now),
+      );
       cryptoBarsByTimeframe.set(
         timeframe,
-        await alpaca.getCryptoBars(
+        trimBarsToLimit(
+          await alpaca.getCryptoBarsRange(
+            CRYPTO_SYMBOLS,
+            timeframe,
+            startIso,
+            endIso,
+            currentEngineUserId(),
+          ),
           CRYPTO_SYMBOLS,
-          timeframe,
           TV_INDICATOR_BAR_LIMIT,
-          currentEngineUserId(),
         ),
       );
     }
@@ -851,6 +1003,15 @@ async function refreshTradingViewIndicatorSnapshots(force = false): Promise<void
 
     cachedTradingViewIndicators = nextSnapshots;
     lastTradingViewIndicatorRefreshAt = now;
+    if (force) {
+      const availableCount = Object.values(nextSnapshots).filter(
+        (snapshot) => snapshot.qqe.available || snapshot.ssl.available,
+      ).length;
+      console.log(
+        `[TV INDICATORS] Seeded ${availableCount}/${WATCHLIST_STOCKS.length + CRYPTO_SYMBOLS.length} symbol snapshots ` +
+          `using range-based bars (${TV_QQE_TIMEFRAME}/${TV_SSL_TIMEFRAME}, limit=${TV_INDICATOR_BAR_LIMIT}).`,
+      );
+    }
   } catch (error) {
     console.warn(
       `[TV INDICATORS] Refresh failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -860,36 +1021,45 @@ async function refreshTradingViewIndicatorSnapshots(force = false): Promise<void
 
 async function refreshIntradayRegimeBars(): Promise<void> {
   try {
-    const [stockSnaps, cryptoSnaps] = await Promise.all([
-      alpaca.getStockSnapshots(WATCHLIST_STOCKS, currentEngineUserId()),
-      alpaca.getCryptoSnapshots(CRYPTO_SYMBOLS, currentEngineUserId()),
+    const endIso = new Date().toISOString();
+    const startIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const [stockBars, cryptoBars] = await Promise.all([
+      alpaca.getStockBarsRange(WATCHLIST_STOCKS, "1Day", startIso, endIso, currentEngineUserId()),
+      alpaca.getCryptoBarsRange(CRYPTO_SYMBOLS, "1Day", startIso, endIso, currentEngineUserId()),
     ]);
 
     let stockUpdated = 0;
-    for (const [sym, snap] of Object.entries(stockSnaps)) {
-      if (!snap.dailyBar) continue;
-      upsertRegimeBar(sym, {
-        h: snap.dailyBar.h,
-        l: snap.dailyBar.l,
-        c: snap.dailyBar.c,
-        t: snap.dailyBar.t,
-      });
-      stockUpdated += 1;
+    for (const [sym, barList] of Array.from(stockBars.entries())) {
+      for (const bar of barList) {
+        upsertRegimeBar(sym, {
+          h: bar.h,
+          l: bar.l,
+          c: bar.c,
+          t: bar.t,
+        });
+      }
+      if (barList.length > 0) {
+        stockUpdated += 1;
+      }
     }
 
     let cryptoUpdated = 0;
-    for (const [sym, snap] of Object.entries(cryptoSnaps)) {
-      if (!snap.dailyBar) continue;
-      upsertRegimeBar(sym, {
-        h: snap.dailyBar.h,
-        l: snap.dailyBar.l,
-        c: snap.dailyBar.c,
-        t: snap.dailyBar.t,
-      });
-      cryptoUpdated += 1;
+    for (const [sym, barList] of Array.from(cryptoBars.entries())) {
+      for (const bar of barList) {
+        upsertRegimeBar(sym, {
+          h: bar.h,
+          l: bar.l,
+          c: bar.c,
+          t: bar.t,
+        });
+      }
+      if (barList.length > 0) {
+        cryptoUpdated += 1;
+      }
     }
 
     refreshAllRegimes();
+    await persistPrimaryMarketRegime();
     const primaryRegime = getPrimaryMarketRegime();
     console.log(
       `[REGIME] Intraday refresh complete. Stocks=${stockUpdated}, crypto=${cryptoUpdated}` +
@@ -1600,6 +1770,7 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
   if (signal.direction === "neutral" || signal.strength < 0.3) return null;
 
   const marketRegime = getSymbolMarketRegime(signal.symbol);
+  maybeLogRegimeDebug(signal.symbol, marketRegime);
   const mlTelemetry = buildMlTelemetryFields(signal.mlPrediction);
   const isCryptoSignal = signal.symbol.includes("/");
   const entryGuard = await getEntryGuardStatus();
@@ -3158,16 +3329,16 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
     }
 
     const divergenceDetails: ReconciliationDivergence[] = [];
-    const symbols = new Set([...Array.from(brokerBySymbol.keys()), ...Array.from(dbBySymbol.keys())]);
-    for (const symbol of Array.from(symbols)) {
-      const brokerQty = brokerBySymbol.get(symbol)?.qty ?? 0;
-      const dbQty = dbBySymbol.get(symbol)?.qty ?? 0;
-      if (Math.abs(brokerQty - dbQty) < 0.000001) continue;
-      divergenceDetails.push({
-        symbol: brokerBySymbol.get(symbol)?.symbol ?? dbBySymbol.get(symbol)?.symbol ?? symbol,
-        brokerQty: roundQty(brokerQty),
-        dbQty: roundQty(dbQty),
-      });
+      const symbols = new Set([...Array.from(brokerBySymbol.keys()), ...Array.from(dbBySymbol.keys())]);
+      for (const symbol of Array.from(symbols)) {
+        const brokerQty = brokerBySymbol.get(symbol)?.qty ?? 0;
+        const dbQty = dbBySymbol.get(symbol)?.qty ?? 0;
+        if (Math.abs(brokerQty - dbQty) <= RECONCILIATION_QTY_TOLERANCE) continue;
+        divergenceDetails.push({
+          symbol: brokerBySymbol.get(symbol)?.symbol ?? dbBySymbol.get(symbol)?.symbol ?? symbol,
+          brokerQty: roundQty(brokerQty),
+          dbQty: roundQty(dbQty),
+        });
     }
 
     return {
@@ -3226,6 +3397,23 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
       const normalizedSymbol = normalizeBrokerSymbol(position.symbol);
       const tracked = trackedSymbols.has(normalizedSymbol);
       if (tracked) continue;
+      const recentClose = await storage.getLastCloseTimeForSymbol(userId, position.symbol);
+      if (recentClose) {
+        const secondsSinceClose = (Date.now() - recentClose.getTime()) / 1000;
+        if (secondsSinceClose < RECOVERY_CLOSE_GRACE_SECONDS) {
+          console.log(
+            `[SYNC] Skipping recovery import for ${position.symbol} - closed locally ${secondsSinceClose.toFixed(0)}s ago`,
+          );
+          continue;
+        }
+      }
+      const pendingCloseTrade = await storage.getTradeWithPendingCloseBySymbol(userId, position.symbol);
+      if (pendingCloseTrade) {
+        console.log(
+          `[SYNC] Skipping recovery import for ${position.symbol} - pending close order exists`,
+        );
+        continue;
+      }
       untrackedBrokerPositions += 1;
       console.log(`[SYNC] Found broker position not tracked by this bot: ${position.symbol}`);
       const priorTrade = tradeHistory.find(
@@ -3387,6 +3575,9 @@ export async function startTradingEngine(userId = 1) {
     crypto: CRYPTO_SYMBOLS,
   });
   await seedHistoricalBars();
+  if (isInsufficientRegimeSnapshot(getPrimaryMarketRegime())) {
+    await loadPersistedPrimaryMarketRegimeFallback();
+  }
   await refreshTradingViewIndicatorSnapshots(true);
   await fetchAndCachePrices();
   await syncAlpacaState();
@@ -3515,6 +3706,7 @@ export async function startTradingEngine(userId = 1) {
         ];
         if (!symbol.includes("/")) strategySignals.push(optionsStrategy(priceData));
         const marketRegime = getSymbolMarketRegime(symbol);
+        maybeLogRegimeDebug(symbol, marketRegime);
         const relativeStrength = !symbol.includes("/") ? rsRankings.get(symbol) ?? null : null;
         const tradingViewIndicators = getTradingViewIndicatorSnapshot(symbol);
         const opportunityModel = await getLatestSignalOpportunityModelForRuntime(currentEngineUserId());
@@ -3850,14 +4042,30 @@ export function getMarketData(): { stocks: PriceData[]; crypto: PriceData[] } {
 }
 
 export function getSymbolMarketRegime(symbol: string): MarketRegimeSnapshot | null {
-  const cached = cachedMarketRegimes[symbol];
+  const normalizedSymbol = symbol.trim().toUpperCase();
+  const underlyingSymbol = resolveUnderlyingSymbolKey(normalizedSymbol);
+  const cached =
+    cachedMarketRegimes[normalizedSymbol] ??
+    cachedMarketRegimes[underlyingSymbol];
   if (cached) return cached;
 
-  const bars = historicalRegimeBars[symbol];
-  if (!bars || bars.length === 0) return null;
+  const bars =
+    historicalRegimeBars[normalizedSymbol] ??
+    historicalRegimeBars[underlyingSymbol];
+  if (!bars || bars.length === 0) {
+    if (!persistedPrimaryRegimeFallback) return null;
+    const fallback = cloneRegimeFallbackForSymbol(persistedPrimaryRegimeFallback, normalizedSymbol);
+    cachedMarketRegimes[normalizedSymbol] = fallback;
+    return fallback;
+  }
 
-  const computed = classifyMarketRegime(symbol, bars, new Date().toISOString());
-  cachedMarketRegimes[symbol] = computed;
+  const computed = classifyMarketRegime(normalizedSymbol, bars, new Date().toISOString());
+  if (isInsufficientRegimeSnapshot(computed) && persistedPrimaryRegimeFallback) {
+    const fallback = cloneRegimeFallbackForSymbol(persistedPrimaryRegimeFallback, normalizedSymbol);
+    cachedMarketRegimes[normalizedSymbol] = fallback;
+    return fallback;
+  }
+  cachedMarketRegimes[normalizedSymbol] = computed;
   return computed;
 }
 

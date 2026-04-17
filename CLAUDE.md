@@ -70,6 +70,8 @@ client/src/
   lib/auth.tsx             Frontend auth bootstrap/context
 shared/
   schema.ts                Drizzle schema and shared types
+  indicators/tradingview-hybrid.ts
+                           Native QQE MOD + SSL Hybrid calculations shared by server/UI
 ```
 
 ## Development Patterns
@@ -141,6 +143,11 @@ Notes:
 - per-user daily trade floor with temporary entry/exploration relaxation until the user reaches the day's target count
 - duplicate-close suppression
 - options close-intent handling
+- fill-confirmed pending-close lifecycle for bot exits
+- minimum hold guard before normal auto-close
+- same-contract daily cap and underlying cooldown after close
+- recovery-close grace window before reconciliation can re-import a just-closed symbol
+- options strategy cutoff hour
 - 0DTE option-entry guard
 - stock stream symbol cap to avoid Alpaca websocket limit errors
 
@@ -149,6 +156,11 @@ Notes:
 - major trading knobs are per-user and saved through the Admin tuning UI
 - the Admin tuning surface includes a daily trade floor so a user can target a minimum daily trade count without permanently loosening the whole engine
 - tuning is still env-backed at the worker-process boundary, so some infra-style settings remain process/global rather than user-specific
+- engine worker startup now seeds any missing tuning keys into the saved user row so
+  newer controls are auditable instead of silently falling back to hardcoded defaults
+- primary regime state is now persisted to SQLite so a worker restart can recover the
+  last valid non-insufficient regime instead of immediately falling back to blind
+  heuristic behavior
 - this runtime is appropriate for a small controlled deployment on a single host, not for large-scale or HA multi-tenant operations
 
 ## Analytics Page
@@ -232,6 +244,64 @@ Notes:
 - post-restart live verification showed dashboard latency improving from the old
   9-12 second range to about 2.6 seconds on a warm authenticated fetch
 
+## Runtime Quality + Observability Follow-Up (April 15-16, 2026)
+
+### Dashboard Decomposition
+- the old monolithic dashboard path was split into smaller slices:
+  - `GET /api/dashboard/core`
+  - `GET /api/dashboard/positions`
+  - `GET /api/dashboard/signals`
+  - `GET /api/dashboard/ml`
+  - `GET /api/dashboard/analytics`
+- the frontend now polls these independently so the operator UI no longer blocks on
+  one giant dashboard payload
+- `/api/dashboard/ml` now has a dedicated 60-second per-user cache and returns a
+  `cached` flag in the response payload
+- ML-route cache is explicitly busted after ML training / signal-outcome backfill actions
+
+### QQE / SSL Shadow Fix
+- native QQE MOD + SSL Hybrid shadow calculations are still shadow-only, but the
+  starvation bug is fixed
+- the indicator refresh now uses range-based Alpaca history per timeframe instead of
+  the older multi-symbol limit fetch that starved many symbols
+- fresh signal and trade snapshots should now carry non-zero `qqe*`, `ssl*`, and `tv*`
+  fields after restart
+
+### Signal Labeling Update
+- signal labeling is now strategy-aware instead of forcing one primary horizon for all setups
+- current per-strategy defaults:
+  - momentum: `5m`
+  - mean reversion: `30m`
+  - sentiment: `60m`
+  - options: `15m`
+- the generic `SIGNAL_LABEL_HORIZON_MINUTES` setting still exists as the shared fallback,
+  but newer tuning now stores the strategy-specific overrides too
+
+### Reconciliation Recovery Dedup
+- reconciliation recovery no longer blindly imports any untracked broker position
+- before importing a recovered position, the engine now checks:
+  - whether the same symbol was closed locally in the last `RECOVERY_CLOSE_GRACE_SECONDS`
+  - whether a pending close order already exists for that symbol
+- this is meant to stop the duplicate “Recovered broker position from reconciliation...”
+  trade rows that previously appeared seconds after a legitimate local close
+
+### Regime Persistence + Re-Fix
+- regime state is now persisted in the new `regime_state` table
+- after each successful seed / intraday refresh, the worker saves the current primary regime
+- if startup seeding still yields insufficient data, the worker now loads the last
+  persisted regime as a fallback
+- intraday regime refresh now merges range-fetched daily bars into the existing
+  seeded history instead of depending only on snapshot-style daily bars
+- temporary rate-limited regime debug logs were added so we can spot future regressions
+
+### Frontend / Runtime Note
+- when the dev server or worker restarts mid-session, the frontend can briefly look like
+  signal flow dropped to zero until the worker reconnects and the next polling cycle lands
+- if that happens, check:
+  - latest `/api/signals/health`
+  - latest signal timestamp
+  - engine-manager logs for worker restarts
+
 ## Regime Initialization + Option Safety Guards (April 10, 2026)
 
 ### Regime Seed Root Cause
@@ -257,6 +327,69 @@ Notes:
   - blocks mean-reversion signals that would route into listed options when regime is
     `uncertain` or `Insufficient data`
   - implemented before ML scoring so the risky path is removed early
+
+## Options Anti-Churn Patch (April 14, 2026)
+
+### Close Lifecycle Hardening
+- trades are no longer marked closed just because a close order was submitted
+- `trades` now stores:
+  - `pendingCloseOrderId`
+  - `pendingCloseSince`
+- close flow now:
+  - submit close order
+  - store pending-close metadata
+  - wait for Alpaca fill confirmation
+  - only then finalize exit price / P&L
+- pending close orders are polled during runtime so canceled/expired closes can be cleared
+
+### New Anti-Loop Guards
+- `MIN_HOLD_BEFORE_CLOSE_SECONDS`
+  - prevents sub-minute normal auto-closes
+- `UNDERLYING_COOLDOWN_MINUTES`
+  - blocks re-entry on the same underlying after a close
+- `CONTRACT_DAILY_MAX`
+  - exact symbol / OCC contract daily cap enforced through storage-backed checks
+- `OPTIONS_CUTOFF_HOUR`
+  - dedicated `options` strategy is blocked after the configured Toronto / ET hour
+
+### Tuning Bootstrap
+- `server/engine-worker.ts` now calls `ensureTuningKeysExist(...)` before applying env
+  overrides and booting the engine
+- this seeds missing saved tuning keys so the DB row matches the runtime feature set
+- options should stay disabled until the anti-churn safeguards have been observed in a
+  live session without flat-close churn
+
+## TradingView Indicator Shadowing (April 15, 2026)
+
+### Native QQE + SSL Port
+- `shared/indicators/tradingview-hybrid.ts` now contains a native TypeScript port of:
+  - QQE MOD
+  - SSL Hybrid
+- calculations are shared between server runtime and frontend chart verification so
+  TradingView comparisons use one code path
+
+### Runtime Integration
+- engine now refreshes per-symbol TradingView-style indicator snapshots from Alpaca bars:
+  - `TV_QQE_TIMEFRAME` default `15Min`
+  - `TV_SSL_TIMEFRAME` default `1Hour`
+- snapshots are cached and attached to live signal reasons / ML feature snapshots
+- current behavior is intentionally shadow-only:
+  - indicator context is visible
+  - indicator features are persisted
+  - indicator values are available for ML training
+  - they do not gate execution yet
+
+### UI / Replay Visibility
+- Charts page now overlays SSL-style lines and shows QQE/SSL badges + summary text
+- Analytics feature snapshots prioritize the TradingView-derived fields so replay review
+  can inspect QQE/SSL context without digging through generic JSON
+
+### New .env.example Keys
+- `TV_INDICATORS_ENABLED`
+- `TV_QQE_TIMEFRAME`
+- `TV_SSL_TIMEFRAME`
+- `TV_INDICATOR_BAR_LIMIT`
+- `TV_INDICATOR_REFRESH_MS`
 
 ### Restart Verification
 - clean restart showed:

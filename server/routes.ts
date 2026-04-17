@@ -153,6 +153,7 @@ type TimedRouteCache<T> = {
 const dashboardRouteCache = new Map<string, TimedRouteCache<any>>();
 const sentimentRouteCache = new Map<string, TimedRouteCache<Record<string, SentimentResult>>>();
 const sentimentRefreshInFlight = new Map<string, Promise<void>>();
+const mlDashboardCache = new Map<number, { data?: any; cachedAt: number; promise?: Promise<any> }>();
 
 function userRouteCacheKey(userId: number, suffix = ""): string {
   return suffix ? `${userId}:${suffix}` : String(userId);
@@ -170,6 +171,7 @@ function clearUserRouteCaches(userId: number): void {
       sentimentRouteCache.delete(key);
     }
   }
+  mlDashboardCache.delete(userId);
 }
 
 async function getCachedRouteValue<T>(
@@ -518,39 +520,79 @@ async function buildCircuitBreakerPayload(_userId = 1) {
   };
 }
 
-async function buildDashboardPayload(userId: number, calendarDay: string) {
-  const [
-    portfolio,
-    agentReward,
-    botOpenTrades,
-    signals,
-    equityCurve,
-    recentClosedTrades,
-    latestMlModel,
-    shadowSummary,
-    circuitBreakerStatus,
-    alpacaPositions,
-    alpacaAccount,
-    clock,
-    mlReadinessStats,
-    signalLearningStats,
-    userTuningRow,
-  ] = await Promise.all([
+function mapDashboardAccountData(alpacaAccount: Awaited<ReturnType<typeof alpaca.getAccount>> | null) {
+  return alpacaAccount ? {
+    cash: parseFloat(alpacaAccount.cash),
+    equity: parseFloat(alpacaAccount.equity),
+    lastEquity: parseFloat(alpacaAccount.last_equity),
+    buyingPower: parseFloat(alpacaAccount.buying_power),
+    portfolioValue: parseFloat(alpacaAccount.portfolio_value),
+    longMarketValue: parseFloat(alpacaAccount.long_market_value),
+    optionsBuyingPower: parseFloat(alpacaAccount.options_buying_power),
+    patternDayTrader: alpacaAccount.pattern_day_trader,
+    tradingBlocked: alpacaAccount.trading_blocked,
+  } : null;
+}
+
+function applyDashboardAccountToPortfolio(
+  portfolio: Awaited<ReturnType<typeof storage.getPortfolio>>,
+  accountData: ReturnType<typeof mapDashboardAccountData>,
+) {
+  return {
+    ...portfolio,
+    cash: accountData?.cash ?? portfolio.cash,
+    totalValue: accountData?.portfolioValue ?? portfolio.totalValue,
+    dailyPnl:
+      accountData != null
+        ? Math.round((accountData.equity - accountData.lastEquity) * 100) / 100
+        : portfolio.dailyPnl,
+    totalPnl:
+      accountData != null
+        ? Math.round((accountData.equity - accountData.lastEquity) * 100) / 100
+        : portfolio.totalPnl,
+  };
+}
+
+async function buildDashboardCorePayload(userId: number, calendarDay: string) {
+  const [portfolio, agentReward, circuitBreakerStatus, alpacaAccount, clock] = await Promise.all([
     storage.getPortfolio(userId),
     storage.getAgentReward(userId),
-    storage.getOpenTrades(userId),
-    storage.getSignalsForTorontoDay(calendarDay, 500, userId),
-    storage.getEquityCurve(userId),
-    storage.getRecentClosedTrades(2000, userId),
-    storage.getLatestMlModel(userId),
-    buildShadowSummaryPayload(userId),
     buildCircuitBreakerPayload(userId),
-    withTimeout(alpaca.getPositions(userId).catch(() => []), DASHBOARD_BROKER_TIMEOUT_MS, []),
     withTimeout(alpaca.getAccount(userId).catch(() => null), DASHBOARD_BROKER_TIMEOUT_MS, null),
     withTimeout(alpaca.getMarketClock(userId).catch(() => null), DASHBOARD_BROKER_TIMEOUT_MS, null),
-    storage.getMLReadinessStats(userId),
-    storage.getSignalLearningStats(userId),
-    storage.getUserTuningConfig(userId),
+  ]);
+  const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+  const accountData = mapDashboardAccountData(alpacaAccount);
+
+  return {
+    resolvedCalendarDay: calendarDay,
+    portfolio: applyDashboardAccountToPortfolio(portfolio, accountData),
+    accountData,
+    agentReward,
+    circuitBreaker: circuitBreakerStatus,
+    marketRegime: runtimeSnapshot?.primaryMarketRegime ?? null,
+    watchlistConfig: runtimeSnapshot?.watchlistConfig ?? getWatchlistConfig(),
+    isMarketOpen: clock?.is_open ?? false,
+    nextOpen: clock?.next_open ?? null,
+    nextClose: clock?.next_close ?? null,
+  };
+}
+
+async function buildDashboardPositionsPayload(userId: number) {
+  const [
+    agentReward,
+    botOpenTrades,
+    recentClosedTrades,
+    alpacaPositions,
+    alpacaAccount,
+    portfolio,
+  ] = await Promise.all([
+    storage.getAgentReward(userId),
+    storage.getOpenTrades(userId),
+    storage.getRecentClosedTrades(2000, userId),
+    withTimeout(alpaca.getPositions(userId).catch(() => []), DASHBOARD_BROKER_TIMEOUT_MS, []),
+    withTimeout(alpaca.getAccount(userId).catch(() => null), DASHBOARD_BROKER_TIMEOUT_MS, null),
+    storage.getPortfolio(userId),
   ]);
 
   const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
@@ -560,28 +602,6 @@ async function buildDashboardPayload(userId: number, calendarDay: string) {
   );
   const dynamicExitBySymbol = runtimeSnapshot?.dynamicExitSnapshots ?? {};
   const historicalPriceSeries = runtimeSnapshot?.historicalPriceSeries ?? {};
-  const marketRegime = runtimeSnapshot?.primaryMarketRegime ?? null;
-  const watchlistConfig = runtimeSnapshot?.watchlistConfig ?? getWatchlistConfig();
-  const rsRankings = await withTimeout(
-    getRSRankings(watchlistConfig.stocks, userId).catch(() => new Map()),
-    DASHBOARD_BROKER_TIMEOUT_MS,
-    new Map(),
-  );
-  const mlTrainingTrades = recentClosedTrades.slice(0, 500);
-  const effectiveTuning = resolveEffectiveUserTuningSettings(userTuningRow?.settingsJson);
-  const signalLabelQuality = buildSignalLabelQualitySummary({
-    totalResolved: signalLearningStats.resolvedSignals,
-    correctSignals: signalLearningStats.correctSignals,
-    incorrectSignals: signalLearningStats.incorrectSignals,
-    neutralSignals: signalLearningStats.neutralSignals,
-    neutralBand: effectiveTuning.signalNeutralBand,
-    labelHorizon: effectiveTuning.signalLabelHorizonMinutes,
-  });
-  const mlSummary = summarizeHistoricalMlPerformance(mlTrainingTrades, undefined, {
-    readinessStats: mlReadinessStats,
-    signalLabelQuality,
-  });
-  const mlTrainingReport = buildCalibrationReport(mlTrainingTrades, latestMlModel);
   const openBotBySymbol = new Map(
     botOpenTrades.map((t) => [t.symbol, t] as const),
   );
@@ -673,17 +693,7 @@ async function buildDashboardPayload(userId: number, calendarDay: string) {
     });
   }
 
-  const accountData = alpacaAccount ? {
-    cash: parseFloat(alpacaAccount.cash),
-    equity: parseFloat(alpacaAccount.equity),
-    lastEquity: parseFloat(alpacaAccount.last_equity),
-    buyingPower: parseFloat(alpacaAccount.buying_power),
-    portfolioValue: parseFloat(alpacaAccount.portfolio_value),
-    longMarketValue: parseFloat(alpacaAccount.long_market_value),
-    optionsBuyingPower: parseFloat(alpacaAccount.options_buying_power),
-    patternDayTrader: alpacaAccount.pattern_day_trader,
-    tradingBlocked: alpacaAccount.trading_blocked,
-  } : null;
+  const accountData = mapDashboardAccountData(alpacaAccount);
 
   const portfolioValue = accountData?.portfolioValue ?? portfolio.totalValue;
   const grossExposure = positions.reduce((sum, pos) => sum + Math.abs(pos.marketValue), 0);
@@ -731,31 +741,7 @@ async function buildDashboardPayload(userId: number, calendarDay: string) {
           return sum + Math.abs(pos.costBasis) * stopPct;
         }, 0) / portfolioValue
       : 0;
-  const enrichedSignals = signals.map((signal) => ({
-    ...signal,
-    rawDirection: signal.rawDirection ?? signal.direction,
-    rawStrength: signal.rawStrength ?? signal.strength,
-    status: normalizeSignalStatus(signal.status, signal.reason),
-    mlProbability: signal.mlProbability ?? null,
-    mlConfidence: signal.mlConfidence ?? null,
-    mlDecision: normalizeMlDecision(signal.mlDecision),
-    mlThreshold: signal.mlThreshold ?? null,
-    mlModel: signal.mlModel ?? null,
-    relativeStrengthTier: rsRankings.get(signal.symbol)?.tier ?? "neutral",
-    relativeStrengthDelta: rsRankings.get(signal.symbol)?.vsSpyDelta ?? null,
-  }));
-
   return {
-    resolvedCalendarDay: calendarDay,
-    portfolio: {
-      ...portfolio,
-      cash: accountData?.cash ?? portfolio.cash,
-      totalValue: accountData?.portfolioValue ?? portfolio.totalValue,
-      dailyPnl: accountData ? Math.round((accountData.equity - accountData.lastEquity) * 100) / 100 : portfolio.dailyPnl,
-      totalPnl: accountData ? Math.round((accountData.equity - accountData.lastEquity) * 100) / 100 : portfolio.totalPnl,
-    },
-    accountData,
-    agentReward,
     positions,
     riskSummary: {
       openPositionCount: positions.length,
@@ -775,18 +761,93 @@ async function buildDashboardPayload(userId: number, calendarDay: string) {
       kellyRecommendedMaxPositionPct: kellySnapshot.recommendedMaxPositionPct,
       kellyEnoughHistory: kellySnapshot.enoughHistory,
     },
-    mlSummary,
-    mlTrainingReport,
-    shadowSummary,
-    circuitBreaker: circuitBreakerStatus,
-    signals: enrichedSignals,
-    equityCurve: equityCurve.slice(-100),
     marketData,
-    marketRegime,
-    watchlistConfig,
-    isMarketOpen: clock?.is_open ?? false,
-    nextOpen: clock?.next_open ?? null,
-    nextClose: clock?.next_close ?? null,
+  };
+}
+
+async function buildDashboardSignalsPayload(userId: number, calendarDay: string) {
+  const [signals, runtimeSnapshot] = await Promise.all([
+    storage.getSignalsForTorontoDay(calendarDay, 500, userId),
+    Promise.resolve(getRuntimeSnapshotForUser(userId)),
+  ]);
+  const watchlistConfig = runtimeSnapshot?.watchlistConfig ?? getWatchlistConfig();
+  const rsRankings = await withTimeout(
+    getRSRankings(watchlistConfig.stocks, userId).catch(() => new Map()),
+    DASHBOARD_BROKER_TIMEOUT_MS,
+    new Map(),
+  );
+
+  return {
+    signals: signals.map((signal) => ({
+      ...signal,
+      rawDirection: signal.rawDirection ?? signal.direction,
+      rawStrength: signal.rawStrength ?? signal.strength,
+      status: normalizeSignalStatus(signal.status, signal.reason),
+      mlProbability: signal.mlProbability ?? null,
+      mlConfidence: signal.mlConfidence ?? null,
+      mlDecision: normalizeMlDecision(signal.mlDecision),
+      mlThreshold: signal.mlThreshold ?? null,
+      mlModel: signal.mlModel ?? null,
+      relativeStrengthTier: rsRankings.get(signal.symbol)?.tier ?? "neutral",
+      relativeStrengthDelta: rsRankings.get(signal.symbol)?.vsSpyDelta ?? null,
+    })),
+  };
+}
+
+async function buildDashboardMlPayload(userId: number) {
+  const [recentClosedTrades, latestMlModel, shadowSummary, mlReadinessStats, signalLearningStats, userTuningRow] =
+    await Promise.all([
+      storage.getRecentClosedTrades(2000, userId),
+      storage.getLatestMlModel(userId),
+      buildShadowSummaryPayload(userId),
+      storage.getMLReadinessStats(userId),
+      storage.getSignalLearningStats(userId),
+      storage.getUserTuningConfig(userId),
+    ]);
+
+  const mlTrainingTrades = recentClosedTrades.slice(0, 500);
+  const effectiveTuning = resolveEffectiveUserTuningSettings(userTuningRow?.settingsJson);
+  const signalLabelQuality = buildSignalLabelQualitySummary({
+    totalResolved: signalLearningStats.resolvedSignals,
+    correctSignals: signalLearningStats.correctSignals,
+    incorrectSignals: signalLearningStats.incorrectSignals,
+    neutralSignals: signalLearningStats.neutralSignals,
+    neutralBand: effectiveTuning.signalNeutralBand,
+    labelHorizon: effectiveTuning.signalLabelHorizonMinutes,
+  });
+
+  return {
+    mlSummary: summarizeHistoricalMlPerformance(mlTrainingTrades, undefined, {
+      readinessStats: mlReadinessStats,
+      signalLabelQuality,
+    }),
+    mlTrainingReport: buildCalibrationReport(mlTrainingTrades, latestMlModel),
+    shadowSummary,
+  };
+}
+
+async function buildDashboardAnalyticsPayload(userId: number) {
+  const equityCurve = await storage.getEquityCurve(userId);
+  return {
+    equityCurve: equityCurve.slice(-100),
+  };
+}
+
+async function buildDashboardPayload(userId: number, calendarDay: string) {
+  const [core, positions, signals, ml, analytics] = await Promise.all([
+    buildDashboardCorePayload(userId, calendarDay),
+    buildDashboardPositionsPayload(userId),
+    buildDashboardSignalsPayload(userId, calendarDay),
+    buildDashboardMlPayload(userId),
+    buildDashboardAnalyticsPayload(userId),
+  ]);
+
+  return {
+    ...core,
+    ...positions,
+    ...signals,
+    ...ml,
+    ...analytics,
   };
 }
 
@@ -1209,9 +1270,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
-      const report = await trainLogisticModel(getRequestUserId(req), {
+      const userId = getRequestUserId(req);
+      const report = await trainLogisticModel(userId, {
         persist: parsed.data.persist !== false,
       });
+      clearUserRouteCaches(userId);
       res.json(report);
     } catch (err) {
       console.error("[admin/ml/train]", err);
@@ -1232,9 +1295,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
-      const report = await labelPendingSignalOutcomes(getRequestUserId(req), {
+      const userId = getRequestUserId(req);
+      const report = await labelPendingSignalOutcomes(userId, {
         limit: parsed.data.limit,
       });
+      clearUserRouteCaches(userId);
       res.json(report);
     } catch (err) {
       console.error("[admin/ml/backfill-signal-outcomes]", err);
@@ -1255,9 +1320,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
-      const report = await trainSignalOpportunityModel(getRequestUserId(req), {
+      const userId = getRequestUserId(req);
+      const report = await trainSignalOpportunityModel(userId, {
         persist: parsed.data.persist !== false,
       });
+      clearUserRouteCaches(userId);
       res.json(report);
     } catch (err) {
       console.error("[admin/ml/train-signal-model]", err);
@@ -1926,6 +1993,109 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
     return res.json(payload);
 
+  });
+
+  app.get("/api/dashboard/core", async (req, res) => {
+    const startedAt = Date.now();
+    const calendarDay = resolveQueryCalendarDay(req.query.day);
+    const userId = getRequestUserId(req);
+    const payload = await getCachedRouteValue(
+      dashboardRouteCache,
+      userRouteCacheKey(userId, `dashboard-core:${calendarDay}`),
+      5_000,
+      () => buildDashboardCorePayload(userId, calendarDay),
+    );
+    const elapsedMs = Date.now() - startedAt;
+    if (elapsedMs > 2_000) {
+      console.warn(`[PERF WARNING] /api/dashboard/core took ${elapsedMs}ms for userId=${userId}`);
+    }
+    return res.json(payload);
+  });
+
+  app.get("/api/dashboard/positions", async (req, res) => {
+    const startedAt = Date.now();
+    const userId = getRequestUserId(req);
+    const payload = await getCachedRouteValue(
+      dashboardRouteCache,
+      userRouteCacheKey(userId, "dashboard-positions"),
+      15_000,
+      () => buildDashboardPositionsPayload(userId),
+    );
+    const elapsedMs = Date.now() - startedAt;
+    if (elapsedMs > 3_000) {
+      console.warn(`[PERF WARNING] /api/dashboard/positions took ${elapsedMs}ms for userId=${userId}`);
+    }
+    return res.json(payload);
+  });
+
+  app.get("/api/dashboard/signals", async (req, res) => {
+    const startedAt = Date.now();
+    const calendarDay = resolveQueryCalendarDay(req.query.day);
+    const userId = getRequestUserId(req);
+    const payload = await getCachedRouteValue(
+      dashboardRouteCache,
+      userRouteCacheKey(userId, `dashboard-signals:${calendarDay}`),
+      15_000,
+      () => buildDashboardSignalsPayload(userId, calendarDay),
+    );
+    const elapsedMs = Date.now() - startedAt;
+    if (elapsedMs > 3_000) {
+      console.warn(`[PERF WARNING] /api/dashboard/signals took ${elapsedMs}ms for userId=${userId}`);
+    }
+    return res.json(payload);
+  });
+
+  app.get("/api/dashboard/ml", async (req, res) => {
+    const startedAt = Date.now();
+    const userId = getRequestUserId(req);
+    try {
+      const cached = mlDashboardCache.get(userId);
+      if (cached?.data && Date.now() - cached.cachedAt < 60_000) {
+        return res.json({ ...cached.data, cached: true });
+      }
+      if (cached?.promise) {
+        const payload = await cached.promise;
+        return res.json({ ...payload, cached: true });
+      }
+      const payloadPromise = buildDashboardMlPayload(userId);
+      mlDashboardCache.set(userId, {
+        cachedAt: Date.now(),
+        promise: payloadPromise,
+      });
+      const payload = await payloadPromise;
+      mlDashboardCache.set(userId, {
+        data: payload,
+        cachedAt: Date.now(),
+      });
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs > 5_000) {
+        console.warn(`[PERF WARNING] /api/dashboard/ml took ${elapsedMs}ms for userId=${userId}`);
+      }
+      return res.json({ ...payload, cached: false });
+    } catch (error) {
+      mlDashboardCache.delete(userId);
+      console.error("[dashboard/ml]", error);
+      return res.status(500).json({
+        error: "Failed to load ML dashboard",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/dashboard/analytics", async (req, res) => {
+    const startedAt = Date.now();
+    const userId = getRequestUserId(req);
+    const payload = await getCachedRouteValue(
+      dashboardRouteCache,
+      userRouteCacheKey(userId, "dashboard-analytics"),
+      30_000,
+      () => buildDashboardAnalyticsPayload(userId),
+    );
+    const elapsedMs = Date.now() - startedAt;
+    if (elapsedMs > 3_000) {
+      console.warn(`[PERF WARNING] /api/dashboard/analytics took ${elapsedMs}ms for userId=${userId}`);
+    }
+    return res.json(payload);
   });
 
   // All trades (bot) — optional ?day=YYYY-MM-DD (Toronto calendar day, default today)

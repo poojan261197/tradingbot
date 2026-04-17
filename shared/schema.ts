@@ -304,6 +304,18 @@ export const reconciliationLog = sqliteTable("reconciliation_log", {
   errorMessage: text("error_message"),
 });
 
+export const regimeState = sqliteTable("regime_state", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().references(() => users.id).unique(),
+  classification: text("classification").notNull(),
+  volatilityLabel: text("volatility_label"),
+  adx: real("adx"),
+  atrPct: real("atr_pct"),
+  confidence: real("confidence"),
+  snapshotJson: text("snapshot_json"),
+  updatedAt: text("updated_at").notNull(),
+});
+
 export type ExternalApiKeysRow = typeof externalApiKeys.$inferSelect;
 export const insertMlModelSchema = createInsertSchema(mlModels).omit({ id: true });
 export const insertSignalMlModelSchema = createInsertSchema(signalMlModels).omit({ id: true });
@@ -318,6 +330,7 @@ export const insertCircuitBreakerStateSchema = createInsertSchema(circuitBreaker
 export const insertDeferredLiquidationSchema = createInsertSchema(deferredLiquidations).omit({ id: true });
 export const insertWeightRecommendationLogSchema = createInsertSchema(weightRecommendationLog).omit({ id: true });
 export const insertReconciliationLogSchema = createInsertSchema(reconciliationLog).omit({ id: true });
+export const insertRegimeStateSchema = createInsertSchema(regimeState).omit({ id: true });
 export type ShadowEvaluationRow = typeof shadowEvaluations.$inferSelect;
 export type InsertShadowEvaluation = z.infer<typeof insertShadowEvaluationSchema>;
 export type MlRuntimeConfigRow = typeof mlRuntimeConfig.$inferSelect;
@@ -332,3 +345,5 @@ export type WeightRecommendationLogRow = typeof weightRecommendationLog.$inferSe
 export type InsertWeightRecommendationLog = z.infer<typeof insertWeightRecommendationLogSchema>;
 export type ReconciliationLogRow = typeof reconciliationLog.$inferSelect;
 export type InsertReconciliationLog = z.infer<typeof insertReconciliationLogSchema>;
+export type RegimeStateRow = typeof regimeState.$inferSelect;
+export type InsertRegimeState = z.infer<typeof insertRegimeStateSchema>;

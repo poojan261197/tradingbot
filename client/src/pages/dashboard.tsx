@@ -381,6 +381,130 @@ interface DashboardData {
   nextClose: string | null;
 }
 
+type DashboardCoreData = Pick<
+  DashboardData,
+  | "resolvedCalendarDay"
+  | "portfolio"
+  | "accountData"
+  | "agentReward"
+  | "circuitBreaker"
+  | "marketRegime"
+  | "watchlistConfig"
+  | "isMarketOpen"
+  | "nextOpen"
+  | "nextClose"
+>;
+
+type DashboardPositionsData = Pick<DashboardData, "positions" | "riskSummary" | "marketData">;
+type DashboardSignalsData = Pick<DashboardData, "signals">;
+type DashboardMlData = Pick<DashboardData, "mlSummary" | "mlTrainingReport" | "shadowSummary">;
+type DashboardAnalyticsData = Pick<DashboardData, "equityCurve">;
+
+const EMPTY_ML_SUMMARY: DashboardData["mlSummary"] = {
+  model: "heuristic-v1",
+  generatedAt: new Date(0).toISOString(),
+  sampleSize: 0,
+  tradesWithMl: 0,
+  tradesWithFeatures: 0,
+  enoughData: false,
+  averageProbability: null,
+  averageConfidence: null,
+  averageThreshold: null,
+  realizedWinRate: null,
+  brierScore: null,
+  calibration: [],
+  strategyBreakdown: [],
+  featureInsights: [],
+  readiness: {
+    targetTrades: 100,
+    collectedTrades: 0,
+    explorationTrades: 0,
+    remainingTrades: 100,
+    progressRatio: 0,
+    status: "not_ready",
+    featureTradeWinRate: null,
+    recentTradeRatePerDay: null,
+    estimatedDaysToTarget: null,
+  },
+  featureQuality: {
+    completeFeatureTrades: 0,
+    missingFeatureTrades: 0,
+    nullFeatureCounts: [],
+    lowVarianceFeatures: [],
+    highCorrelationPairs: [],
+  },
+  signalLabelQuality: {
+    totalResolved: 0,
+    clearLabelRate: 0,
+    neutralRate: 0,
+    neutralBand: 0,
+    labelHorizon: 0,
+    recommendation: "label_rate_too_low",
+  },
+};
+
+const EMPTY_ML_TRAINING_REPORT: DashboardData["mlTrainingReport"] = {
+  status: "not_ready",
+  baselineModel: "heuristic-v1",
+  candidateModel: null,
+  sampleSize: 0,
+  trainSampleCount: 0,
+  holdoutSampleCount: 0,
+  heuristic: {
+    model: "heuristic-v1",
+    auc: null,
+    brier: null,
+    buckets: [],
+  },
+  candidate: null,
+  featureCoefficients: [],
+  droppedFeatures: [],
+  deploymentReady: false,
+  trainedAt: null,
+  note: "Waiting for ML payload",
+};
+
+const EMPTY_SHADOW_SUMMARY: DashboardData["shadowSummary"] = {
+  liveModel: "heuristic-v1",
+  shadowModel: null,
+  shadowModeEnabled: false,
+  promotedAt: null,
+  resolvedTrades: {
+    total: 0,
+    agreements: 0,
+    disagreements: 0,
+    disagreementEdge: null,
+    skipDecisionCount: 0,
+    skipAccuracy: null,
+    heuristicWinRate: null,
+    logisticWinRate: null,
+    heuristicOnlyWins: 0,
+    logisticOnlyWins: 0,
+  },
+  signalAgreement: {
+    total: 0,
+    agreementRate: null,
+    disagreementRate: null,
+  },
+  totalEvaluations: 0,
+  resolvedEvaluations: 0,
+  agreementRate: null,
+  disagreementCount: 0,
+  disagreementResolvedCount: 0,
+  disagreementWinRate: null,
+  heuristicRealizedWinRate: null,
+  logisticRealizedWinRate: null,
+  heuristicOnlyWins: 0,
+  logisticOnlyWins: 0,
+  promotionGate: {
+    sufficientResolved: false,
+    logisticWinsDisagreements: false,
+    logisticSkipAccuracyMet: false,
+    canPromote: false,
+    blockerReason: null,
+  },
+};
+
 interface AlpacaAdminStatus {
   configured: boolean;
   source: "user" | "environment" | "none";
@@ -441,6 +565,10 @@ interface UserTuningSettings {
   maxSectorExposure: number;
   signalNeutralBand: number;
   signalLabelHorizonMinutes: number;
+  signalLabelHorizonMomentumMinutes: number;
+  signalLabelHorizonMeanReversionMinutes: number;
+  signalLabelHorizonSentimentMinutes: number;
+  signalLabelHorizonOptionsMinutes: number;
 }
 
 interface TuningConfigResponse {
@@ -606,7 +734,11 @@ const TUNING_SECTIONS: Array<{
       { key: "mlUncertainExplorationRate", label: "Uncertain exploration rate", description: "Exploration fraction while regime is uncertain.", kind: "number", step: "0.01", min: 0, max: 0.5 },
       { key: "momentumOverrideThreshold", label: "Momentum override threshold", description: "Strong momentum override in uncertain regime.", kind: "number", step: "0.01", min: 0, max: 1 },
       { key: "signalNeutralBand", label: "Signal neutral band", description: "Directional return band treated as neutral during signal labeling.", kind: "number", step: "0.0005", min: 0.0001, max: 0.05 },
-      { key: "signalLabelHorizonMinutes", label: "Signal label horizon (min)", description: "Primary forward horizon used when labeling signal outcomes.", kind: "integer", step: "1", min: 5, max: 60 },
+      { key: "signalLabelHorizonMinutes", label: "Signal label horizon fallback", description: "Default fallback horizon for unlabeled strategies and summaries.", kind: "integer", step: "1", min: 5, max: 60 },
+      { key: "signalLabelHorizonMomentumMinutes", label: "Momentum label horizon", description: "Forward horizon for momentum signal labeling.", kind: "integer", step: "1", min: 5, max: 60 },
+      { key: "signalLabelHorizonMeanReversionMinutes", label: "Mean reversion label horizon", description: "Forward horizon for mean-reversion signal labeling.", kind: "integer", step: "1", min: 5, max: 60 },
+      { key: "signalLabelHorizonSentimentMinutes", label: "Sentiment label horizon", description: "Forward horizon for sentiment signal labeling.", kind: "integer", step: "1", min: 5, max: 60 },
+      { key: "signalLabelHorizonOptionsMinutes", label: "Options label horizon", description: "Forward horizon for dedicated options-strategy signal labeling.", kind: "integer", step: "1", min: 5, max: 60 },
     ],
   },
   {
@@ -1191,16 +1323,67 @@ export default function Dashboard() {
   const [attributionDays, setAttributionDays] = useState<30 | 90 | 0>(30);
   const [mlBackfillReport, setMlBackfillReport] = useState<MlBackfillReport | null>(null);
 
-  const { data, isLoading } = useQuery<DashboardData>({
-    queryKey: ["/api/dashboard", signalsTradesDay],
+  const { data: coreData, isLoading: coreLoading } = useQuery<DashboardCoreData>({
+    queryKey: ["/api/dashboard/core", signalsTradesDay],
     queryFn: async () => {
       const q = `?day=${encodeURIComponent(signalsTradesDay)}`;
-      const res = await apiRequest("GET", `/api/dashboard${q}`);
+      const res = await apiRequest("GET", `/api/dashboard/core${q}`);
+      return res.json();
+    },
+    placeholderData: (previousData) => previousData,
+    staleTime: 5_000,
+    refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
+  });
+
+  const { data: positionsData, isLoading: positionsLoading } = useQuery<DashboardPositionsData>({
+    queryKey: ["/api/dashboard/positions"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/dashboard/positions");
+      return res.json();
+    },
+    placeholderData: (previousData) => previousData,
+    staleTime: 15_000,
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
+  });
+
+  const { data: analyticsData, isLoading: analyticsLoading } = useQuery<DashboardAnalyticsData>({
+    queryKey: ["/api/dashboard/analytics"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/dashboard/analytics");
       return res.json();
     },
     placeholderData: (previousData) => previousData,
     staleTime: 30_000,
     refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  });
+
+  const { data: signalsData } = useQuery<DashboardSignalsData>({
+    queryKey: ["/api/dashboard/signals", signalsTradesDay],
+    queryFn: async () => {
+      const q = `?day=${encodeURIComponent(signalsTradesDay)}`;
+      const res = await apiRequest("GET", `/api/dashboard/signals${q}`);
+      return res.json();
+    },
+    enabled: activeTab === "signals",
+    placeholderData: (previousData) => previousData,
+    staleTime: 15_000,
+    refetchInterval: activeTab === "signals" ? 15_000 : false,
+    refetchIntervalInBackground: false,
+  });
+
+  const { data: mlData } = useQuery<DashboardMlData>({
+    queryKey: ["/api/dashboard/ml"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/dashboard/ml");
+      return res.json();
+    },
+    enabled: activeTab === "signals" || activeTab === "admin",
+    placeholderData: (previousData) => previousData,
+    staleTime: 60_000,
+    refetchInterval: activeTab === "signals" || activeTab === "admin" ? 60_000 : false,
     refetchIntervalInBackground: false,
   });
 
@@ -1292,6 +1475,18 @@ export default function Dashboard() {
     setTuningForm(tuningSettingsToFormState(tuningConfig.settings));
   }, [tuningConfig]);
 
+  const invalidateDashboardSlices = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["/api/dashboard/core"] }),
+      queryClient.invalidateQueries({ queryKey: ["/api/dashboard/positions"] }),
+      queryClient.invalidateQueries({ queryKey: ["/api/dashboard/analytics"] }),
+      queryClient.invalidateQueries({ queryKey: ["/api/dashboard/ml"] }),
+      queryClient.invalidateQueries({ queryKey: ["/api/dashboard/signals"] }),
+      queryClient.invalidateQueries({ queryKey: ["/api/market"] }),
+      queryClient.invalidateQueries({ queryKey: ["/api/health"] }),
+    ]);
+  };
+
   const { data: attributionReport, isFetching: attributionLoading } = useQuery<AttributionReport>({
     queryKey: ["/api/analytics/attribution", attributionDays],
     queryFn: async () => {
@@ -1329,7 +1524,7 @@ export default function Dashboard() {
       }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["/api/admin/alpaca-credentials"] });
-      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await invalidateDashboardSlices();
       setApiSecretKey("");
       toast({ title: "Saved", description: "Alpaca keys stored in the database and applied." });
     },
@@ -1346,7 +1541,7 @@ export default function Dashboard() {
     mutationFn: () => apiRequest("DELETE", "/api/admin/alpaca-credentials"),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["/api/admin/alpaca-credentials"] });
-      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await invalidateDashboardSlices();
       setApiKeyId("");
       setApiSecretKey("");
       toast({
@@ -1375,7 +1570,7 @@ export default function Dashboard() {
     onSuccess: async (result) => {
       setTuningForm(tuningSettingsToFormState(result.settings));
       await queryClient.invalidateQueries({ queryKey: ["/api/admin/tuning-config"] });
-      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await invalidateDashboardSlices();
       await queryClient.invalidateQueries({ queryKey: ["/api/circuit-breaker"] });
       toast({
         title: "Tuning saved",
@@ -1401,7 +1596,7 @@ export default function Dashboard() {
     onSuccess: async (result) => {
       setTuningForm(tuningSettingsToFormState(result.settings));
       await queryClient.invalidateQueries({ queryKey: ["/api/admin/tuning-config"] });
-      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await invalidateDashboardSlices();
       await queryClient.invalidateQueries({ queryKey: ["/api/circuit-breaker"] });
       toast({
         title: "Defaults restored",
@@ -1450,7 +1645,7 @@ export default function Dashboard() {
       return res.json() as Promise<DashboardData["mlTrainingReport"]>;
     },
     onSuccess: async (report) => {
-      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await invalidateDashboardSlices();
       toast({
         title: "Training complete",
         description: report.deploymentReady
@@ -1475,7 +1670,7 @@ export default function Dashboard() {
       return res.json();
     },
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await invalidateDashboardSlices();
       toast({
         title: "Model promoted",
         description: "The shadow logistic model is now live, with heuristic fallback in uncertain regimes.",
@@ -1498,7 +1693,7 @@ export default function Dashboard() {
       return res.json();
     },
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await invalidateDashboardSlices();
       toast({ title: "Circuit breaker tripped", description: "Trading has been paused and positions are flattening." });
     },
     onError: (e: Error) => {
@@ -1512,7 +1707,7 @@ export default function Dashboard() {
       return res.json();
     },
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await invalidateDashboardSlices();
       toast({ title: "Circuit breaker reset", description: "Trading is active again." });
     },
     onError: (e: Error) => {
@@ -1531,7 +1726,7 @@ export default function Dashboard() {
       return res.json();
     },
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await invalidateDashboardSlices();
       await queryClient.invalidateQueries({ queryKey: ["/api/analytics/recommendations"] });
       toast({
         title: "Weight applied",
@@ -1580,7 +1775,7 @@ export default function Dashboard() {
       return res.json();
     },
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard"] });
+      await invalidateDashboardSlices();
       await queryClient.invalidateQueries({ queryKey: ["/api/analytics/recommendations"] });
       toast({
         title: "Eligible weights applied",
@@ -1606,7 +1801,7 @@ export default function Dashboard() {
     });
   };
 
-  if (isLoading || !data) {
+  if (coreLoading || positionsLoading || analyticsLoading || !coreData || !positionsData || !analyticsData) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
         <div className="flex flex-col items-center gap-3">
@@ -1621,20 +1816,22 @@ export default function Dashboard() {
     portfolio,
     accountData,
     agentReward,
-    positions,
-    riskSummary,
     circuitBreaker,
-    mlSummary,
-    mlTrainingReport,
-    shadowSummary,
-    signals,
-    equityCurve,
-    marketData,
     marketRegime,
     watchlistConfig,
     isMarketOpen,
     nextOpen,
-  } = data;
+  } = coreData;
+  const {
+    positions,
+    riskSummary,
+    marketData,
+  } = positionsData;
+  const { equityCurve } = analyticsData;
+  const signals = signalsData?.signals ?? [];
+  const mlSummary = mlData?.mlSummary ?? EMPTY_ML_SUMMARY;
+  const mlTrainingReport = mlData?.mlTrainingReport ?? EMPTY_ML_TRAINING_REPORT;
+  const shadowSummary = mlData?.shadowSummary ?? EMPTY_SHADOW_SUMMARY;
   const strategyWeights = agentReward ? JSON.parse(agentReward.strategyWeights) : {};
 
   const equityData = equityCurve.map((point) => ({

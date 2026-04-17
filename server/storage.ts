@@ -27,6 +27,7 @@ import type {
   InsertWeightRecommendationLog,
   ReconciliationLogRow,
   InsertReconciliationLog,
+  RegimeStateRow,
   UserRow,
   InsertUser,
   SessionRow,
@@ -35,6 +36,7 @@ import type {
 import type { IStorage, MlReadinessStats, SignalHealth } from "./storage-types";
 import { DbStorage } from "./db-storage";
 import { torontoDateKeyFromIso, torontoTodayYmd } from "@shared/toronto-time";
+import type { MarketRegimeSnapshot } from "./regime/market-regime";
 
 export type { IStorage } from "./storage-types";
 
@@ -68,6 +70,7 @@ export class MemStorage implements IStorage {
   private deferredLiquidations: Map<string, DeferredLiquidationRow> = new Map();
   private weightRecommendationLog: WeightRecommendationLogRow[] = [];
   private reconciliationHistoryByUser: Map<number, ReconciliationLogRow[]> = new Map();
+  private regimeStateByUser: Map<number, RegimeStateRow> = new Map();
 
   constructor() {
     const now = new Date().toISOString();
@@ -294,6 +297,19 @@ export class MemStorage implements IStorage {
     ).length;
   }
 
+  async getLastCloseTimeForSymbol(userId: number, symbol: string): Promise<Date | null> {
+    const mostRecent = Array.from(this.trades.values())
+      .filter((trade) => trade.userId === userId && trade.symbol === symbol && trade.status === "closed")
+      .sort(
+        (a, b) =>
+          new Date(b.closedAt ?? b.timestamp).getTime() - new Date(a.closedAt ?? a.timestamp).getTime(),
+      )[0];
+
+    if (!mostRecent) return null;
+    const parsed = new Date(mostRecent.closedAt ?? mostRecent.timestamp);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
   async getLastCloseTimeForUnderlying(userId: number, underlying: string): Promise<Date | null> {
     const normalizedUnderlying = extractUnderlyingSymbolKey(underlying);
     const mostRecent = Array.from(this.trades.values())
@@ -323,6 +339,25 @@ export class MemStorage implements IStorage {
           new Date(b.pendingCloseSince ?? b.timestamp).getTime() -
           new Date(a.pendingCloseSince ?? a.timestamp).getTime(),
       );
+  }
+
+  async getTradeWithPendingCloseBySymbol(userId: number, symbol: string): Promise<Trade | null> {
+    return (
+      Array.from(this.trades.values())
+        .filter(
+          (trade) =>
+            trade.userId === userId &&
+            trade.symbol === symbol &&
+            trade.status === "open" &&
+            typeof trade.pendingCloseOrderId === "string" &&
+            trade.pendingCloseOrderId.trim().length > 0,
+        )
+        .sort(
+          (a, b) =>
+            new Date(b.pendingCloseSince ?? b.timestamp).getTime() -
+            new Date(a.pendingCloseSince ?? a.timestamp).getTime(),
+        )[0] ?? null
+    );
   }
 
   async createTrade(trade: InsertTrade, userId = 1): Promise<Trade> {
@@ -413,6 +448,33 @@ export class MemStorage implements IStorage {
       },
       userId,
     );
+  }
+
+  async getRegimeState(userId: number): Promise<MarketRegimeSnapshot | null> {
+    const row = this.regimeStateByUser.get(userId);
+    if (!row?.snapshotJson) return null;
+    try {
+      return JSON.parse(row.snapshotJson) as MarketRegimeSnapshot;
+    } catch {
+      return null;
+    }
+  }
+
+  async upsertRegimeState(userId: number, state: MarketRegimeSnapshot): Promise<RegimeStateRow> {
+    const current = this.regimeStateByUser.get(userId);
+    const next: RegimeStateRow = {
+      id: current?.id ?? this.regimeStateByUser.size + 1,
+      userId,
+      classification: state.regime,
+      volatilityLabel: state.volatility,
+      adx: state.adx,
+      atrPct: state.atrPercent,
+      confidence: state.confidence,
+      snapshotJson: JSON.stringify(state),
+      updatedAt: state.updatedAt,
+    };
+    this.regimeStateByUser.set(userId, next);
+    return next;
   }
 
   async getAgentReward(userId = 1): Promise<AgentReward | undefined> {

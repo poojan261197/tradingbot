@@ -93,17 +93,42 @@ Recent signal-quality and observability additions:
 - the dashboard top bar now shows a live sync pill with broker-vs-DB reconciliation status
 - the market-open badge now uses `/api/health` as its source of truth instead of the
   heavier dashboard payload
+- the dashboard is now decomposed into independently polled slices:
+  - `/api/dashboard/core`
+  - `/api/dashboard/positions`
+  - `/api/dashboard/signals`
+  - `/api/dashboard/ml`
+  - `/api/dashboard/analytics`
 - dashboard ML readiness now uses direct DB aggregate counts instead of the recent-500
   trade slice
+- `/api/dashboard/ml` now uses a dedicated short-lived cache because model-state data
+  changes much less frequently than core runtime state
 - the Signals tab now includes a live Signal Health widget built from aggregate counts
   over the last 5 minutes, 60 minutes, and the current Toronto day
 - dashboard and analytics reads are now backed by lighter payload slices plus automatic
   SQLite indexes created at startup for the heaviest query paths
+- during a dev-server or worker restart, the frontend can briefly look stale until the
+  worker reconnects and the next polling cycle lands; `/api/signals/health` and the
+  latest signal timestamp are the best source of truth during that gap
 - daily reports now flag sessions where reconciliation divergence may make P&L less reliable
 - sentiment scoring now prefers Claude with a silent keyword fallback
 - earnings-risk blocking and relative-strength filtering are now part of the live pre-trade flow
 - signal replay analytics can now label historical signals and train a separate opportunity model
 - the opportunity model is shadow-scored on live signals, but it does not control entries yet
+- options anti-churn safeguards are now in place:
+  - fill-confirmed pending-close lifecycle
+  - minimum hold before normal auto-close
+  - same-contract daily cap
+  - underlying cooldown after close
+  - recovery-close grace window before reconciliation can re-import a just-closed symbol
+  - options-strategy cutoff hour
+- native QQE MOD + SSL Hybrid indicator snapshots are now computed from Alpaca bars and
+  attached to live signals in shadow mode for replay/ML analysis
+- QQE/SSL refresh now uses range-based bar history so fresh `qqe*`, `ssl*`, and `tv*`
+  fields stay populated instead of falling back to zeros when a multi-symbol limit fetch
+  starves bar history
+- primary regime state is now persisted in SQLite so a worker restart can recover the
+  last valid regime instead of immediately reverting to `Insufficient data`
 
 Environment variables still matter because they provide:
 - global defaults for users who have no saved override
@@ -133,6 +158,11 @@ Options routing:
 | `OPTIONS_TRADING` | Enable options entries |
 | `PREFER_LISTED_OPTIONS` | Prefer listed options routing |
 | `OPTIONS_MAX_CONTRACTS` | Max contracts per options order |
+| `CONTRACT_DAILY_MAX` | Max times the same symbol / OCC contract can trade in one Toronto day |
+| `UNDERLYING_COOLDOWN_MINUTES` | Cooldown after a close before re-entering the same underlying |
+| `MIN_HOLD_BEFORE_CLOSE_SECONDS` | Minimum hold time before normal auto-close logic can exit |
+| `RECOVERY_CLOSE_GRACE_SECONDS` | Grace window before reconciliation may re-import a just-closed symbol |
+| `OPTIONS_CUTOFF_HOUR` | Block new dedicated `options` strategy entries after this ET hour |
 
 ### WebSocket market data
 
@@ -155,7 +185,9 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | Variable | Purpose |
 |----------|---------|
 | `REGIME_LOOKBACK_DAYS` | ATR/ADX regime lookback |
+| `REGIME_REFRESH_MINUTES` | Intraday refresh cadence for daily-bar regime snapshots |
 | `VOLATILITY_THRESHOLD` | High-volatility regime threshold |
+| `RECONCILIATION_QTY_TOLERANCE` | Ignore tiny broker-vs-DB quantity dust during reconciliation |
 | `TRADE_CORRELATION_LOOKBACK` | Correlation lookback |
 | `TRADE_CORRELATION_REDUCE_AT` | Reduce size above this correlation |
 | `TRADE_MAX_CORRELATION` | Block entries above this correlation |
@@ -192,12 +224,21 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | `ML_LOGISTIC_EPOCHS` / `ML_LOGISTIC_LEARNING_RATE` / `ML_LOGISTIC_L2_PENALTY` | Logistic training knobs |
 | `SIGNAL_NEUTRAL_BAND` | Neutral band used when labeling signal outcomes |
 | `SIGNAL_LABEL_HORIZON_MINUTES` | Primary signal-label horizon before the 5-minute fallback check |
+| `SIGNAL_LABEL_HORIZON_MOMENTUM_MINUTES` | Strategy-specific signal-label horizon for momentum |
+| `SIGNAL_LABEL_HORIZON_MEAN_REVERSION_MINUTES` | Strategy-specific signal-label horizon for mean reversion |
+| `SIGNAL_LABEL_HORIZON_SENTIMENT_MINUTES` | Strategy-specific signal-label horizon for sentiment |
+| `SIGNAL_LABEL_HORIZON_OPTIONS_MINUTES` | Strategy-specific signal-label horizon for options |
 | `SIGNAL_OUTCOME_BATCH_LIMIT` | Max signals to label in one backfill pass |
 | `SIGNAL_MODEL_MIN_SAMPLES` | Minimum clear labeled signals before opportunity-model training |
 | `SIGNAL_MODEL_EPOCHS` / `SIGNAL_MODEL_LEARNING_RATE` / `SIGNAL_MODEL_L2_PENALTY` | Signal opportunity model training knobs |
 | `SENTIMENT_TTL_MINUTES` | Cached sentiment lifetime before a symbol is considered stale |
 | `SENTIMENT_BATCH_SIZE` | Number of symbols to refresh per Finnhub sentiment batch |
 | `SENTIMENT_BATCH_DELAY_MS` | Delay between Finnhub sentiment refresh batches |
+| `TV_INDICATORS_ENABLED` | Enable native QQE/SSL indicator snapshot refresh |
+| `TV_QQE_TIMEFRAME` | Alpaca timeframe used for QQE MOD shadow snapshots |
+| `TV_SSL_TIMEFRAME` | Alpaca timeframe used for SSL Hybrid shadow snapshots |
+| `TV_INDICATOR_BAR_LIMIT` | Number of bars cached for QQE/SSL calculations |
+| `TV_INDICATOR_REFRESH_MS` | Refresh cadence for TradingView-style indicator snapshots |
 | `WEIGHT_REDUCE_THRESHOLD` / `WEIGHT_BOOST_THRESHOLD` | Weight recommendation thresholds |
 | `WEIGHT_MIN_SAMPLE` / `WEIGHT_AUTO_SAMPLE` / `WEIGHT_ADJUSTMENT_STEP` | Recommendation sample gates and adjustment size |
 
@@ -233,15 +274,26 @@ Legacy env name still supported for signal labeling:
 - Earnings guard blocking near-term earnings exposure
 - Relative-strength prefilter vs SPY with signal-tier badges
 - Market regime detection with ATR/ADX context
+- Native QQE MOD + SSL Hybrid shadow snapshots computed from Alpaca bars
 - Portfolio risk controls: Kelly sizing, sector caps, correlation checks, ATR exits
 - Drawdown circuit breaker with cooldown protection
 - Reconciliation health logging, `/api/health`, and dashboard sync visibility
+- Dashboard slice routes so core, positions, signals, ML, and analytics can load independently
+- Fill-confirmed close lifecycle with pending-close tracking instead of immediate local closure
+- Anti-churn safeguards for options and rapid re-entry:
+  - min hold before normal auto-close
+  - same-contract daily cap
+  - underlying cooldown after close
+  - reconciliation recovery dedup after recent closes
+  - options-strategy cutoff hour
 - Deferred liquidation sweep at next market open for after-hours option flatten cases
 - ML telemetry, feature snapshots, heuristic + logistic models, and shadow mode
 - Signal replay learning pipeline with per-signal feature snapshots, shadow snapshots, and forward outcome labels
 - Separate signal-opportunity model trained from labeled signals, shadow-scored in live runtime only
+- Strategy-specific signal-label horizons for momentum, mean reversion, sentiment, and options
 - Uncertain-regime live safeguards: heuristic fallback, exploration sampling, momentum override, and strength-aware options pause
 - Startup recovery and broker-position reattachment for recovered bot positions
+- Persisted regime-state fallback so worker restarts can recover the last valid regime snapshot
 - Stale close protection so ghost dashboard positions do not keep generating bogus exits
 - Stock websocket symbol-cap protection to avoid Alpaca `405 symbol limit exceeded`
 - Logistic live runtime model card separated from historical calibration summary

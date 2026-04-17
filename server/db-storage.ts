@@ -23,6 +23,7 @@ import {
   deferredLiquidations,
   weightRecommendationLog,
   reconciliationLog,
+  regimeState,
 } from "@shared/schema";
 import type {
   Trade,
@@ -57,9 +58,11 @@ import type {
   InsertWeightRecommendationLog,
   ReconciliationLogRow,
   InsertReconciliationLog,
+  RegimeStateRow,
 } from "@shared/schema";
 import type { IStorage, MlReadinessStats, SignalHealth, SignalHealthWindow } from "./storage-types";
 import { torontoDateKeyFromIso, torontoDayUtcRange } from "@shared/toronto-time";
+import type { MarketRegimeSnapshot } from "./regime/market-regime";
 
 const DEFAULT_WEIGHTS = {
   momentum: 0.25,
@@ -75,6 +78,42 @@ function extractUnderlyingSymbolKey(symbol: string): string {
   const prefixedLetters = trimmed.match(/^([A-Z]+)\d/);
   if (prefixedLetters) return prefixedLetters[1];
   return trimmed.replace(/[^A-Z0-9]/g, "");
+}
+
+function buildFallbackRegimeSnapshot(row: RegimeStateRow): MarketRegimeSnapshot {
+  const regime =
+    row.classification === "trending" ||
+    row.classification === "ranging" ||
+    row.classification === "uncertain"
+      ? row.classification
+      : "uncertain";
+  const volatility =
+    row.volatilityLabel === "high" ||
+    row.volatilityLabel === "normal" ||
+    row.volatilityLabel === "low"
+      ? row.volatilityLabel
+      : "normal";
+  return {
+    symbol: "SPY",
+    regime,
+    volatility,
+    trend: "sideways",
+    adx: Number(row.adx ?? 0),
+    plusDI: 0,
+    minusDI: 0,
+    atr: 0,
+    atrPercent: Number(row.atrPct ?? 0),
+    confidence: Number(row.confidence ?? 0),
+    positionSizeMultiplier: regime === "uncertain" ? 0.7 : 1,
+    strategyMultipliers: {
+      momentum: 1,
+      sentiment: 1,
+      mean_reversion: 1,
+      options: 1,
+    },
+    summary: `${regime} | ${volatility} vol`,
+    updatedAt: row.updatedAt,
+  };
 }
 
 const EQUITY_LIMIT = Math.min(
@@ -531,6 +570,27 @@ export class DbStorage implements IStorage {
     return Number(row?.tradeCount ?? 0);
   }
 
+  async getLastCloseTimeForSymbol(userId: number, symbol: string): Promise<Date | null> {
+    await this.init();
+    const row = this.sqlite
+      .prepare(
+        `
+        select coalesce(closed_at, timestamp) as closed_at
+        from trades
+        where user_id = @userId
+          and symbol = @symbol
+          and status = 'closed'
+          and coalesce(closed_at, timestamp) is not null
+        order by coalesce(closed_at, timestamp) desc
+        limit 1
+        `,
+      )
+      .get({ userId, symbol }) as { closed_at?: string | null } | undefined;
+    if (!row?.closed_at) return null;
+    const parsed = new Date(row.closed_at);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
   async getLastCloseTimeForUnderlying(userId: number, underlying: string): Promise<Date | null> {
     await this.init();
     const rows = this.sqlite
@@ -572,6 +632,23 @@ export class DbStorage implements IStorage {
       )
       .orderBy(desc(trades.pendingCloseSince), desc(trades.id))
       .all();
+  }
+
+  async getTradeWithPendingCloseBySymbol(userId: number, symbol: string): Promise<Trade | null> {
+    await this.init();
+    const row = this.db
+      .select()
+      .from(trades)
+      .where(
+        sql`${trades.userId} = ${userId}
+          and ${trades.symbol} = ${symbol}
+          and ${trades.status} = 'open'
+          and ${trades.pendingCloseOrderId} is not null`,
+      )
+      .orderBy(desc(trades.pendingCloseSince), desc(trades.id))
+      .limit(1)
+      .get();
+    return row ?? null;
   }
 
   async createTrade(t: InsertTrade, userId = 1): Promise<Trade> {
@@ -730,6 +807,82 @@ export class DbStorage implements IStorage {
       },
       userId,
     );
+  }
+
+  async getRegimeState(userId: number): Promise<MarketRegimeSnapshot | null> {
+    await this.init();
+    const row = this.db
+      .select()
+      .from(regimeState)
+      .where(eq(regimeState.userId, userId))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    if (row.snapshotJson) {
+      try {
+        return JSON.parse(row.snapshotJson) as MarketRegimeSnapshot;
+      } catch {
+        // Fall through to the coarse fallback shape.
+      }
+    }
+    return buildFallbackRegimeSnapshot(row);
+  }
+
+  async upsertRegimeState(userId: number, state: MarketRegimeSnapshot): Promise<RegimeStateRow> {
+    await this.init();
+    this.sqlite
+      .prepare(
+        `
+        insert into regime_state (
+          user_id,
+          classification,
+          volatility_label,
+          adx,
+          atr_pct,
+          confidence,
+          snapshot_json,
+          updated_at
+        ) values (
+          @userId,
+          @classification,
+          @volatilityLabel,
+          @adx,
+          @atrPct,
+          @confidence,
+          @snapshotJson,
+          @updatedAt
+        )
+        on conflict(user_id) do update set
+          classification = excluded.classification,
+          volatility_label = excluded.volatility_label,
+          adx = excluded.adx,
+          atr_pct = excluded.atr_pct,
+          confidence = excluded.confidence,
+          snapshot_json = excluded.snapshot_json,
+          updated_at = excluded.updated_at
+        `,
+      )
+      .run({
+        userId,
+        classification: state.regime,
+        volatilityLabel: state.volatility,
+        adx: state.adx,
+        atrPct: state.atrPercent,
+        confidence: state.confidence,
+        snapshotJson: JSON.stringify(state),
+        updatedAt: state.updatedAt,
+      });
+
+    const row = this.db
+      .select()
+      .from(regimeState)
+      .where(eq(regimeState.userId, userId))
+      .limit(1)
+      .get();
+    if (!row) {
+      throw new Error(`Failed to upsert regime state for user ${userId}`);
+    }
+    return row;
   }
 
   async getAgentReward(userId = 1): Promise<AgentReward | undefined> {

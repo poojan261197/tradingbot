@@ -130,11 +130,18 @@ export interface SignalOpportunityTrainingReport {
 }
 
 interface SignalLabelConfig {
-  primaryHorizon: SignalOutcomeLabel["horizon"];
   labelHorizonMinutes: number;
   neutralBandPct: number;
-  fallbackHorizon: "5m" | null;
   fallbackNeutralBandPct: number;
+  strategyConfigs: Record<SignalStrategyKey, SignalStrategyLabelConfig>;
+}
+
+type SignalStrategyKey = "momentum" | "mean_reversion" | "sentiment" | "options";
+
+interface SignalStrategyLabelConfig {
+  primaryHorizon: SignalOutcomeLabel["horizon"];
+  labelHorizonMinutes: number;
+  fallbackHorizon: "5m" | null;
 }
 
 export interface SignalOpportunityShadowPrediction {
@@ -233,7 +240,8 @@ interface TrainedSignalModelArtifact {
     l2Penalty: number;
     trainSampleCount: number;
     holdoutSampleCount: number;
-    primaryHorizon: SignalOutcomeLabel["horizon"];
+    primaryHorizon: string;
+    strategyHorizons: Record<SignalStrategyKey, number>;
     neutralBandPct: number;
   };
 }
@@ -281,34 +289,74 @@ const FEATURE_KEYS: OpportunityFeatureKey[] = [
   "tvConfluenceScore",
 ];
 
-function normalizeSignalLabelHorizon(minutes: number): SignalLabelConfig["primaryHorizon"] {
+function normalizeSignalLabelHorizon(minutes: number): SignalOutcomeLabel["horizon"] {
   if (minutes <= 5) return "5m";
   if (minutes <= 15) return "15m";
   if (minutes <= 30) return "30m";
   return "60m";
 }
 
+function buildStrategySignalLabelConfig(labelHorizonMinutes: number): SignalStrategyLabelConfig {
+  const primaryHorizon = normalizeSignalLabelHorizon(labelHorizonMinutes);
+  return {
+    primaryHorizon,
+    labelHorizonMinutes,
+    fallbackHorizon: primaryHorizon === "5m" ? null : "5m",
+  };
+}
+
+function resolveSignalStrategyKey(strategy: string | null | undefined): SignalStrategyKey {
+  if (strategy === "mean_reversion") return "mean_reversion";
+  if (strategy === "sentiment") return "sentiment";
+  if (strategy === "options") return "options";
+  return "momentum";
+}
+
+function resolveSignalStrategyLabelConfig(
+  signal: Pick<Signal, "strategy">,
+  config: SignalLabelConfig,
+): SignalStrategyLabelConfig {
+  return config.strategyConfigs[resolveSignalStrategyKey(signal.strategy)];
+}
+
+function summarizeStrategyLabelHorizons(config: SignalLabelConfig): string {
+  const momentum = config.strategyConfigs.momentum.labelHorizonMinutes;
+  const meanReversion = config.strategyConfigs.mean_reversion.labelHorizonMinutes;
+  const sentiment = config.strategyConfigs.sentiment.labelHorizonMinutes;
+  const options = config.strategyConfigs.options.labelHorizonMinutes;
+  return `strategy-aware (momentum ${momentum}m / mean reversion ${meanReversion}m / sentiment ${sentiment}m / options ${options}m)`;
+}
+
 async function getSignalLabelConfig(userId: number): Promise<SignalLabelConfig> {
   const settings = resolveEffectiveUserTuningSettings(
     (await storage.getUserTuningConfig(userId))?.settingsJson,
   );
-  const primaryHorizon = normalizeSignalLabelHorizon(settings.signalLabelHorizonMinutes);
   return {
-    primaryHorizon,
     labelHorizonMinutes: settings.signalLabelHorizonMinutes,
     neutralBandPct: clampNumber(String(settings.signalNeutralBand), settings.signalNeutralBand, 0.0001, 0.05),
-    fallbackHorizon: primaryHorizon === "5m" ? null : "5m",
     fallbackNeutralBandPct: clampNumber(
       String(settings.signalNeutralBand / 2),
       settings.signalNeutralBand / 2,
       0.00005,
       0.05,
     ),
+    strategyConfigs: {
+      momentum: buildStrategySignalLabelConfig(settings.signalLabelHorizonMomentumMinutes),
+      mean_reversion: buildStrategySignalLabelConfig(settings.signalLabelHorizonMeanReversionMinutes),
+      sentiment: buildStrategySignalLabelConfig(settings.signalLabelHorizonSentimentMinutes),
+      options: buildStrategySignalLabelConfig(settings.signalLabelHorizonOptionsMinutes),
+    },
   };
 }
 
 function resolveSignalLabelMinAgeMinutes(config: SignalLabelConfig): number {
-  return Math.max(60, config.labelHorizonMinutes);
+  const maxStrategyMinutes = Math.max(
+    config.strategyConfigs.momentum.labelHorizonMinutes,
+    config.strategyConfigs.mean_reversion.labelHorizonMinutes,
+    config.strategyConfigs.sentiment.labelHorizonMinutes,
+    config.strategyConfigs.options.labelHorizonMinutes,
+  );
+  return Math.max(60, config.labelHorizonMinutes, maxStrategyMinutes);
 }
 
 export async function labelPendingSignalOutcomes(
@@ -364,7 +412,7 @@ export async function buildSignalLearningSummary(userId: number): Promise<Signal
   const clearSignals = stats.correctSignals + stats.incorrectSignals;
 
   return {
-    primaryHorizon: config.primaryHorizon,
+    primaryHorizon: summarizeStrategyLabelHorizons(config),
     totalSignals: stats.totalSignals,
     resolvedSignals: stats.resolvedSignals,
     clearSignals,
@@ -408,7 +456,7 @@ export async function buildSignalReplayPage(params: {
   const start = (params.page - 1) * params.limit;
   const pageRows = filtered
     .slice(start, start + params.limit)
-    .map((signal) => buildReplaySummaryRow(signal, config.primaryHorizon));
+    .map((signal) => buildReplaySummaryRow(signal, config));
   return {
     signals: pageRows,
     total,
@@ -421,7 +469,7 @@ export async function buildSignalReplayDetail(userId: number, signalId: number):
   const config = await getSignalLabelConfig(userId);
   const signal = await storage.getSignalById(signalId, userId);
   if (!signal) return null;
-  const summary = buildReplaySummaryRow(signal, config.primaryHorizon);
+  const summary = buildReplaySummaryRow(signal, config);
   const bars = await fetchReplayBars(signal, userId);
   const referencePrice = signal.referencePrice ?? summary.referencePrice ?? null;
   const chart = referencePrice && referencePrice > 0
@@ -474,7 +522,7 @@ export async function trainSignalOpportunityModel(
     return {
       status: "not_ready",
       model: null,
-      primaryHorizon: config.primaryHorizon,
+      primaryHorizon: summarizeStrategyLabelHorizons(config),
       sampleSize: allResolved.length,
       clearSignals: clear.length,
       mixedSignals: mixedCount,
@@ -503,7 +551,7 @@ export async function trainSignalOpportunityModel(
     return {
       status: "not_ready",
       model: null,
-      primaryHorizon: config.primaryHorizon,
+      primaryHorizon: summarizeStrategyLabelHorizons(config),
       sampleSize: allResolved.length,
       clearSignals: clear.length,
       mixedSignals: mixedCount,
@@ -538,7 +586,7 @@ export async function trainSignalOpportunityModel(
   const report: SignalOpportunityTrainingReport = {
     status: "trained",
     model: artifact.version,
-    primaryHorizon: config.primaryHorizon,
+    primaryHorizon: summarizeStrategyLabelHorizons(config),
     sampleSize: allResolved.length,
     clearSignals: clear.length,
     mixedSignals: mixedCount,
@@ -553,7 +601,7 @@ export async function trainSignalOpportunityModel(
     droppedFeatures: artifact.droppedFeatures,
     trainedAt,
     note:
-      `Signal opportunity training uses clear ${config.labelHorizonMinutes}-minute directional outcomes with a neutral band of ${(config.neutralBandPct * 100).toFixed(2)}%. Mixed and neutral signals remain visible in replay analytics but are excluded from model fitting.`,
+      `Signal opportunity training uses strategy-aware directional outcomes (${summarizeStrategyLabelHorizons(config)}) with a neutral band of ${(config.neutralBandPct * 100).toFixed(2)}%. Mixed and neutral signals remain visible in replay analytics but are excluded from model fitting.`,
   };
 
   if (opts?.persist !== false) {
@@ -573,7 +621,13 @@ export async function trainSignalOpportunityModel(
         trainBrier: computeBrierScore(trainPredictions),
         holdoutBrier,
         metadataJson: JSON.stringify({
-          primaryHorizon: config.primaryHorizon,
+          primaryHorizon: summarizeStrategyLabelHorizons(config),
+          strategyHorizons: {
+            momentum: config.strategyConfigs.momentum.labelHorizonMinutes,
+            mean_reversion: config.strategyConfigs.mean_reversion.labelHorizonMinutes,
+            sentiment: config.strategyConfigs.sentiment.labelHorizonMinutes,
+            options: config.strategyConfigs.options.labelHorizonMinutes,
+          },
           neutralBandPct: config.neutralBandPct,
           clearSignals: clear.length,
         }),
@@ -715,11 +769,12 @@ function selectPrimaryOutcomeLabel(
   labels: SignalOutcomeLabel[],
   config: SignalLabelConfig,
 ): SignalOutcomeLabel | null {
-  const primary = labels.find((label) => label.horizon === config.primaryHorizon) ?? null;
-  if (!primary || primary.verdict !== "neutral" || !config.fallbackHorizon) {
+  const strategyConfig = resolveSignalStrategyLabelConfig(signal, config);
+  const primary = labels.find((label) => label.horizon === strategyConfig.primaryHorizon) ?? null;
+  if (!primary || primary.verdict !== "neutral" || !strategyConfig.fallbackHorizon) {
     return primary;
   }
-  const fallback = labels.find((label) => label.horizon === config.fallbackHorizon) ?? null;
+  const fallback = labels.find((label) => label.horizon === strategyConfig.fallbackHorizon) ?? null;
   if (!fallback) return primary;
   const fallbackVerdict = classifyOutcomeVerdict(
     signal.direction,
@@ -791,10 +846,12 @@ async function fetchReplayBars(signal: Signal, userId: number): Promise<alpaca.S
 
 function buildReplaySummaryRow(
   signal: Signal,
-  primaryHorizon: SignalOutcomeLabel["horizon"],
+  config: SignalLabelConfig,
 ): SignalReplaySummary {
   const context = resolveSignalContext(signal);
-  const primary = parseOutcomeSummary(signal).find((label) => label.horizon === primaryHorizon) ?? null;
+  const strategyConfig = resolveSignalStrategyLabelConfig(signal, config);
+  const primary =
+    parseOutcomeSummary(signal).find((label) => label.horizon === strategyConfig.primaryHorizon) ?? null;
   return {
     id: signal.id,
     symbol: signal.symbol,
@@ -1029,7 +1086,13 @@ function fitSignalLogisticRegression(
       l2Penalty: SIGNAL_MODEL_L2_PENALTY,
       trainSampleCount: dataset.trainSamples.length,
       holdoutSampleCount: dataset.holdoutSamples.length,
-      primaryHorizon: config.primaryHorizon,
+      primaryHorizon: summarizeStrategyLabelHorizons(config),
+      strategyHorizons: {
+        momentum: config.strategyConfigs.momentum.labelHorizonMinutes,
+        mean_reversion: config.strategyConfigs.mean_reversion.labelHorizonMinutes,
+        sentiment: config.strategyConfigs.sentiment.labelHorizonMinutes,
+        options: config.strategyConfigs.options.labelHorizonMinutes,
+      },
       neutralBandPct: config.neutralBandPct,
     },
   };

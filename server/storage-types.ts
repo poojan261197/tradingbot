@@ -31,7 +31,9 @@ import type {
   InsertSession,
   AlpacaCredentialsRow,
   UserTuningConfigRow,
+  RegimeStateRow,
 } from "@shared/schema";
+import type { MarketRegimeSnapshot } from "./regime/market-regime";
 
 export interface MlReadinessStats {
   totalClosed: number;
@@ -87,8 +89,10 @@ export interface IStorage {
   getRecentClosedTrades(limit?: number, userId?: number): Promise<Trade[]>;
   getMLReadinessStats(userId?: number): Promise<MlReadinessStats>;
   getTodayTradeCountBySymbol(userId: number, symbol: string, dayYmd: string): Promise<number>;
+  getLastCloseTimeForSymbol(userId: number, symbol: string): Promise<Date | null>;
   getLastCloseTimeForUnderlying(userId: number, underlying: string): Promise<Date | null>;
   getTradesWithPendingClose(userId?: number): Promise<Trade[]>;
+  getTradeWithPendingCloseBySymbol(userId: number, symbol: string): Promise<Trade | null>;
   createTrade(trade: InsertTrade, userId?: number): Promise<Trade>;
   createTradeIfBelowDailySymbolCap(
     trade: InsertTrade,
@@ -167,6 +171,8 @@ export interface IStorage {
 
   getMlRuntimeConfig(userId?: number): Promise<MlRuntimeConfigRow>;
   saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>, userId?: number): Promise<MlRuntimeConfigRow>;
+  getRegimeState(userId: number): Promise<MarketRegimeSnapshot | null>;
+  upsertRegimeState(userId: number, state: MarketRegimeSnapshot): Promise<RegimeStateRow>;
   getUserTuningConfig(userId?: number): Promise<UserTuningConfigRow | null>;
   saveUserTuningConfig(settingsJson: string, userId?: number): Promise<UserTuningConfigRow>;
   clearUserTuningConfig(userId?: number): Promise<void>;
