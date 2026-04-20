@@ -32,6 +32,8 @@ import type {
   AlpacaCredentialsRow,
   UserTuningConfigRow,
   RegimeStateRow,
+  MlSummaryCacheRow,
+  SignalHealthCacheRow,
 } from "@shared/schema";
 import type { MarketRegimeSnapshot } from "./regime/market-regime";
 
@@ -93,6 +95,7 @@ export interface IStorage {
   getLastCloseTimeForUnderlying(userId: number, underlying: string): Promise<Date | null>;
   getTradesWithPendingClose(userId?: number): Promise<Trade[]>;
   getTradeWithPendingCloseBySymbol(userId: number, symbol: string): Promise<Trade | null>;
+  getTradeWithPendingCloseByUnderlying(userId: number, underlying: string): Promise<Trade | null>;
   createTrade(trade: InsertTrade, userId?: number): Promise<Trade>;
   createTradeIfBelowDailySymbolCap(
     trade: InsertTrade,
@@ -117,6 +120,10 @@ export interface IStorage {
   getSignalsPendingOutcomeResolution(beforeIso: string, limit?: number, userId?: number): Promise<Signal[]>;
   getResolvedSignals(limit?: number, userId?: number): Promise<Signal[]>;
   getSignalHealth(userId?: number): Promise<SignalHealth>;
+  getSignalHealthCache(userId: number): Promise<Pick<SignalHealthCacheRow, "payload" | "computedAt"> | null>;
+  setSignalHealthCache(userId: number, payload: string): Promise<void>;
+  pruneOldSignals(userId: number, retentionDays: number): Promise<number>;
+  checkpointWal(): Promise<void>;
   getRecentCandidateSymbols(userId: number, minutesBack: number): Promise<string[]>;
   getSignalLearningStats(userId?: number): Promise<{
     totalSignals: number;
@@ -171,6 +178,8 @@ export interface IStorage {
 
   getMlRuntimeConfig(userId?: number): Promise<MlRuntimeConfigRow>;
   saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>, userId?: number): Promise<MlRuntimeConfigRow>;
+  getMlSummaryCache(userId: number): Promise<Pick<MlSummaryCacheRow, "payload" | "computedAt"> | null>;
+  setMlSummaryCache(userId: number, payload: string): Promise<void>;
   getRegimeState(userId: number): Promise<MarketRegimeSnapshot | null>;
   upsertRegimeState(userId: number, state: MarketRegimeSnapshot): Promise<RegimeStateRow>;
   getUserTuningConfig(userId?: number): Promise<UserTuningConfigRow | null>;

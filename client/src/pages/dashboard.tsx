@@ -127,11 +127,15 @@ interface DashboardData {
     dailyLossPct: number | null;
     consecutiveLosses: number;
     tradesBlockedToday: number;
+    manualResetsToday: number;
     updatedAt: string;
     displayReason: string;
     config: {
       dailyLossPct: number;
+      dailyLossAmount: number;
+      consecutiveLossMinDailyLoss: number;
       consecutiveLosses: number;
+      maxManualResetsPerDay: number;
       cooldownMinutes: number;
       resetCooldownMinutes: number;
       enabled: boolean;
@@ -539,6 +543,9 @@ interface UserTuningSettings {
   mlExplorationRate: number;
   mlUncertainExplorationRate: number;
   momentumOverrideThreshold: number;
+  momentumTvVetoEnabled: boolean;
+  momentumTvVetoThreshold: number;
+  momentumMessyRegimeHourlyCap: number;
   symbolCooldownMinutes: number;
   optionsTradingEnabled: boolean;
   preferListedOptions: boolean;
@@ -556,7 +563,10 @@ interface UserTuningSettings {
   blockMeanReversionOptionsUncertain: boolean;
   circuitBreakerEnabled: boolean;
   circuitBreakerDailyLossPct: number;
+  circuitBreakerDailyLossAmount: number;
+  circuitBreakerConsecutiveLossMinDailyLoss: number;
   circuitBreakerConsecutiveLosses: number;
+  circuitBreakerMaxManualResetsPerDay: number;
   circuitBreakerCooldownMinutes: number;
   breakerResetCooldownMinutes: number;
   startupWarmupSeconds: number;
@@ -569,6 +579,8 @@ interface UserTuningSettings {
   signalLabelHorizonMeanReversionMinutes: number;
   signalLabelHorizonSentimentMinutes: number;
   signalLabelHorizonOptionsMinutes: number;
+  signalRetentionDays: number;
+  signalRetentionEnabled: boolean;
 }
 
 interface TuningConfigResponse {
@@ -607,9 +619,21 @@ interface HealthResponse {
   userId: number;
   username: string;
   serverUptime: number;
+  processUptime?: number;
+  processRestarts?: number;
+  memoryMb?: {
+    heapUsed: number;
+    heapTotal: number;
+    rss: number;
+  };
   engineStatus: "running" | "stopped" | "warming_up" | "error";
   lastReconciliation: ReconciliationHealth | null;
   circuitBreakerStatus: string;
+  wsStatus?: {
+    stockStreamConnected: boolean;
+    disconnectsToday: number;
+    lastDisconnectAt: string | null;
+  };
   openTradeCount: number;
   todayTradeCount: number;
   marketStatus?: "open" | "closed" | "unknown";
@@ -733,12 +757,17 @@ const TUNING_SECTIONS: Array<{
       { key: "mlExplorationRate", label: "ML exploration rate", description: "Normal-regime exploration fraction.", kind: "number", step: "0.01", min: 0, max: 0.5 },
       { key: "mlUncertainExplorationRate", label: "Uncertain exploration rate", description: "Exploration fraction while regime is uncertain.", kind: "number", step: "0.01", min: 0, max: 0.5 },
       { key: "momentumOverrideThreshold", label: "Momentum override threshold", description: "Strong momentum override in uncertain regime.", kind: "number", step: "0.01", min: 0, max: 1 },
+      { key: "momentumTvVetoEnabled", label: "Momentum TV veto", description: "Block momentum entries when QQE/SSL confluence clearly opposes the trade direction.", kind: "boolean" },
+      { key: "momentumTvVetoThreshold", label: "Momentum TV veto threshold", description: "Absolute TV confluence score needed before the veto blocks a momentum setup.", kind: "number", step: "0.01", min: 0, max: 1 },
+      { key: "momentumMessyRegimeHourlyCap", label: "Momentum messy-regime hourly cap", description: "Max momentum entries per Toronto hour while regime is uncertain or ranging with high volatility.", kind: "integer", step: "1", min: 1, max: 60 },
       { key: "signalNeutralBand", label: "Signal neutral band", description: "Directional return band treated as neutral during signal labeling.", kind: "number", step: "0.0005", min: 0.0001, max: 0.05 },
       { key: "signalLabelHorizonMinutes", label: "Signal label horizon fallback", description: "Default fallback horizon for unlabeled strategies and summaries.", kind: "integer", step: "1", min: 5, max: 60 },
       { key: "signalLabelHorizonMomentumMinutes", label: "Momentum label horizon", description: "Forward horizon for momentum signal labeling.", kind: "integer", step: "1", min: 5, max: 60 },
       { key: "signalLabelHorizonMeanReversionMinutes", label: "Mean reversion label horizon", description: "Forward horizon for mean-reversion signal labeling.", kind: "integer", step: "1", min: 5, max: 60 },
       { key: "signalLabelHorizonSentimentMinutes", label: "Sentiment label horizon", description: "Forward horizon for sentiment signal labeling.", kind: "integer", step: "1", min: 5, max: 60 },
       { key: "signalLabelHorizonOptionsMinutes", label: "Options label horizon", description: "Forward horizon for dedicated options-strategy signal labeling.", kind: "integer", step: "1", min: 5, max: 60 },
+      { key: "signalRetentionDays", label: "Signal retention days", description: "When retention is enabled, prune signal rows older than this many days after the market close.", kind: "integer", step: "1", min: 1, max: 3650 },
+      { key: "signalRetentionEnabled", label: "Enable signal pruning", description: "Keep off until you are ready to delete old signal rows; the job is wired but disabled by default.", kind: "boolean" },
     ],
   },
   {
@@ -764,7 +793,10 @@ const TUNING_SECTIONS: Array<{
     fields: [
       { key: "circuitBreakerEnabled", label: "Enable circuit breaker", description: "Allow automatic breaker trips for this user's engine.", kind: "boolean" },
       { key: "circuitBreakerDailyLossPct", label: "Daily loss %", description: "Trip the breaker when daily loss exceeds this percentage.", kind: "number", step: "0.001", min: 0.001, max: 0.25 },
+      { key: "circuitBreakerDailyLossAmount", label: "Daily loss $ floor", description: "Automatic daily-loss trips wait until this dollar loss is reached. Set 0 to use percentage-only behavior.", kind: "number", step: "50", min: 0, max: 1000000000 },
       { key: "circuitBreakerConsecutiveLosses", label: "Consecutive losses", description: "Trip after this many consecutive non-exploration losses.", kind: "integer", step: "1", min: 1, max: 20 },
+      { key: "circuitBreakerConsecutiveLossMinDailyLoss", label: "Consecutive-loss $ floor", description: "Consecutive losses only trip after the day is down at least this many dollars.", kind: "number", step: "50", min: 0, max: 1000000000 },
+      { key: "circuitBreakerMaxManualResetsPerDay", label: "Max manual resets/day", description: "Reject additional manual resets after this many resets in one Toronto day.", kind: "integer", step: "1", min: 0, max: 20 },
       { key: "circuitBreakerCooldownMinutes", label: "Breaker cooldown (min)", description: "Minutes to wait after a breaker trip.", kind: "integer", step: "1", min: 1, max: 1440 },
       { key: "startupWarmupSeconds", label: "Startup warmup (sec)", description: "Delay new entries after worker start or restart.", kind: "integer", step: "1", min: 0, max: 1800 },
       { key: "restartEntryBlockMinutes", label: "Restart entry block (min)", description: "Longer entry block after a restart for sync safety.", kind: "integer", step: "1", min: 0, max: 240 },
@@ -1973,6 +2005,16 @@ export default function Dashboard() {
                     ? `Open trades ${health.openTradeCount} · Today ${health.todayTradeCount} · Breaker ${health.circuitBreakerStatus}`
                     : "Waiting for health data"}
                 </p>
+                {health?.memoryMb ? (
+                  <p className="text-muted-foreground">
+                    Memory heap {health.memoryMb.heapUsed}/{health.memoryMb.heapTotal} MB · RSS {health.memoryMb.rss} MB
+                  </p>
+                ) : null}
+                {health ? (
+                  <p className="text-muted-foreground">
+                    Process uptime {Math.floor((health.processUptime ?? health.serverUptime) / 60)}m · PM2 restarts {health.processRestarts ?? 0}
+                  </p>
+                ) : null}
               </div>
 
               {latestReconciliation ? (
@@ -2223,7 +2265,7 @@ export default function Dashboard() {
                   -{(circuitBreaker.config.dailyLossPct * 100).toFixed(1)}% limit
                 </p>
                 <p className="mt-1 text-muted-foreground">
-                  Start equity {circuitBreaker.dailyStartEquity == null ? "—" : formatCurrency(circuitBreaker.dailyStartEquity)}
+                  Dollar floor {formatCurrency(circuitBreaker.config.dailyLossAmount)} · Start equity {circuitBreaker.dailyStartEquity == null ? "—" : formatCurrency(circuitBreaker.dailyStartEquity)}
                 </p>
                   </>
                 )}
@@ -2244,7 +2286,7 @@ export default function Dashboard() {
                   Consecutive losses: {circuitBreaker.consecutiveLosses} / {circuitBreaker.config.consecutiveLosses}
                 </p>
                 <p className="mt-1 text-muted-foreground">
-                  Trades blocked today: {circuitBreaker.tradesBlockedToday}
+                  Loss floor {formatCurrency(circuitBreaker.config.consecutiveLossMinDailyLoss)} · Blocked {circuitBreaker.tradesBlockedToday}
                 </p>
                   </>
                 )}

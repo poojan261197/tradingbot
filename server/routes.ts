@@ -21,8 +21,6 @@ import {
 import {
   backfillTradeFeatures,
   buildSignalLabelQualitySummary,
-  buildCalibrationReport,
-  summarizeHistoricalMlPerformance,
   trainLogisticModel,
 } from "./ml/model-training";
 import {
@@ -33,6 +31,7 @@ import {
   trainSignalOpportunityModel,
 } from "./ml/signal-learning";
 import { summarizeShadowEvaluations } from "./ml/shadow-evaluation";
+import { buildDashboardMlPayload } from "./dashboard-ml-summary";
 import { buildAttributionReport } from "./analytics/strategy-attribution";
 import {
   buildDailyReport,
@@ -50,7 +49,11 @@ import {
   sumWeights,
 } from "./analytics/weight-recommender";
 import { getRSRankings } from "./market/relative-strength";
-import { describeTripReason } from "./risk/circuit-breaker";
+import {
+  describeTripReason,
+  validateManualResetAllowed,
+  type CircuitBreakerConfig,
+} from "./risk/circuit-breaker";
 import {
   computeKellySizing,
   resolveSectorForSymbol,
@@ -58,6 +61,7 @@ import {
   summarizeSectorExposure,
 } from "./risk/portfolio-risk";
 import * as alpaca from "./alpaca-client";
+import { getMarketDataStreamHealth } from "./alpaca-market-stream";
 import {
   getBatchSentiment,
   getSymbolSentiment,
@@ -141,6 +145,7 @@ const LOGIN_RATE_LIMIT = 5;
 const loginAttemptsByIp = new Map<string, number[]>();
 const DASHBOARD_CACHE_TTL_MS = 60_000;
 const DASHBOARD_BROKER_TIMEOUT_MS = 2_000;
+const SIGNAL_HEALTH_CACHE_STALE_MS = 30_000;
 const SENTIMENT_ROUTE_CACHE_TTL_MS = 60_000;
 const SENTIMENT_ROUTE_STALE_MS = 15 * 60 * 1000;
 
@@ -153,7 +158,6 @@ type TimedRouteCache<T> = {
 const dashboardRouteCache = new Map<string, TimedRouteCache<any>>();
 const sentimentRouteCache = new Map<string, TimedRouteCache<Record<string, SentimentResult>>>();
 const sentimentRefreshInFlight = new Map<string, Promise<void>>();
-const mlDashboardCache = new Map<number, { data?: any; cachedAt: number; promise?: Promise<any> }>();
 
 function userRouteCacheKey(userId: number, suffix = ""): string {
   return suffix ? `${userId}:${suffix}` : String(userId);
@@ -171,7 +175,34 @@ function clearUserRouteCaches(userId: number): void {
       sentimentRouteCache.delete(key);
     }
   }
-  mlDashboardCache.delete(userId);
+}
+
+function refreshMlDashboardCache(userId: number, source: string): void {
+  void buildDashboardMlPayload(userId)
+    .then((payload) => storage.setMlSummaryCache(userId, JSON.stringify(payload)))
+    .catch((error) => {
+      console.warn(`[ML CACHE] Refresh after ${source} failed for userId=${userId}: ${error instanceof Error ? error.message : String(error)}`);
+    });
+}
+
+async function getDashboardMlPayloadFromCache(userId: number): Promise<{ payload: any; cached: boolean; cachedAt: string }> {
+  const cached = await storage.getMlSummaryCache(userId);
+  if (cached) {
+    try {
+      return {
+        payload: JSON.parse(cached.payload),
+        cached: true,
+        cachedAt: cached.computedAt,
+      };
+    } catch (error) {
+      console.warn(`[dashboard/ml] Ignoring unreadable cache for userId=${userId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  const payload = await buildDashboardMlPayload(userId);
+  const cachedAt = new Date().toISOString();
+  await storage.setMlSummaryCache(userId, JSON.stringify(payload));
+  return { payload, cached: false, cachedAt };
 }
 
 async function getCachedRouteValue<T>(
@@ -448,9 +479,12 @@ async function buildCircuitBreakerPayload(_userId = 1) {
   const tuning = resolveEffectiveUserTuningSettings(
     (await storage.getUserTuningConfig(_userId))?.settingsJson,
   );
-  const config = {
+  const config: CircuitBreakerConfig = {
     dailyLossPct: tuning.circuitBreakerDailyLossPct,
+    dailyLossAmount: tuning.circuitBreakerDailyLossAmount,
+    consecutiveLossMinDailyLoss: tuning.circuitBreakerConsecutiveLossMinDailyLoss,
     consecutiveLosses: tuning.circuitBreakerConsecutiveLosses,
+    maxManualResetsPerDay: tuning.circuitBreakerMaxManualResetsPerDay,
     cooldownMinutes: tuning.circuitBreakerCooldownMinutes,
     resetCooldownMinutes: tuning.breakerResetCooldownMinutes,
     enabled: tuning.circuitBreakerEnabled,
@@ -469,6 +503,7 @@ async function buildCircuitBreakerPayload(_userId = 1) {
       dailyLossPct: 0,
       consecutiveLosses: 0,
       tradesBlockedToday: 0,
+      manualResetsToday: 0,
       updatedAt: new Date().toISOString(),
       displayReason: "Trading engine is not active for this user.",
       config,
@@ -518,6 +553,20 @@ async function buildCircuitBreakerPayload(_userId = 1) {
       resumeTime: resetCooldownActive ? entryGuard.resumeTime : null,
     },
   };
+}
+
+async function assertCircuitBreakerResetAllowedForUser(userId: number): Promise<void> {
+  const [savedTuning, state] = await Promise.all([
+    storage.getUserTuningConfig(userId),
+    storage.getCircuitBreakerState(torontoTodayYmd(), userId),
+  ]);
+  if (!state) return;
+  const tuning = resolveEffectiveUserTuningSettings(savedTuning?.settingsJson);
+  validateManualResetAllowed(state, {
+    dailyLossPct: tuning.circuitBreakerDailyLossPct,
+    dailyLossAmount: tuning.circuitBreakerDailyLossAmount,
+    maxManualResetsPerDay: tuning.circuitBreakerMaxManualResetsPerDay,
+  });
 }
 
 function mapDashboardAccountData(alpacaAccount: Awaited<ReturnType<typeof alpaca.getAccount>> | null) {
@@ -794,38 +843,6 @@ async function buildDashboardSignalsPayload(userId: number, calendarDay: string)
   };
 }
 
-async function buildDashboardMlPayload(userId: number) {
-  const [recentClosedTrades, latestMlModel, shadowSummary, mlReadinessStats, signalLearningStats, userTuningRow] =
-    await Promise.all([
-      storage.getRecentClosedTrades(2000, userId),
-      storage.getLatestMlModel(userId),
-      buildShadowSummaryPayload(userId),
-      storage.getMLReadinessStats(userId),
-      storage.getSignalLearningStats(userId),
-      storage.getUserTuningConfig(userId),
-    ]);
-
-  const mlTrainingTrades = recentClosedTrades.slice(0, 500);
-  const effectiveTuning = resolveEffectiveUserTuningSettings(userTuningRow?.settingsJson);
-  const signalLabelQuality = buildSignalLabelQualitySummary({
-    totalResolved: signalLearningStats.resolvedSignals,
-    correctSignals: signalLearningStats.correctSignals,
-    incorrectSignals: signalLearningStats.incorrectSignals,
-    neutralSignals: signalLearningStats.neutralSignals,
-    neutralBand: effectiveTuning.signalNeutralBand,
-    labelHorizon: effectiveTuning.signalLabelHorizonMinutes,
-  });
-
-  return {
-    mlSummary: summarizeHistoricalMlPerformance(mlTrainingTrades, undefined, {
-      readinessStats: mlReadinessStats,
-      signalLabelQuality,
-    }),
-    mlTrainingReport: buildCalibrationReport(mlTrainingTrades, latestMlModel),
-    shadowSummary,
-  };
-}
-
 async function buildDashboardAnalyticsPayload(userId: number) {
   const equityCurve = await storage.getEquityCurve(userId);
   return {
@@ -838,7 +855,7 @@ async function buildDashboardPayload(userId: number, calendarDay: string) {
     buildDashboardCorePayload(userId, calendarDay),
     buildDashboardPositionsPayload(userId),
     buildDashboardSignalsPayload(userId, calendarDay),
-    buildDashboardMlPayload(userId),
+    getDashboardMlPayloadFromCache(userId).then((result) => result.payload),
     buildDashboardAnalyticsPayload(userId),
   ]);
 
@@ -993,6 +1010,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const engine = getUserEngine(userId);
       const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
       const mappedReconciliation = mapReconciliationEntry(latestReconciliation);
+      const memory = process.memoryUsage();
 
       const engineStatus: "running" | "stopped" | "warming_up" | "error" =
         !engine.running
@@ -1007,11 +1025,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         userId,
         username: user?.username ?? req.user?.username ?? "unknown",
         serverUptime: Math.floor(process.uptime()),
+        processUptime: Math.floor(process.uptime()),
+        processRestarts: parseInt(process.env.restart_time ?? process.env.pm_uptime ?? "0", 10) || 0,
+        memoryMb: {
+          heapUsed: Math.round(memory.heapUsed / 1024 / 1024),
+          heapTotal: Math.round(memory.heapTotal / 1024 / 1024),
+          rss: Math.round(memory.rss / 1024 / 1024),
+        },
         engineStatus,
         lastReconciliation: mappedReconciliation,
         circuitBreakerStatus: circuitBreakerStatus.status,
         openTradeCount: openTrades.length,
         todayTradeCount: todayTrades.length,
+        wsStatus: runtimeSnapshot?.wsStatus ?? getMarketDataStreamHealth(),
         marketStatus: marketClock ? (marketClock.is_open ? "open" : "closed") : "unknown",
         isMarketOpen: marketClock?.is_open ?? null,
         nextOpen: marketClock?.next_open ?? null,
@@ -1043,7 +1069,30 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.get("/api/signals/health", async (req, res) => {
     try {
-      res.json(await storage.getSignalHealth(getRequestUserId(req)));
+      const userId = getRequestUserId(req);
+      const cached = await storage.getSignalHealthCache(userId);
+      if (cached) {
+        const cachedAtMs = new Date(cached.computedAt).getTime();
+        if (Number.isFinite(cachedAtMs) && Date.now() - cachedAtMs <= SIGNAL_HEALTH_CACHE_STALE_MS) {
+          try {
+            return res.json({
+              ...JSON.parse(cached.payload),
+              cached: true,
+              cachedAt: cached.computedAt,
+            });
+          } catch (error) {
+            console.warn(`[signals/health] Ignoring unreadable cache for userId=${userId}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+
+      const health = await storage.getSignalHealth(userId);
+      await storage.setSignalHealthCache(userId, JSON.stringify(health));
+      res.json({
+        ...health,
+        cached: false,
+        cachedAt: new Date().toISOString(),
+      });
     } catch (err) {
       console.error("[signals/health]", err);
       res.status(500).json({
@@ -1275,6 +1324,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         persist: parsed.data.persist !== false,
       });
       clearUserRouteCaches(userId);
+      refreshMlDashboardCache(userId, "admin/ml/train");
       res.json(report);
     } catch (err) {
       console.error("[admin/ml/train]", err);
@@ -1300,6 +1350,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         limit: parsed.data.limit,
       });
       clearUserRouteCaches(userId);
+      refreshMlDashboardCache(userId, "admin/ml/backfill-signal-outcomes");
       res.json(report);
     } catch (err) {
       console.error("[admin/ml/backfill-signal-outcomes]", err);
@@ -1325,6 +1376,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         persist: parsed.data.persist !== false,
       });
       clearUserRouteCaches(userId);
+      refreshMlDashboardCache(userId, "admin/ml/train-signal-model");
       res.json(report);
     } catch (err) {
       console.error("[admin/ml/train-signal-model]", err);
@@ -1420,14 +1472,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.post("/api/admin/circuit-breaker/reset", async (req, res) => {
     try {
       const userId = getRequestUserId(req);
+      await assertCircuitBreakerResetAllowedForUser(userId);
       resetUserEngineCircuitBreaker(userId);
       clearUserRouteCaches(userId);
       res.json(await buildCircuitBreakerPayload(userId));
     } catch (err) {
-      console.error("[admin/circuit-breaker/reset]", err);
-      res.status(500).json({
+      const message = (err as Error).message;
+      console.warn("[admin/circuit-breaker/reset]", message);
+      res.status(409).json({
         error: "Circuit breaker reset failed",
-        message: (err as Error).message,
+        message,
       });
     }
   });
@@ -2049,31 +2103,13 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const startedAt = Date.now();
     const userId = getRequestUserId(req);
     try {
-      const cached = mlDashboardCache.get(userId);
-      if (cached?.data && Date.now() - cached.cachedAt < 60_000) {
-        return res.json({ ...cached.data, cached: true });
-      }
-      if (cached?.promise) {
-        const payload = await cached.promise;
-        return res.json({ ...payload, cached: true });
-      }
-      const payloadPromise = buildDashboardMlPayload(userId);
-      mlDashboardCache.set(userId, {
-        cachedAt: Date.now(),
-        promise: payloadPromise,
-      });
-      const payload = await payloadPromise;
-      mlDashboardCache.set(userId, {
-        data: payload,
-        cachedAt: Date.now(),
-      });
+      const { payload, cached, cachedAt } = await getDashboardMlPayloadFromCache(userId);
       const elapsedMs = Date.now() - startedAt;
       if (elapsedMs > 5_000) {
         console.warn(`[PERF WARNING] /api/dashboard/ml took ${elapsedMs}ms for userId=${userId}`);
       }
-      return res.json({ ...payload, cached: false });
+      return res.json({ ...payload, cached, cachedAt });
     } catch (error) {
-      mlDashboardCache.delete(userId);
       console.error("[dashboard/ml]", error);
       return res.status(500).json({
         error: "Failed to load ML dashboard",

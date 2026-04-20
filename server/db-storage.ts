@@ -24,6 +24,8 @@ import {
   weightRecommendationLog,
   reconciliationLog,
   regimeState,
+  mlSummaryCache,
+  signalHealthCache,
 } from "@shared/schema";
 import type {
   Trade,
@@ -59,6 +61,8 @@ import type {
   ReconciliationLogRow,
   InsertReconciliationLog,
   RegimeStateRow,
+  MlSummaryCacheRow,
+  SignalHealthCacheRow,
 } from "@shared/schema";
 import type { IStorage, MlReadinessStats, SignalHealth, SignalHealthWindow } from "./storage-types";
 import { torontoDateKeyFromIso, torontoDayUtcRange } from "@shared/toronto-time";
@@ -241,10 +245,16 @@ export class DbStorage implements IStorage {
         ON trades(user_id, status, timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_trades_user_pending_close
         ON trades(user_id, status, pending_close_order_id, pending_close_since DESC);
+      CREATE INDEX IF NOT EXISTS idx_trades_user_symbol
+        ON trades(user_id, symbol);
       CREATE INDEX IF NOT EXISTS idx_signals_user_timestamp
         ON signals(user_id, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_signals_user_status
+        ON signals(user_id, status);
       CREATE INDEX IF NOT EXISTS idx_signals_user_status_timestamp
         ON signals(user_id, status, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_signals_user_strategy
+        ON signals(user_id, strategy);
       CREATE INDEX IF NOT EXISTS idx_shadow_evaluations_user_entry
         ON shadow_evaluations(user_id, entry_time DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_shadow_evaluations_user_resolved
@@ -372,6 +382,8 @@ export class DbStorage implements IStorage {
       this.db.delete(shadowEvaluations).where(eq(shadowEvaluations.userId, userId)).run();
       this.db.delete(mlModels).where(eq(mlModels.userId, userId)).run();
       this.db.delete(signalMlModels).where(eq(signalMlModels.userId, userId)).run();
+      this.db.delete(mlSummaryCache).where(eq(mlSummaryCache.userId, userId)).run();
+      this.db.delete(signalHealthCache).where(eq(signalHealthCache.userId, userId)).run();
       this.db.delete(reconciliationLog).where(eq(reconciliationLog.userId, userId)).run();
       this.db.delete(newsSentiment).where(eq(newsSentiment.userId, userId)).run();
       this.db.delete(equityCurve).where(eq(equityCurve.userId, userId)).run();
@@ -649,6 +661,23 @@ export class DbStorage implements IStorage {
       .limit(1)
       .get();
     return row ?? null;
+  }
+
+  async getTradeWithPendingCloseByUnderlying(userId: number, underlying: string): Promise<Trade | null> {
+    await this.init();
+    const normalizedUnderlying = extractUnderlyingSymbolKey(underlying);
+    const rows = this.db
+      .select()
+      .from(trades)
+      .where(
+        sql`${trades.userId} = ${userId}
+          and ${trades.status} = 'open'
+          and ${trades.pendingCloseOrderId} is not null`,
+      )
+      .orderBy(desc(trades.pendingCloseSince), desc(trades.id))
+      .limit(500)
+      .all();
+    return rows.find((trade) => extractUnderlyingSymbolKey(trade.symbol) === normalizedUnderlying) ?? null;
   }
 
   async createTrade(t: InsertTrade, userId = 1): Promise<Trade> {
@@ -1166,6 +1195,55 @@ export class DbStorage implements IStorage {
     };
   }
 
+  async getSignalHealthCache(
+    userId: number,
+  ): Promise<Pick<SignalHealthCacheRow, "payload" | "computedAt"> | null> {
+    await this.init();
+    const row = this.sqlite
+      .prepare(
+        `
+        select payload, computed_at as computedAt
+        from signal_health_cache
+        where user_id = @userId
+        limit 1
+        `,
+      )
+      .get({ userId }) as Pick<SignalHealthCacheRow, "payload" | "computedAt"> | undefined;
+    return row ?? null;
+  }
+
+  async setSignalHealthCache(userId: number, payload: string): Promise<void> {
+    await this.init();
+    const computedAt = new Date().toISOString();
+    this.sqlite
+      .prepare(
+        `
+        insert into signal_health_cache (user_id, payload, computed_at)
+        values (@userId, @payload, @computedAt)
+        on conflict(user_id) do update set
+          payload = excluded.payload,
+          computed_at = excluded.computed_at
+        `,
+      )
+      .run({ userId, payload, computedAt });
+  }
+
+  async pruneOldSignals(userId: number, retentionDays: number): Promise<number> {
+    await this.init();
+    const safeDays = Math.max(1, Math.min(3650, Math.floor(retentionDays)));
+    const cutoffIso = new Date(Date.now() - safeDays * 24 * 60 * 60_000).toISOString();
+    const result = this.sqlite
+      .prepare(
+        `
+        delete from signals
+        where user_id = @userId
+          and timestamp < @cutoffIso
+        `,
+      )
+      .run({ userId, cutoffIso });
+    return result.changes;
+  }
+
   async getRecentCandidateSymbols(userId = 1, minutesBack: number): Promise<string[]> {
     await this.init();
     const minutes = Math.max(1, Math.min(24 * 60, Math.floor(minutesBack)));
@@ -1562,6 +1640,37 @@ export class DbStorage implements IStorage {
       .get();
   }
 
+  async getMlSummaryCache(userId: number): Promise<Pick<MlSummaryCacheRow, "payload" | "computedAt"> | null> {
+    await this.init();
+    const row = this.sqlite
+      .prepare(
+        `
+        select payload, computed_at as computedAt
+        from ml_summary_cache
+        where user_id = @userId
+        limit 1
+        `,
+      )
+      .get({ userId }) as Pick<MlSummaryCacheRow, "payload" | "computedAt"> | undefined;
+    return row ?? null;
+  }
+
+  async setMlSummaryCache(userId: number, payload: string): Promise<void> {
+    await this.init();
+    const computedAt = new Date().toISOString();
+    this.sqlite
+      .prepare(
+        `
+        insert into ml_summary_cache (user_id, payload, computed_at)
+        values (@userId, @payload, @computedAt)
+        on conflict(user_id) do update set
+          payload = excluded.payload,
+          computed_at = excluded.computed_at
+        `,
+      )
+      .run({ userId, payload, computedAt });
+  }
+
   async getRecentShadowEvaluations(limit = 250, userId = 1): Promise<ShadowEvaluationRow[]> {
     await this.init();
     return this.db
@@ -1787,10 +1896,16 @@ export class DbStorage implements IStorage {
         dailyLossPct: state.dailyLossPct ?? null,
         consecutiveLosses: state.consecutiveLosses ?? 0,
         tradesBlockedToday: state.tradesBlockedToday ?? 0,
+        manualResetsToday: state.manualResetsToday ?? 0,
         updatedAt: state.updatedAt ?? new Date().toISOString(),
       })
       .returning()
       .get();
+  }
+
+  async checkpointWal(): Promise<void> {
+    await this.init();
+    this.sqlite.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
   }
 
   async incrementCircuitBreakerBlockedTrades(date: string, userId = 1): Promise<CircuitBreakerStateRow> {

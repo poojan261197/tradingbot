@@ -32,6 +32,31 @@ export function log(message: string, source = "express") {
   console.log(`${formatTorontoLogTimestamp()} [${source}] ${message}`);
 }
 
+process.on("exit", (code) => {
+  log(`[PROCESS] Main process exiting with code ${code}`, "lifecycle");
+});
+
+process.on("uncaughtException", (err) => {
+  log(`[FATAL] Uncaught exception - process will exit: ${err.message}\n${err.stack ?? ""}`, "lifecycle");
+  process.exit(1);
+});
+
+process.on("unhandledRejection", (reason) => {
+  const message = reason instanceof Error ? `${reason.message}\n${reason.stack ?? ""}` : String(reason);
+  log(`[FATAL] Unhandled rejection - process will exit: ${message}`, "lifecycle");
+  process.exit(1);
+});
+
+process.on("SIGTERM", () => {
+  log("[SHUTDOWN] SIGTERM received - graceful shutdown", "lifecycle");
+  setImmediate(() => process.exit(0));
+});
+
+process.on("SIGINT", () => {
+  log("[SHUTDOWN] SIGINT received", "lifecycle");
+  setImmediate(() => process.exit(0));
+});
+
 app.use((req, res, next) => {
   const start = Date.now();
   const path = req.path;

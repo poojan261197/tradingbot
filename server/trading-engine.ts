@@ -256,8 +256,10 @@ const MAX_SECTOR_EXPOSURE = parseEnvFloat("MAX_SECTOR_EXPOSURE", 0.25, {
   min: 0.05,
   max: 1,
 });
-const OPTIONS_TRADING_ENABLED =
+const OPTIONS_MASTER_ENABLED = process.env.OPTIONS_MASTER_ENABLE === "true";
+const OPTIONS_TRADING_CONFIG_ENABLED =
   process.env.OPTIONS_TRADING !== "0" && process.env.OPTIONS_TRADING !== "false";
+const OPTIONS_TRADING_ENABLED = OPTIONS_MASTER_ENABLED && OPTIONS_TRADING_CONFIG_ENABLED;
 const PREFER_LISTED_OPTIONS =
   process.env.PREFER_LISTED_OPTIONS !== "0" && process.env.PREFER_LISTED_OPTIONS !== "false";
 const CONTRACT_DAILY_MAX = parseEnvInt("CONTRACT_DAILY_MAX", 1, {
@@ -288,14 +290,34 @@ const TV_INDICATOR_REFRESH_MS = parseEnvInt("TV_INDICATOR_REFRESH_MS", 300_000, 
   min: 60_000,
   max: 3_600_000,
 });
+const MOMENTUM_TV_VETO_ENABLED =
+  process.env.MOMENTUM_TV_VETO_ENABLED !== "0" &&
+  process.env.MOMENTUM_TV_VETO_ENABLED !== "false";
+const MOMENTUM_TV_VETO_THRESHOLD = parseEnvFloat("MOMENTUM_TV_VETO_THRESHOLD", 0.25, {
+  min: 0,
+  max: 1,
+});
+const MOMENTUM_MESSY_REGIME_HOURLY_CAP = parseEnvInt("MOMENTUM_MESSY_REGIME_HOURLY_CAP", 8, {
+  min: 1,
+  max: 60,
+});
 const RECONCILIATION_QTY_TOLERANCE = parseEnvFloat("RECONCILIATION_QTY_TOLERANCE", 0.0001, {
   min: 0,
   max: 1,
 });
-const RECOVERY_CLOSE_GRACE_SECONDS = parseEnvInt("RECOVERY_CLOSE_GRACE_SECONDS", 300, {
+const RECOVERY_CLOSE_GRACE_SECONDS = parseEnvInt("RECOVERY_CLOSE_GRACE_SECONDS", 600, {
   min: 0,
   max: 3600,
 });
+const SIGNAL_RETENTION_DAYS = parseEnvInt("SIGNAL_RETENTION_DAYS", 14, {
+  min: 1,
+  max: 3650,
+});
+const SIGNAL_RETENTION_ENABLED =
+  process.env.SIGNAL_RETENTION_ENABLED !== "0" &&
+  process.env.SIGNAL_RETENTION_ENABLED !== "false";
+const MEMORY_WARNING_HEAP_MB = 400;
+const MEMORY_CHECK_INTERVAL_MS = 5 * 60_000;
 const BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN =
   process.env.BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN !== "0" &&
   process.env.BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN !== "false";
@@ -609,6 +631,33 @@ function buildTradingViewRuntimeNote(
       ? "TV neutral"
       : `TV ${snapshot.confluenceBias} ${Math.round(Math.abs(snapshot.confluenceScore) * 100)}%`;
   return `${confluence} [${snapshot.summary}]`;
+}
+
+function doesTradingViewConfluenceOpposeSignal(
+  signal: Pick<StrategySignal, "direction" | "strategy">,
+  snapshot: TradingViewIndicatorSnapshot | null | undefined,
+  threshold = MOMENTUM_TV_VETO_THRESHOLD,
+): boolean {
+  if (!snapshot || signal.strategy !== "momentum" || signal.direction === "neutral") return false;
+  if (threshold <= 0) return false;
+  if (signal.direction === "bullish") {
+    return snapshot.confluenceScore <= -threshold;
+  }
+  if (signal.direction === "bearish") {
+    return snapshot.confluenceScore >= threshold;
+  }
+  return false;
+}
+
+function isMessyMomentumRegime(
+  marketRegime: MarketRegimeSnapshot | null | undefined,
+): boolean {
+  const guardLabel = resolveRegimeGuardLabel(marketRegime);
+  return (
+    guardLabel === "insufficient_data" ||
+    guardLabel === "uncertain" ||
+    (marketRegime?.regime === "ranging" && marketRegime.volatility === "high")
+  );
 }
 
 function appendRegimeContext(
@@ -1101,6 +1150,18 @@ function getTorontoHour(date: Date = new Date()): number {
   return Number.isFinite(hour) ? hour : 0;
 }
 
+function countTradesForStrategyInTorontoHour(
+  trades: Trade[],
+  strategy: string,
+  hour: number,
+): number {
+  return trades.filter((trade) => {
+    if (trade.strategy !== strategy) return false;
+    const openedAt = new Date(trade.timestamp);
+    return getTorontoHour(openedAt) === hour;
+  }).length;
+}
+
 function buildTradeSubmissionLockKey(symbol: string): string {
   return `${currentEngineUserId()}:${torontoTodayYmd()}:${normalizeBrokerSymbol(symbol)}`;
 }
@@ -1161,6 +1222,22 @@ function wouldRouteSignalToListedOptions(signal: StrategySignal): boolean {
     !signal.symbol.includes("/") &&
     WATCHLIST_STOCKS.includes(signal.symbol) &&
     (signal.strategy === "options" || PREFER_LISTED_OPTIONS)
+  );
+}
+
+function wouldRouteSignalToListedOptionsWithoutMasterLock(signal: StrategySignal): boolean {
+  return (
+    OPTIONS_TRADING_CONFIG_ENABLED &&
+    !signal.symbol.includes("/") &&
+    WATCHLIST_STOCKS.includes(signal.symbol) &&
+    (signal.strategy === "options" || PREFER_LISTED_OPTIONS)
+  );
+}
+
+function shouldApplyOptionsMasterLock(signal: StrategySignal): boolean {
+  return (
+    !OPTIONS_MASTER_ENABLED &&
+    (signal.strategy === "options" || wouldRouteSignalToListedOptionsWithoutMasterLock(signal))
   );
 }
 
@@ -2010,6 +2087,11 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
       console.log(
         `[TRADE] Skipping bearish crypto entry for ${signal.symbol}; Alpaca crypto paper trading is long-only here`,
       );
+      return null;
+    }
+
+    if (shouldApplyOptionsMasterLock(signal)) {
+      console.warn("[TRADE] Options master lock: set OPTIONS_MASTER_ENABLE=true to enable");
       return null;
     }
 
@@ -3395,27 +3477,34 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
 
     for (const position of brokerPositions) {
       const normalizedSymbol = normalizeBrokerSymbol(position.symbol);
+      const underlying = resolveUnderlyingSymbolKey(position.symbol);
       const tracked = trackedSymbols.has(normalizedSymbol);
       if (tracked) continue;
-      const recentClose = await storage.getLastCloseTimeForSymbol(userId, position.symbol);
+      const recentClose =
+        (await storage.getLastCloseTimeForSymbol(userId, position.symbol)) ??
+        (await storage.getLastCloseTimeForUnderlying(userId, underlying));
       if (recentClose) {
         const secondsSinceClose = (Date.now() - recentClose.getTime()) / 1000;
         if (secondsSinceClose < RECOVERY_CLOSE_GRACE_SECONDS) {
           console.log(
-            `[SYNC] Skipping recovery import for ${position.symbol} - closed locally ${secondsSinceClose.toFixed(0)}s ago`,
+            `[SYNC SKIP] ${position.symbol} - closed locally ${secondsSinceClose.toFixed(0)}s ago, within ${RECOVERY_CLOSE_GRACE_SECONDS}s grace window`,
           );
           continue;
         }
       }
-      const pendingCloseTrade = await storage.getTradeWithPendingCloseBySymbol(userId, position.symbol);
+      const pendingCloseTrade =
+        (await storage.getTradeWithPendingCloseBySymbol(userId, position.symbol)) ??
+        (await storage.getTradeWithPendingCloseByUnderlying(userId, underlying));
       if (pendingCloseTrade) {
         console.log(
-          `[SYNC] Skipping recovery import for ${position.symbol} - pending close order exists`,
+          `[SYNC SKIP] ${position.symbol} - pending close order exists on ${pendingCloseTrade.symbol}`,
         );
         continue;
       }
       untrackedBrokerPositions += 1;
-      console.log(`[SYNC] Found broker position not tracked by this bot: ${position.symbol}`);
+      console.log(
+        `[SYNC IMPORT] ${position.symbol} - not in DB, importing as recovered position (last close: ${recentClose?.toISOString() ?? "never"})`,
+      );
       const priorTrade = tradeHistory.find(
         (trade) => normalizeBrokerSymbol(trade.symbol) === normalizedSymbol,
       );
@@ -3535,6 +3624,41 @@ let tradingInterval: ReturnType<typeof setInterval> | null = null;
 let pendingCloseInterval: ReturnType<typeof setInterval> | null = null;
 let lastSignalOutcomeRefreshAt = 0;
 let lastRegimeRefreshAt = 0;
+let lastMemoryCheckAt = 0;
+let lastSignalPruneDay: string | null = null;
+
+function maybeLogMemoryUsage(): void {
+  const now = Date.now();
+  if (now - lastMemoryCheckAt < MEMORY_CHECK_INTERVAL_MS) return;
+  lastMemoryCheckAt = now;
+  const used = process.memoryUsage();
+  const heapUsedMb = used.heapUsed / 1024 / 1024;
+  if (heapUsedMb > MEMORY_WARNING_HEAP_MB) {
+    console.warn(
+      `[MEMORY WARNING] Heap usage ${heapUsedMb.toFixed(0)}MB - potential OOM risk`,
+    );
+  }
+}
+
+async function pruneOldSignalsWithCheckpoint(reason: "startup" | "eod"): Promise<void> {
+  if (!SIGNAL_RETENTION_ENABLED) return;
+  console.log(`[PRUNE] Running ${reason} signal prune...`);
+  const deleted = await storage.pruneOldSignals(currentEngineUserId(), SIGNAL_RETENTION_DAYS);
+  console.log(
+    `[PRUNE] Deleted ${deleted} signals older than ${SIGNAL_RETENTION_DAYS} days for user ${currentEngineUserId()}`,
+  );
+  await storage.checkpointWal();
+  console.log("[PRUNE] WAL checkpoint complete");
+}
+
+async function maybePruneOldSignals(): Promise<void> {
+  if (!SIGNAL_RETENTION_ENABLED) return;
+  if (cachedMarketClock?.is_open) return;
+  const today = torontoTodayYmd();
+  if (lastSignalPruneDay === today) return;
+  lastSignalPruneDay = today;
+  await pruneOldSignalsWithCheckpoint("eod");
+}
 
 /**
  * CircuitBreaker resolves userId via activeTradingEngineUserId (default 1). If user 1 was deleted
@@ -3610,6 +3734,9 @@ export async function startTradingEngine(userId = 1) {
     }
   }
   await reconcileCircuitBreakerState();
+  await pruneOldSignalsWithCheckpoint("startup").catch((error) => {
+    console.warn(`[PRUNE] Startup signal prune failed: ${error instanceof Error ? error.message : String(error)}`);
+  });
 
   tradingInterval = setInterval(async () => {
     try {
@@ -3619,6 +3746,8 @@ export async function startTradingEngine(userId = 1) {
       await refreshOpenOptionMarks();
       await syncAlpacaState();
       await syncPositionsFromBrokerSafely({ verboseSummary: false });
+      maybeLogMemoryUsage();
+      await maybePruneOldSignals();
       if (Date.now() - lastSignalOutcomeRefreshAt >= SIGNAL_OUTCOME_REFRESH_MS) {
         await labelPendingSignalOutcomes(currentEngineUserId()).catch((error) => {
           console.warn(`[SIGNAL OUTCOMES] Label refresh failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -3675,6 +3804,12 @@ export async function startTradingEngine(userId = 1) {
         torontoTodayYmd(),
         currentEngineUserId(),
       );
+      const currentTorontoHour = getTorontoHour();
+      let momentumTradesThisHour = countTradesForStrategyInTorontoHour(
+        todayTrades,
+        "momentum",
+        currentTorontoHour,
+      );
       const dailyTradeTargetState = buildDailyTradeTargetState(todayTrades.length);
       maybeLogDailyTradeTargetState(dailyTradeTargetState);
 
@@ -3720,6 +3855,27 @@ export async function startTradingEngine(userId = 1) {
           const currentRegime = resolveRegimeGuardLabel(marketRegime);
           const isUncertainRegime =
             currentRegime === "uncertain" || currentRegime === "insufficient_data";
+          if (shouldApplyOptionsMasterLock(sig)) {
+            const blockedSignal: StrategySignal = {
+              ...sig,
+              reason: `${sig.reason} [Options master lock: set OPTIONS_MASTER_ENABLE=true to enable]`,
+              relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+              relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            };
+            return {
+              signal: blockedSignal,
+              allowed: false,
+              status: "filtered" as const,
+              direction: "neutral" as const,
+              strength: 0,
+              mlProbability: null,
+              reason: appendRegimeContext(
+                `FILTERED: Options master lock: set OPTIONS_MASTER_ENABLE=true to enable. ${blockedSignal.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot: null,
+            };
+          }
           if (
             BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN &&
             sig.strategy === "mean_reversion" &&
@@ -3779,6 +3935,58 @@ export async function startTradingEngine(userId = 1) {
           const tradingViewRuntimeNote = buildTradingViewRuntimeNote(tradingViewIndicators);
           if (tradingViewRuntimeNote) {
             runtimeNotes.push(tradingViewRuntimeNote);
+          }
+          if (
+            MOMENTUM_TV_VETO_ENABLED &&
+            doesTradingViewConfluenceOpposeSignal(sig, tradingViewIndicators)
+          ) {
+            const vetoConfluenceScore = tradingViewIndicators?.confluenceScore ?? 0;
+            const vetoConfluenceBias = tradingViewIndicators?.confluenceBias ?? "neutral";
+            const blockedSignal: StrategySignal = {
+              ...sig,
+              reason: `${sig.reason} [Momentum veto: TV confluence ${vetoConfluenceScore.toFixed(2)} opposes ${sig.direction} signal]`,
+              relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+              relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            };
+            return {
+              signal: blockedSignal,
+              allowed: false,
+              status: "filtered" as const,
+              direction: "neutral" as const,
+              strength: 0,
+              mlProbability: null,
+              reason: appendRegimeContext(
+                `FILTERED: Momentum veto from TradingView confluence (${Math.round(Math.abs(vetoConfluenceScore) * 100)}% ${vetoConfluenceBias}). ${blockedSignal.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot: null,
+            };
+          }
+          if (
+            sig.strategy === "momentum" &&
+            MOMENTUM_MESSY_REGIME_HOURLY_CAP > 0 &&
+            isMessyMomentumRegime(marketRegime) &&
+            momentumTradesThisHour >= MOMENTUM_MESSY_REGIME_HOURLY_CAP
+          ) {
+            const blockedSignal: StrategySignal = {
+              ...sig,
+              reason: `${sig.reason} [Momentum hourly cap reached: ${momentumTradesThisHour}/${MOMENTUM_MESSY_REGIME_HOURLY_CAP} in messy regime]`,
+              relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+              relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            };
+            return {
+              signal: blockedSignal,
+              allowed: false,
+              status: "filtered" as const,
+              direction: "neutral" as const,
+              strength: 0,
+              mlProbability: null,
+              reason: appendRegimeContext(
+                `FILTERED: Momentum hourly cap reached (${momentumTradesThisHour}/${MOMENTUM_MESSY_REGIME_HOURLY_CAP}) in ${marketRegime?.summary ?? "messy regime"}. ${blockedSignal.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot: null,
+            };
           }
           const mlFeatures = buildFeatureVector({
             signal: sig,
@@ -3989,7 +4197,16 @@ export async function startTradingEngine(userId = 1) {
           const entryProbability = dailyTradeTargetState?.entryProbability ?? TRADE_ENTRY_PROBABILITY;
           if (Math.random() < entryProbability) {
             const created = await executeTrade(bestSignal, priceData);
-            if (created) openBotCount += 1;
+            if (created) {
+              openBotCount += 1;
+              if (
+                bestSignal.strategy === "momentum" &&
+                getTorontoHour(new Date(created.timestamp)) === currentTorontoHour &&
+                isMessyMomentumRegime(marketRegime)
+              ) {
+                momentumTradesThisHour += 1;
+              }
+            }
           }
         }
       }
@@ -4032,6 +4249,7 @@ export interface EngineRuntimeSnapshot {
   dynamicExitSnapshots: Record<string, DynamicExitThresholds | null>;
   entryGuard: EntryGuardSnapshot;
   circuitBreaker: Awaited<ReturnType<typeof getCircuitBreakerStatus>>;
+  wsStatus: ReturnType<typeof alpacaMarketStream.getMarketDataStreamHealth>;
 }
 
 export function getMarketData(): { stocks: PriceData[]; crypto: PriceData[] } {
@@ -4138,6 +4356,7 @@ export async function getEngineRuntimeSnapshot(): Promise<EngineRuntimeSnapshot>
     dynamicExitSnapshots,
     entryGuard: await getEntryGuardStatus(),
     circuitBreaker: await getCircuitBreakerStatus(),
+    wsStatus: alpacaMarketStream.getMarketDataStreamHealth(),
   };
 }
 

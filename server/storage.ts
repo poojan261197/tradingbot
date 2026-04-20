@@ -28,6 +28,8 @@ import type {
   ReconciliationLogRow,
   InsertReconciliationLog,
   RegimeStateRow,
+  MlSummaryCacheRow,
+  SignalHealthCacheRow,
   UserRow,
   InsertUser,
   SessionRow,
@@ -71,6 +73,8 @@ export class MemStorage implements IStorage {
   private weightRecommendationLog: WeightRecommendationLogRow[] = [];
   private reconciliationHistoryByUser: Map<number, ReconciliationLogRow[]> = new Map();
   private regimeStateByUser: Map<number, RegimeStateRow> = new Map();
+  private mlSummaryCacheByUser: Map<number, Pick<MlSummaryCacheRow, "payload" | "computedAt">> = new Map();
+  private signalHealthCacheByUser: Map<number, Pick<SignalHealthCacheRow, "payload" | "computedAt">> = new Map();
 
   constructor() {
     const now = new Date().toISOString();
@@ -197,6 +201,9 @@ export class MemStorage implements IStorage {
       if (key.startsWith(`${userId}:`)) this.sentimentCache.delete(key);
     }
     this.reconciliationHistoryByUser.delete(userId);
+    this.regimeStateByUser.delete(userId);
+    this.mlSummaryCacheByUser.delete(userId);
+    this.signalHealthCacheByUser.delete(userId);
 
     this.portfolioByUser.delete(userId);
     this.equityCurveByUser.delete(userId);
@@ -351,6 +358,26 @@ export class MemStorage implements IStorage {
             trade.status === "open" &&
             typeof trade.pendingCloseOrderId === "string" &&
             trade.pendingCloseOrderId.trim().length > 0,
+        )
+        .sort(
+          (a, b) =>
+            new Date(b.pendingCloseSince ?? b.timestamp).getTime() -
+            new Date(a.pendingCloseSince ?? a.timestamp).getTime(),
+        )[0] ?? null
+    );
+  }
+
+  async getTradeWithPendingCloseByUnderlying(userId: number, underlying: string): Promise<Trade | null> {
+    const normalizedUnderlying = extractUnderlyingSymbolKey(underlying);
+    return (
+      Array.from(this.trades.values())
+        .filter(
+          (trade) =>
+            trade.userId === userId &&
+            trade.status === "open" &&
+            typeof trade.pendingCloseOrderId === "string" &&
+            trade.pendingCloseOrderId.trim().length > 0 &&
+            extractUnderlyingSymbolKey(trade.symbol) === normalizedUnderlying,
         )
         .sort(
           (a, b) =>
@@ -679,6 +706,31 @@ export class MemStorage implements IStorage {
     };
   }
 
+  async getSignalHealthCache(userId: number): Promise<Pick<SignalHealthCacheRow, "payload" | "computedAt"> | null> {
+    return this.signalHealthCacheByUser.get(userId) ?? null;
+  }
+
+  async setSignalHealthCache(userId: number, payload: string): Promise<void> {
+    this.signalHealthCacheByUser.set(userId, {
+      payload,
+      computedAt: new Date().toISOString(),
+    });
+  }
+
+  async pruneOldSignals(userId: number, retentionDays: number): Promise<number> {
+    const cutoffMs = Date.now() - Math.max(1, Math.min(3650, Math.floor(retentionDays))) * 24 * 60 * 60_000;
+    let deleted = 0;
+    for (const [id, signal] of Array.from(this.signals.entries())) {
+      if (signal.userId !== userId) continue;
+      const signalMs = new Date(signal.timestamp).getTime();
+      if (Number.isFinite(signalMs) && signalMs < cutoffMs) {
+        this.signals.delete(id);
+        deleted += 1;
+      }
+    }
+    return deleted;
+  }
+
   async getRecentCandidateSymbols(userId = 1, minutesBack: number): Promise<string[]> {
     const cutoffMs = Date.now() - Math.max(1, minutesBack) * 60_000;
     const buckets = new Map<string, number>();
@@ -945,6 +997,17 @@ export class MemStorage implements IStorage {
     return row;
   }
 
+  async getMlSummaryCache(userId: number): Promise<Pick<MlSummaryCacheRow, "payload" | "computedAt"> | null> {
+    return this.mlSummaryCacheByUser.get(userId) ?? null;
+  }
+
+  async setMlSummaryCache(userId: number, payload: string): Promise<void> {
+    this.mlSummaryCacheByUser.set(userId, {
+      payload,
+      computedAt: new Date().toISOString(),
+    });
+  }
+
   async getRecentShadowEvaluations(limit = 250, userId = 1): Promise<ShadowEvaluationRow[]> {
     return Array.from(this.shadowEvaluations.values())
       .filter((row) => row.userId === userId)
@@ -1099,10 +1162,15 @@ export class MemStorage implements IStorage {
       dailyLossPct: state.dailyLossPct ?? existing?.dailyLossPct ?? null,
       consecutiveLosses: state.consecutiveLosses ?? existing?.consecutiveLosses ?? 0,
       tradesBlockedToday: state.tradesBlockedToday ?? existing?.tradesBlockedToday ?? 0,
+      manualResetsToday: state.manualResetsToday ?? existing?.manualResetsToday ?? 0,
       updatedAt: state.updatedAt ?? new Date().toISOString(),
     };
     this.circuitBreakerByDate.set(key, row);
     return row;
+  }
+
+  async checkpointWal(): Promise<void> {
+    return;
   }
 
   async incrementCircuitBreakerBlockedTrades(date: string, userId = 1): Promise<CircuitBreakerStateRow> {

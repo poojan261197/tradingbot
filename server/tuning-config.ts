@@ -71,7 +71,12 @@ export const userTuningSettingsSchema = z.object({
   signalLabelHorizonMeanReversionMinutes: z.number().int().min(5).max(60),
   signalLabelHorizonSentimentMinutes: z.number().int().min(5).max(60),
   signalLabelHorizonOptionsMinutes: z.number().int().min(5).max(60),
+  signalRetentionDays: z.number().int().min(1).max(3650),
+  signalRetentionEnabled: z.boolean(),
   momentumOverrideThreshold: z.number().min(0).max(1),
+  momentumTvVetoEnabled: z.boolean(),
+  momentumTvVetoThreshold: z.number().min(0).max(1),
+  momentumMessyRegimeHourlyCap: z.number().int().min(1).max(60),
   symbolCooldownMinutes: z.number().int().min(0).max(24 * 60),
   optionsTradingEnabled: z.boolean(),
   preferListedOptions: z.boolean(),
@@ -90,7 +95,10 @@ export const userTuningSettingsSchema = z.object({
   blockMeanReversionOptionsUncertain: z.boolean(),
   circuitBreakerEnabled: z.boolean(),
   circuitBreakerDailyLossPct: z.number().min(0.001).max(0.25),
+  circuitBreakerDailyLossAmount: z.number().min(0).max(1_000_000_000),
+  circuitBreakerConsecutiveLossMinDailyLoss: z.number().min(0).max(1_000_000_000),
   circuitBreakerConsecutiveLosses: z.number().int().min(1).max(20),
+  circuitBreakerMaxManualResetsPerDay: z.number().int().min(0).max(20),
   circuitBreakerCooldownMinutes: z.number().int().min(1).max(1440),
   breakerResetCooldownMinutes: z.number().int().min(0).max(240),
   startupWarmupSeconds: z.number().int().min(0).max(1800),
@@ -195,9 +203,23 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       min: 5,
       max: 60,
     }),
+    signalRetentionDays: parseIntEnv("SIGNAL_RETENTION_DAYS", 14, {
+      min: 1,
+      max: 3650,
+    }),
+    signalRetentionEnabled: parseBooleanEnv("SIGNAL_RETENTION_ENABLED", true),
     momentumOverrideThreshold: parseFloatEnv("MOMENTUM_OVERRIDE_THRESHOLD", 0.8, { min: 0, max: 1 }),
+    momentumTvVetoEnabled: parseBooleanEnv("MOMENTUM_TV_VETO_ENABLED", true),
+    momentumTvVetoThreshold: parseFloatEnv("MOMENTUM_TV_VETO_THRESHOLD", 0.25, {
+      min: 0,
+      max: 1,
+    }),
+    momentumMessyRegimeHourlyCap: parseIntEnv("MOMENTUM_MESSY_REGIME_HOURLY_CAP", 8, {
+      min: 1,
+      max: 60,
+    }),
     symbolCooldownMinutes: parseIntEnv("SYMBOL_COOLDOWN_MINUTES", 30, { min: 0, max: 24 * 60 }),
-    optionsTradingEnabled: parseBooleanEnv("OPTIONS_TRADING", true),
+    optionsTradingEnabled: parseBooleanEnv("OPTIONS_TRADING", false),
     preferListedOptions: parseBooleanEnv("PREFER_LISTED_OPTIONS", true),
     optionsMaxContracts: parseIntEnv("OPTIONS_MAX_CONTRACTS", 5, { min: 1, max: 10 }),
     optionsMinDte: parseIntEnv("OPTIONS_MIN_DTE", 1, { min: 0, max: 30 }),
@@ -211,7 +233,7 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       min: 0,
       max: 600,
     }),
-    recoveryCloseGraceSeconds: parseIntEnv("RECOVERY_CLOSE_GRACE_SECONDS", 300, {
+    recoveryCloseGraceSeconds: parseIntEnv("RECOVERY_CLOSE_GRACE_SECONDS", 600, {
       min: 0,
       max: 3600,
     }),
@@ -232,8 +254,24 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       min: 0.001,
       max: 0.25,
     }),
+    circuitBreakerDailyLossAmount: parseFloatEnv("CIRCUIT_BREAKER_DAILY_LOSS_AMOUNT", 2000, {
+      min: 0,
+      max: 1_000_000_000,
+    }),
+    circuitBreakerConsecutiveLossMinDailyLoss: parseFloatEnv(
+      "CIRCUIT_BREAKER_CONSECUTIVE_LOSS_MIN_DAILY_LOSS",
+      2000,
+      {
+        min: 0,
+        max: 1_000_000_000,
+      },
+    ),
     circuitBreakerConsecutiveLosses: parseIntEnv("CIRCUIT_BREAKER_CONSECUTIVE_LOSSES", 3, {
       min: 1,
+      max: 20,
+    }),
+    circuitBreakerMaxManualResetsPerDay: parseIntEnv("CIRCUIT_BREAKER_MAX_MANUAL_RESETS_PER_DAY", 2, {
+      min: 0,
       max: 20,
     }),
     circuitBreakerCooldownMinutes: parseIntEnv("CIRCUIT_BREAKER_COOLDOWN_MINUTES", 60, {
@@ -273,6 +311,7 @@ export function resolveEffectiveUserTuningSettings(settingsJson: string | null |
   return {
     ...base,
     breakerResetCooldownMinutes: 0,
+    signalRetentionEnabled: true,
   };
 }
 
@@ -305,7 +344,8 @@ export async function ensureTuningKeysExist(
     !existing ||
     !parsedRaw ||
     missingKeys.length > 0 ||
-    rawSettings.breakerResetCooldownMinutes !== 0;
+    rawSettings.breakerResetCooldownMinutes !== 0 ||
+    rawSettings.signalRetentionEnabled !== true;
 
   if (needsSave) {
     for (const key of missingKeys) {
@@ -315,6 +355,9 @@ export async function ensureTuningKeysExist(
     }
     if (rawSettings.breakerResetCooldownMinutes !== 0) {
       console.log(`[TUNING] Normalized breakerResetCooldownMinutes = 0 for user ${userId}`);
+    }
+    if (rawSettings.signalRetentionEnabled !== true) {
+      console.log(`[TUNING] Enabled signalRetentionEnabled = true for user ${userId}`);
     }
     await storage.saveUserTuningConfig(serializeUserTuningSettings(merged), userId);
   }
@@ -356,7 +399,12 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.SIGNAL_LABEL_HORIZON_MEAN_REVERSION_MINUTES = String(settings.signalLabelHorizonMeanReversionMinutes);
   process.env.SIGNAL_LABEL_HORIZON_SENTIMENT_MINUTES = String(settings.signalLabelHorizonSentimentMinutes);
   process.env.SIGNAL_LABEL_HORIZON_OPTIONS_MINUTES = String(settings.signalLabelHorizonOptionsMinutes);
+  process.env.SIGNAL_RETENTION_DAYS = String(settings.signalRetentionDays);
+  process.env.SIGNAL_RETENTION_ENABLED = settings.signalRetentionEnabled ? "true" : "false";
   process.env.MOMENTUM_OVERRIDE_THRESHOLD = String(settings.momentumOverrideThreshold);
+  process.env.MOMENTUM_TV_VETO_ENABLED = settings.momentumTvVetoEnabled ? "true" : "false";
+  process.env.MOMENTUM_TV_VETO_THRESHOLD = String(settings.momentumTvVetoThreshold);
+  process.env.MOMENTUM_MESSY_REGIME_HOURLY_CAP = String(settings.momentumMessyRegimeHourlyCap);
   process.env.SYMBOL_COOLDOWN_MINUTES = String(settings.symbolCooldownMinutes);
   process.env.OPTIONS_TRADING = settings.optionsTradingEnabled ? "true" : "false";
   process.env.PREFER_LISTED_OPTIONS = settings.preferListedOptions ? "true" : "false";
@@ -375,7 +423,14 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN = settings.blockMeanReversionOptionsUncertain ? "true" : "false";
   process.env.CIRCUIT_BREAKER_ENABLED = settings.circuitBreakerEnabled ? "true" : "false";
   process.env.CIRCUIT_BREAKER_DAILY_LOSS_PCT = String(settings.circuitBreakerDailyLossPct);
+  process.env.CIRCUIT_BREAKER_DAILY_LOSS_AMOUNT = String(settings.circuitBreakerDailyLossAmount);
+  process.env.CIRCUIT_BREAKER_CONSECUTIVE_LOSS_MIN_DAILY_LOSS = String(
+    settings.circuitBreakerConsecutiveLossMinDailyLoss,
+  );
   process.env.CIRCUIT_BREAKER_CONSECUTIVE_LOSSES = String(settings.circuitBreakerConsecutiveLosses);
+  process.env.CIRCUIT_BREAKER_MAX_MANUAL_RESETS_PER_DAY = String(
+    settings.circuitBreakerMaxManualResetsPerDay,
+  );
   process.env.CIRCUIT_BREAKER_COOLDOWN_MINUTES = String(settings.circuitBreakerCooldownMinutes);
   process.env.BREAKER_RESET_COOLDOWN_MINUTES = String(settings.breakerResetCooldownMinutes);
   process.env.STARTUP_WARMUP_SECONDS = String(settings.startupWarmupSeconds);

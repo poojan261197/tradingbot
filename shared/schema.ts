@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer, real } from "drizzle-orm/sqlite-core";
+import { index, sqliteTable, text, integer, real } from "drizzle-orm/sqlite-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -22,32 +22,40 @@ export const sessions = sqliteTable("sessions", {
   ipAddress: text("ip_address"),
 });
 
-export const trades = sqliteTable("trades", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  userId: integer("user_id").notNull().default(1).references(() => users.id),
-  symbol: text("symbol").notNull(),
-  side: text("side").notNull(),
-  type: text("type").notNull(),
-  strategy: text("strategy").notNull(),
-  quantity: real("quantity").notNull(),
-  entryPrice: real("entry_price").notNull(),
-  exitPrice: real("exit_price"),
-  pnl: real("pnl"),
-  status: text("status").notNull().default("open"),
-  signal: text("signal").notNull(),
-  confidence: real("confidence").notNull(),
-  mlProbability: real("ml_probability"),
-  mlConfidence: real("ml_confidence"),
-  mlDecision: text("ml_decision"),
-  mlThreshold: real("ml_threshold"),
-  mlModel: text("ml_model"),
-  mlFeaturesJson: text("ml_features_json"),
-  explorationTrade: integer("exploration_trade", { mode: "boolean" }).notNull().default(false),
-  timestamp: text("timestamp").notNull(),
-  closedAt: text("closed_at"),
-  pendingCloseOrderId: text("pending_close_order_id"),
-  pendingCloseSince: text("pending_close_since"),
-});
+export const trades = sqliteTable(
+  "trades",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    symbol: text("symbol").notNull(),
+    side: text("side").notNull(),
+    type: text("type").notNull(),
+    strategy: text("strategy").notNull(),
+    quantity: real("quantity").notNull(),
+    entryPrice: real("entry_price").notNull(),
+    exitPrice: real("exit_price"),
+    pnl: real("pnl"),
+    status: text("status").notNull().default("open"),
+    signal: text("signal").notNull(),
+    confidence: real("confidence").notNull(),
+    mlProbability: real("ml_probability"),
+    mlConfidence: real("ml_confidence"),
+    mlDecision: text("ml_decision"),
+    mlThreshold: real("ml_threshold"),
+    mlModel: text("ml_model"),
+    mlFeaturesJson: text("ml_features_json"),
+    explorationTrade: integer("exploration_trade", { mode: "boolean" }).notNull().default(false),
+    timestamp: text("timestamp").notNull(),
+    closedAt: text("closed_at"),
+    pendingCloseOrderId: text("pending_close_order_id"),
+    pendingCloseSince: text("pending_close_since"),
+  },
+  (table) => ({
+    userTimestampIdx: index("trades_user_timestamp_idx").on(table.userId, table.timestamp),
+    userSymbolIdx: index("trades_user_symbol_idx").on(table.userId, table.symbol),
+    userStatusIdx: index("trades_user_status_idx").on(table.userId, table.status),
+  }),
+);
 
 export const agentRewards = sqliteTable("agent_rewards", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -61,35 +69,44 @@ export const agentRewards = sqliteTable("agent_rewards", {
   updatedAt: text("updated_at").notNull(),
 });
 
-export const signals = sqliteTable("signals", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  userId: integer("user_id").notNull().default(1).references(() => users.id),
-  symbol: text("symbol").notNull(),
-  baseSymbol: text("base_symbol"),
-  assetType: text("asset_type"),
-  strategy: text("strategy").notNull(),
-  direction: text("direction").notNull(),
-  strength: real("strength").notNull(),
-  rawDirection: text("raw_direction"),
-  rawStrength: real("raw_strength"),
-  status: text("status").notNull().default("candidate"),
-  reason: text("reason").notNull(),
-  mlProbability: real("ml_probability"),
-  mlConfidence: real("ml_confidence"),
-  mlDecision: text("ml_decision"),
-  mlThreshold: real("ml_threshold"),
-  mlModel: text("ml_model"),
-  referencePrice: real("reference_price"),
-  featureSnapshotJson: text("feature_snapshot_json"),
-  shadowSnapshotJson: text("shadow_snapshot_json"),
-  outcomeSummaryJson: text("outcome_summary_json"),
-  outcomePrimaryLabel: text("outcome_primary_label"),
-  outcomePrimaryReturnPct: real("outcome_primary_return_pct"),
-  mfePct: real("mfe_pct"),
-  maePct: real("mae_pct"),
-  outcomeResolvedAt: text("outcome_resolved_at"),
-  timestamp: text("timestamp").notNull(),
-});
+export const signals = sqliteTable(
+  "signals",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    symbol: text("symbol").notNull(),
+    baseSymbol: text("base_symbol"),
+    assetType: text("asset_type"),
+    strategy: text("strategy").notNull(),
+    direction: text("direction").notNull(),
+    strength: real("strength").notNull(),
+    rawDirection: text("raw_direction"),
+    rawStrength: real("raw_strength"),
+    status: text("status").notNull().default("candidate"),
+    reason: text("reason").notNull(),
+    mlProbability: real("ml_probability"),
+    mlConfidence: real("ml_confidence"),
+    mlDecision: text("ml_decision"),
+    mlThreshold: real("ml_threshold"),
+    mlModel: text("ml_model"),
+    referencePrice: real("reference_price"),
+    featureSnapshotJson: text("feature_snapshot_json"),
+    shadowSnapshotJson: text("shadow_snapshot_json"),
+    outcomeSummaryJson: text("outcome_summary_json"),
+    outcomePrimaryLabel: text("outcome_primary_label"),
+    outcomePrimaryReturnPct: real("outcome_primary_return_pct"),
+    mfePct: real("mfe_pct"),
+    maePct: real("mae_pct"),
+    outcomeResolvedAt: text("outcome_resolved_at"),
+    timestamp: text("timestamp").notNull(),
+  },
+  (table) => ({
+    userTimestampIdx: index("signals_user_timestamp_idx").on(table.userId, table.timestamp),
+    userStatusIdx: index("signals_user_status_idx").on(table.userId, table.status),
+    userStrategyIdx: index("signals_user_strategy_idx").on(table.userId, table.strategy),
+    userStatusTimestampIdx: index("signals_user_status_timestamp_idx").on(table.userId, table.status, table.timestamp),
+  }),
+);
 
 export const portfolio = sqliteTable("portfolio", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -264,6 +281,7 @@ export const circuitBreakerState = sqliteTable("circuit_breaker_state", {
   dailyLossPct: real("daily_loss_pct"),
   consecutiveLosses: integer("consecutive_losses").notNull().default(0),
   tradesBlockedToday: integer("trades_blocked_today").notNull().default(0),
+  manualResetsToday: integer("manual_resets_today").notNull().default(0),
   updatedAt: text("updated_at").notNull(),
 });
 
@@ -316,6 +334,20 @@ export const regimeState = sqliteTable("regime_state", {
   updatedAt: text("updated_at").notNull(),
 });
 
+export const mlSummaryCache = sqliteTable("ml_summary_cache", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().references(() => users.id).unique(),
+  payload: text("payload").notNull(),
+  computedAt: text("computed_at").notNull(),
+});
+
+export const signalHealthCache = sqliteTable("signal_health_cache", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull().references(() => users.id).unique(),
+  payload: text("payload").notNull(),
+  computedAt: text("computed_at").notNull(),
+});
+
 export type ExternalApiKeysRow = typeof externalApiKeys.$inferSelect;
 export const insertMlModelSchema = createInsertSchema(mlModels).omit({ id: true });
 export const insertSignalMlModelSchema = createInsertSchema(signalMlModels).omit({ id: true });
@@ -331,6 +363,8 @@ export const insertDeferredLiquidationSchema = createInsertSchema(deferredLiquid
 export const insertWeightRecommendationLogSchema = createInsertSchema(weightRecommendationLog).omit({ id: true });
 export const insertReconciliationLogSchema = createInsertSchema(reconciliationLog).omit({ id: true });
 export const insertRegimeStateSchema = createInsertSchema(regimeState).omit({ id: true });
+export const insertMlSummaryCacheSchema = createInsertSchema(mlSummaryCache).omit({ id: true });
+export const insertSignalHealthCacheSchema = createInsertSchema(signalHealthCache).omit({ id: true });
 export type ShadowEvaluationRow = typeof shadowEvaluations.$inferSelect;
 export type InsertShadowEvaluation = z.infer<typeof insertShadowEvaluationSchema>;
 export type MlRuntimeConfigRow = typeof mlRuntimeConfig.$inferSelect;
@@ -347,3 +381,7 @@ export type ReconciliationLogRow = typeof reconciliationLog.$inferSelect;
 export type InsertReconciliationLog = z.infer<typeof insertReconciliationLogSchema>;
 export type RegimeStateRow = typeof regimeState.$inferSelect;
 export type InsertRegimeState = z.infer<typeof insertRegimeStateSchema>;
+export type MlSummaryCacheRow = typeof mlSummaryCache.$inferSelect;
+export type InsertMlSummaryCache = z.infer<typeof insertMlSummaryCacheSchema>;
+export type SignalHealthCacheRow = typeof signalHealthCache.$inferSelect;
+export type InsertSignalHealthCache = z.infer<typeof insertSignalHealthCacheSchema>;

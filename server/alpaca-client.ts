@@ -189,6 +189,40 @@ const ALPACA_RETRY_MAX_ATTEMPTS = clampInt(process.env.ALPACA_RETRY_MAX_ATTEMPTS
 const ALPACA_RETRY_BASE_MS = clampInt(process.env.ALPACA_RETRY_BASE_MS, 1000, 100, 60_000);
 const ALPACA_RETRY_MAX_MS = clampInt(process.env.ALPACA_RETRY_MAX_MS, 10_000, 500, 120_000);
 
+class RateLimiter {
+  private queue: Array<() => void> = [];
+  private tokens: number;
+  private readonly interval: NodeJS.Timeout;
+
+  constructor(private readonly rps: number) {
+    this.tokens = rps;
+    this.interval = setInterval(() => {
+      this.tokens = Math.min(this.rps, this.tokens + this.rps);
+      this.drain();
+    }, 1000);
+    this.interval.unref?.();
+  }
+
+  async throttle(): Promise<void> {
+    if (this.tokens > 0) {
+      this.tokens -= 1;
+      return;
+    }
+    return new Promise((resolve) => {
+      this.queue.push(resolve);
+    });
+  }
+
+  private drain(): void {
+    while (this.tokens > 0 && this.queue.length > 0) {
+      this.tokens -= 1;
+      this.queue.shift()?.();
+    }
+  }
+}
+
+const barFetchLimiter = new RateLimiter(clampInt(process.env.ALPACA_BAR_FETCH_RPS, 5, 1, 100));
+
 async function alpacaFetch(url: string, options: RequestInit = {}, userId?: number): Promise<any> {
   let attempt = 0;
 
@@ -545,6 +579,7 @@ export async function getStockBars(
   userId?: number,
 ): Promise<Record<string, StockBar[]>> {
   const feed = process.env.ALPACA_STOCK_STREAM_FEED?.trim() || "iex";
+  await barFetchLimiter.throttle();
   const data = await alpacaFetch(
     `${DATA_URL}/stocks/bars?symbols=${symbols.join(",")}&timeframe=${timeframe}&limit=${limit}&feed=${encodeURIComponent(feed)}`,
     {},
@@ -574,6 +609,7 @@ export async function getStockBarsRange(
       feed,
     });
     if (pageToken) params.set("page_token", pageToken);
+    await barFetchLimiter.throttle();
     const data = await alpacaFetch(`${DATA_URL}/stocks/bars?${params.toString()}`, {}, userId);
     mergeBarPayload(merged, data.bars || {});
     pageToken = data.next_page_token || undefined;
@@ -607,6 +643,7 @@ export async function getCryptoBars(
   limit: number = 50,
   userId?: number,
 ): Promise<Record<string, StockBar[]>> {
+  await barFetchLimiter.throttle();
   const data = await alpacaFetch(
     `${CRYPTO_DATA_URL}/bars?symbols=${symbols.join(",")}&timeframe=${timeframe}&limit=${limit}`,
     {},
@@ -634,6 +671,7 @@ export async function getCryptoBarsRange(
       limit: "10000",
     });
     if (pageToken) params.set("page_token", pageToken);
+    await barFetchLimiter.throttle();
     const data = await alpacaFetch(`${CRYPTO_DATA_URL}/bars?${params.toString()}`, {}, userId);
     mergeBarPayload(merged, data.bars || {});
     pageToken = data.next_page_token || undefined;

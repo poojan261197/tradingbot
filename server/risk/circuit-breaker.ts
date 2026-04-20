@@ -4,7 +4,10 @@ import { storage } from "../storage";
 
 export interface CircuitBreakerConfig {
   dailyLossPct: number;
+  dailyLossAmount: number;
+  consecutiveLossMinDailyLoss: number;
   consecutiveLosses: number;
+  maxManualResetsPerDay: number;
   cooldownMinutes: number;
   resetCooldownMinutes: number;
   enabled: boolean;
@@ -24,7 +27,15 @@ export interface CircuitBreakerCheck {
 
 const DEFAULT_CONFIG: CircuitBreakerConfig = {
   dailyLossPct: clampNumber(process.env.CIRCUIT_BREAKER_DAILY_LOSS_PCT, 0.03, 0.001, 0.25),
+  dailyLossAmount: clampNumber(process.env.CIRCUIT_BREAKER_DAILY_LOSS_AMOUNT, 2000, 0, 1_000_000_000),
+  consecutiveLossMinDailyLoss: clampNumber(
+    process.env.CIRCUIT_BREAKER_CONSECUTIVE_LOSS_MIN_DAILY_LOSS,
+    2000,
+    0,
+    1_000_000_000,
+  ),
   consecutiveLosses: clampInt(process.env.CIRCUIT_BREAKER_CONSECUTIVE_LOSSES, 3, 1, 20),
+  maxManualResetsPerDay: clampInt(process.env.CIRCUIT_BREAKER_MAX_MANUAL_RESETS_PER_DAY, 2, 0, 20),
   cooldownMinutes: clampInt(process.env.CIRCUIT_BREAKER_COOLDOWN_MINUTES, 60, 1, 1440),
   resetCooldownMinutes: 0,
   enabled: parseEnvBool(process.env.CIRCUIT_BREAKER_ENABLED, true),
@@ -70,6 +81,7 @@ export class CircuitBreaker {
       dailyLossPct: 0,
       consecutiveLosses: 0,
       tradesBlockedToday: 0,
+      manualResetsToday: 0,
       updatedAt: new Date().toISOString(),
     }, userId);
   }
@@ -108,6 +120,7 @@ export class CircuitBreaker {
     const state = await this.getOrCreateTodayState(outcome.currentEquity);
     if (this.trippingDates.has(state.date)) return;
     const dailyStartEquity = state.dailyStartEquity ?? outcome.currentEquity;
+    const dailyLossAmount = computeDailyLossAmount(dailyStartEquity, outcome.currentEquity);
     const consecutiveLosses = outcome.explorationTrade
       ? (state.consecutiveLosses ?? 0)
       : outcome.isWin
@@ -127,16 +140,25 @@ export class CircuitBreaker {
       dailyLossPct,
       consecutiveLosses,
       tradesBlockedToday: state.tradesBlockedToday,
+      manualResetsToday: state.manualResetsToday,
       updatedAt: new Date().toISOString(),
     }, this.resolveUserId());
 
     if (updated.status !== "active") return;
 
-    if (consecutiveLosses >= this.config.consecutiveLosses) {
+    if (
+      consecutiveLosses >= this.config.consecutiveLosses &&
+      dailyLossAmount >= this.config.consecutiveLossMinDailyLoss
+    ) {
       await this.trip("consecutive_losses", updated);
       return;
     }
-    if ((dailyLossPct ?? 0) <= -this.config.dailyLossPct) {
+    const dollarLimitEnabled = this.config.dailyLossAmount > 0;
+    const dollarLimitReached = dollarLimitEnabled && dailyLossAmount >= this.config.dailyLossAmount;
+    const percentLimitReached =
+      (dailyLossPct ?? 0) <= -this.config.dailyLossPct &&
+      (!dollarLimitEnabled || dailyLossAmount >= this.config.dailyLossAmount);
+    if (dollarLimitReached || percentLimitReached) {
       await this.trip("daily_loss", updated);
     }
   }
@@ -161,6 +183,7 @@ export class CircuitBreaker {
       dailyLossPct: state.dailyLossPct ?? 0,
       consecutiveLosses: 0,
       tradesBlockedToday: state.tradesBlockedToday,
+      manualResetsToday: state.manualResetsToday,
       updatedAt: new Date().toISOString(),
     }, userId);
   }
@@ -173,19 +196,22 @@ export class CircuitBreaker {
 
   async resetManually(): Promise<void> {
     const state = await this.getOrCreateTodayState();
+    validateManualResetAllowed(state, this.config);
+    const now = new Date().toISOString();
     await storage.upsertCircuitBreakerState({
       date: state.date,
       status: "active",
       tripReason: null,
       tripTime: null,
       resumeTime: null,
-      lastResetTime: null,
+      lastResetTime: now,
       currentEquity: state.currentEquity,
       dailyStartEquity: state.dailyStartEquity,
       dailyLossPct: state.dailyLossPct ?? 0,
       consecutiveLosses: 0,
       tradesBlockedToday: state.tradesBlockedToday,
-      updatedAt: new Date().toISOString(),
+      manualResetsToday: (state.manualResetsToday ?? 0) + 1,
+      updatedAt: now,
     }, this.resolveUserId());
     console.log("[CIRCUIT BREAKER] Manual reset. New entries allowed immediately.");
   }
@@ -213,6 +239,7 @@ export class CircuitBreaker {
       dailyLossPct: 0,
       consecutiveLosses: 0,
       tradesBlockedToday: 0,
+      manualResetsToday: 0,
       updatedAt: now,
     }, userId);
   }
@@ -237,6 +264,7 @@ export class CircuitBreaker {
         dailyLossPct: state.dailyLossPct ?? 0,
         consecutiveLosses: state.consecutiveLosses,
         tradesBlockedToday: state.tradesBlockedToday,
+        manualResetsToday: state.manualResetsToday,
         updatedAt: now.toISOString(),
       }, this.resolveUserId());
       if (reason === "manual") {
@@ -259,10 +287,18 @@ export function describeTripReason(
   config = DEFAULT_CONFIG,
 ): string {
   if (reason === "daily_loss") {
-    return `Daily loss limit reached (${(config.dailyLossPct * 100).toFixed(1)}%)`;
+    const amountText =
+      config.dailyLossAmount > 0
+        ? ` / $${config.dailyLossAmount.toLocaleString("en-US")}`
+        : "";
+    return `Daily loss limit reached (${(config.dailyLossPct * 100).toFixed(1)}%${amountText})`;
   }
   if (reason === "consecutive_losses") {
-    return `${config.consecutiveLosses} consecutive losses`;
+    const floorText =
+      config.consecutiveLossMinDailyLoss > 0
+        ? ` after $${config.consecutiveLossMinDailyLoss.toLocaleString("en-US")} daily loss`
+        : "";
+    return `${config.consecutiveLosses} consecutive losses${floorText}`;
   }
   if (reason === "manual") {
     return "Manual trip";
@@ -280,6 +316,41 @@ function computeDailyLossPct(
 ): number {
   if (!dailyStartEquity || !currentEquity || dailyStartEquity <= 0) return 0;
   return round((currentEquity - dailyStartEquity) / dailyStartEquity, 4);
+}
+
+function computeDailyLossAmount(
+  dailyStartEquity: number | null | undefined,
+  currentEquity: number | null | undefined,
+): number {
+  if (!dailyStartEquity || !currentEquity || dailyStartEquity <= 0) return 0;
+  return Math.max(0, round(dailyStartEquity - currentEquity, 2));
+}
+
+export function validateManualResetAllowed(
+  state: Pick<
+    CircuitBreakerStateRow,
+    "dailyLossPct" | "dailyStartEquity" | "currentEquity" | "manualResetsToday"
+  >,
+  config: Pick<CircuitBreakerConfig, "dailyLossPct" | "dailyLossAmount" | "maxManualResetsPerDay">,
+): void {
+  const dailyLossPct = state.dailyLossPct ?? 0;
+  if (dailyLossPct <= -config.dailyLossPct) {
+    throw new Error(
+      `Cannot reset: daily loss ${Math.abs(dailyLossPct * 100).toFixed(2)}% already exceeds limit ${(config.dailyLossPct * 100).toFixed(2)}%`,
+    );
+  }
+
+  const dailyLossAmount = computeDailyLossAmount(state.dailyStartEquity, state.currentEquity);
+  if (config.dailyLossAmount > 0 && dailyLossAmount >= config.dailyLossAmount) {
+    throw new Error(
+      `Cannot reset: daily loss $${dailyLossAmount.toLocaleString("en-US", { maximumFractionDigits: 2 })} already exceeds dollar floor $${config.dailyLossAmount.toLocaleString("en-US", { maximumFractionDigits: 2 })}`,
+    );
+  }
+
+  const manualResetsToday = state.manualResetsToday ?? 0;
+  if (manualResetsToday >= config.maxManualResetsPerDay) {
+    throw new Error(`Max manual resets (${config.maxManualResetsPerDay}) reached for today`);
+  }
 }
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
