@@ -401,6 +401,117 @@ Notes:
   `REGIME_REFRESH_MINUTES`, so the engine does not stay pinned to the opening seed for
   the whole session
 
+## Restart / Dashboard Cache / Breaker Floor Updates (April 20, 2026)
+
+### Repo Folder Caveat
+- two sibling repos currently exist on the desktop:
+  - `C:\Users\pooja\OneDrive\Desktop\trading-bot`
+  - `C:\Users\pooja\OneDrive\Desktop\tradebot-india`
+- `npm run db:push` uses the current working directory and that repo's relative
+  `data/trading-agent.db`
+- if Drizzle says `No changes detected`, confirm the terminal is in the repo that
+  actually received the schema/code changes
+
+### Restart / Crash Observability
+- `server/index.ts` now logs main-process lifecycle events:
+  - uncaught exception
+  - unhandled rejection
+  - SIGTERM
+  - SIGINT
+  - process exit code
+- `server/engine-worker.ts` imports `file-logger` and logs worker fatal errors,
+  shutdown signals, and exit code
+- `/api/health` now exposes process uptime, restart metadata, and memory usage
+  (`heapUsed`, `heapTotal`, `rss`)
+- dashboard reconciliation/health popover shows process uptime and memory, so OOM
+  risk is visible before a mystery restart
+
+### Dashboard ML / Signal Health Cache
+- ML dashboard summary was moved into `server/dashboard-ml-summary.ts`
+- new SQLite cache tables:
+  - `ml_summary_cache`
+  - `signal_health_cache`
+- engine workers refresh:
+  - signal health every 15 seconds
+  - ML dashboard summary every 60 seconds
+- `/api/dashboard/ml` and `/api/signals/health` now read from DB cache first
+  instead of recomputing heavy aggregate queries on every frontend poll
+- `npx drizzle-kit push --verbose` applied the schema; storage init recreates
+  runtime performance indexes that Drizzle may drop during push
+
+### Signal Retention Wiring
+- signal pruning is wired but disabled by default:
+  - `SIGNAL_RETENTION_DAYS=30`
+  - `SIGNAL_RETENTION_ENABLED=false`
+- do not enable pruning casually during debugging; first verify historical signal
+  needs and backups
+
+### Reconciliation Recovery Leak Follow-Up
+- recovery-close grace default increased to `RECOVERY_CLOSE_GRACE_SECONDS=600`
+- recovery import now checks:
+  - exact-symbol recent close
+  - underlying recent close
+  - exact-symbol pending close
+  - underlying pending close
+- recovery decisions now log `[SYNC SKIP]` and `[SYNC IMPORT]` lines so remaining
+  leaks are easier to trace
+
+### Circuit Breaker Dollar Floor
+- circuit breaker no longer trips on small losing streaks such as `$30-$100`
+- automatic daily-loss trips now require the configured dollar floor:
+  - `CIRCUIT_BREAKER_DAILY_LOSS_AMOUNT=2000`
+- consecutive-loss trips also require a meaningful realized daily loss:
+  - `CIRCUIT_BREAKER_CONSECUTIVE_LOSS_MIN_DAILY_LOSS=2000`
+- percentage loss still displays and is tracked, but with the dollar floor enabled
+  it cannot trip the breaker until the floor is reached
+- manual trip remains immediate and still bypasses the dollar floor
+- these fields are exposed in the Admin tuning UI and dashboard circuit breaker card
+- no DB push is required for breaker-floor changes; restart the app/engine for the
+  new runtime config to take effect
+
+## Oracle Fresh Deployment Pack (April 21, 2026)
+
+### Scope
+- Oracle deployment is for the `trading-bot` repo only
+- this is a fresh Oracle Cloud Free Tier setup, not a SQLite/data migration
+- local `.env`, `data/`, and runtime DB files should not be copied to the VM unless explicitly requested
+
+### Added Deployment Assets
+- full runbook: `docs/oracle-free-tier-deployment.md`
+- bootstrap script: `deploy/oracle/bootstrap-ubuntu.sh`
+- app deploy/update script: `deploy/oracle/deploy-app.sh`
+- production env starter: `deploy/oracle/app.env.example`
+- nginx reverse-proxy template: `deploy/oracle/nginx-tradebot.conf.template`
+- SQLite backup script: `deploy/oracle/backup-sqlite.sh`
+
+### Runtime Defaults For Oracle
+- PM2 app name is now `trading-bot`
+- PM2 runs `server/index.ts` through local `tsx` in `NODE_ENV=production`
+- app binds to `HOST=127.0.0.1` and `PORT=5000`; nginx is the public entry point
+- PM2 restart hardening includes `max_restarts`, `min_uptime`, `restart_delay`,
+  `exp_backoff_restart_delay`, merged logs, and `max_memory_restart=1200M`
+- initial Oracle env template keeps `OPTIONS_TRADING=false` and leaves
+  `OPTIONS_MASTER_ENABLE` empty for safer first-session validation
+
+### Deploy Flow
+- bootstrap VM as root with `sudo bash deploy/oracle/bootstrap-ubuntu.sh`
+- deploy as the `tradebot` user with:
+  `REPO_URL=<repo> BRANCH=main bash deploy/oracle/deploy-app.sh`
+- first deploy creates `/opt/tradebot/app/.env` and exits so secrets can be filled
+- rerun deploy after filling `.env`, then create the first user with
+  `npx tsx server/scripts/create-user.ts`
+- run `pm2 startup systemd -u tradebot --hp /home/tradebot` and copy the exact
+  sudo command PM2 prints
+- configure nginx from the template and use certbot for HTTPS
+
+### Oracle Safety Notes
+- do not expose port `5000` in Oracle ingress; only expose `22`, `80`, and `443`
+- do not run PM2 as root
+- do not use `npm ci --omit=dev`; runtime currently needs `tsx`
+- `npm run db:push` showing `No changes detected` is normal when the schema and
+  target SQLite file already match
+- production login cookies require HTTPS because auth cookies are marked `Secure`
+
 ## Testing Commands
 
 ```bash

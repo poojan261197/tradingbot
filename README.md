@@ -22,6 +22,11 @@ npx tsx server/scripts/create-user.ts
 9. Open `http://127.0.0.1:5000`.
 10. Sign in with the username and password you created.
 
+For Oracle Cloud Free Tier deployment, use the production runbook in
+[`docs/oracle-free-tier-deployment.md`](docs/oracle-free-tier-deployment.md).
+The repo includes Oracle-ready PM2, nginx, environment, bootstrap, deploy, and SQLite backup templates under
+[`deploy/oracle`](deploy/oracle).
+
 ### First-user setup
 
 `create-user.ts` will prompt for:
@@ -77,6 +82,35 @@ Copy `.env.example` to `.env` and adjust as needed.
 | `HOST` | Bind address, default `127.0.0.1` |
 
 The preferred credential path is now per-user Alpaca keys stored on the authenticated user record. The `.env` Alpaca vars remain as a fallback for older runtime paths and local development.
+
+---
+
+## Oracle Cloud Deployment
+
+This repo is ready for a fresh Oracle Cloud Free Tier VM deployment. Use Ubuntu on `VM.Standard.A1.Flex`, keep the app bound to `127.0.0.1:5000`, and expose it only through nginx over HTTPS.
+
+Deployment assets:
+
+- `docs/oracle-free-tier-deployment.md` is the full step-by-step runbook.
+- `deploy/oracle/bootstrap-ubuntu.sh` installs Node 20, PM2, nginx, certbot, SQLite, firewall rules, and the `tradebot` app user.
+- `deploy/oracle/deploy-app.sh` clones or updates the repo, runs `npm ci`, `npm run db:push`, `npm run check`, `npm run build`, and starts/reloads PM2.
+- `deploy/oracle/app.env.example` is the production `.env` starter for Oracle.
+- `deploy/oracle/nginx-tradebot.conf.template` is the reverse-proxy template.
+- `deploy/oracle/backup-sqlite.sh` creates safe SQLite backups with retention.
+
+First deploy flow:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git
+git clone YOUR_REPO_URL /tmp/trading-bot
+cd /tmp/trading-bot
+sudo bash deploy/oracle/bootstrap-ubuntu.sh
+sudo su - tradebot
+REPO_URL=YOUR_REPO_URL BRANCH=main bash /tmp/trading-bot/deploy/oracle/deploy-app.sh
+```
+
+The first deploy creates `/opt/tradebot/app/.env` and stops. Fill secrets, then rerun `deploy-app.sh`. Keep `OPTIONS_TRADING=false` for the first fresh-server validation session unless you intentionally decide otherwise.
 
 ### Per-user tuning
 
