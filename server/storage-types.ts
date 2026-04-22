@@ -5,6 +5,8 @@ import type {
   InsertAgentReward,
   Signal,
   InsertSignal,
+  CanadaPaperTradeRow,
+  InsertCanadaPaperTrade,
   Portfolio,
   InsertPortfolio,
   NewsSentiment,
@@ -34,6 +36,8 @@ import type {
   RegimeStateRow,
   MlSummaryCacheRow,
   SignalHealthCacheRow,
+  ExternalDataCacheRow,
+  InsertExternalDataCache,
 } from "@shared/schema";
 import type { MarketRegimeSnapshot } from "./regime/market-regime";
 
@@ -134,6 +138,18 @@ export interface IStorage {
     neutralSignals: number;
   }>;
 
+  getCanadaPaperTrades(
+    userId: number,
+    options?: { status?: "open" | "closed"; limit?: number },
+  ): Promise<CanadaPaperTradeRow[]>;
+  getOpenCanadaPaperTradeBySymbol(userId: number, symbol: string): Promise<CanadaPaperTradeRow | null>;
+  createCanadaPaperTrade(trade: InsertCanadaPaperTrade, userId?: number): Promise<CanadaPaperTradeRow>;
+  updateCanadaPaperTrade(
+    id: number,
+    updates: Partial<CanadaPaperTradeRow>,
+    userId?: number,
+  ): Promise<CanadaPaperTradeRow | undefined>;
+
   getPortfolio(userId?: number): Promise<Portfolio>;
   updatePortfolio(updates: Partial<InsertPortfolio>, userId?: number): Promise<Portfolio>;
 
@@ -180,6 +196,16 @@ export interface IStorage {
   saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>, userId?: number): Promise<MlRuntimeConfigRow>;
   getMlSummaryCache(userId: number): Promise<Pick<MlSummaryCacheRow, "payload" | "computedAt"> | null>;
   setMlSummaryCache(userId: number, payload: string): Promise<void>;
+  getExternalDataCache(
+    userId: number,
+    kind: string,
+    provider: string,
+    subjectKey: string,
+  ): Promise<ExternalDataCacheRow | null>;
+  setExternalDataCache(
+    entry: InsertExternalDataCache & { userId: number },
+  ): Promise<ExternalDataCacheRow>;
+  pruneExpiredExternalDataCache(nowIso: string): Promise<number>;
   getRegimeState(userId: number): Promise<MarketRegimeSnapshot | null>;
   upsertRegimeState(userId: number, state: MarketRegimeSnapshot): Promise<RegimeStateRow>;
   getUserTuningConfig(userId?: number): Promise<UserTuningConfigRow | null>;

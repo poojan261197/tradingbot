@@ -1,4 +1,4 @@
-import { index, sqliteTable, text, integer, real } from "drizzle-orm/sqlite-core";
+import { index, sqliteTable, text, integer, real, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -108,6 +108,39 @@ export const signals = sqliteTable(
   }),
 );
 
+export const canadaPaperTrades = sqliteTable(
+  "canada_paper_trades",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    symbol: text("symbol").notNull(),
+    providerSymbol: text("provider_symbol").notNull(),
+    provider: text("provider").notNull(),
+    exchange: text("exchange").notNull().default("TSX"),
+    currency: text("currency").notNull().default("CAD"),
+    side: text("side").notNull().default("buy"),
+    strategy: text("strategy").notNull(),
+    quantity: real("quantity").notNull(),
+    entryPrice: real("entry_price").notNull(),
+    exitPrice: real("exit_price"),
+    lastPrice: real("last_price"),
+    pnl: real("pnl"),
+    status: text("status").notNull().default("open"),
+    signalId: integer("signal_id"),
+    confidence: real("confidence").notNull(),
+    reason: text("reason").notNull(),
+    featureSnapshotJson: text("feature_snapshot_json"),
+    openedAt: text("opened_at").notNull(),
+    closedAt: text("closed_at"),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => ({
+    userStatusIdx: index("canada_paper_trades_user_status_idx").on(table.userId, table.status),
+    userSymbolIdx: index("canada_paper_trades_user_symbol_idx").on(table.userId, table.symbol),
+    userOpenedIdx: index("canada_paper_trades_user_opened_idx").on(table.userId, table.openedAt),
+  }),
+);
+
 export const portfolio = sqliteTable("portfolio", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   userId: integer("user_id").notNull().default(1).references(() => users.id),
@@ -136,6 +169,7 @@ export const alpacaCredentials = sqliteTable("alpaca_credentials", {
 export const insertTradeSchema = createInsertSchema(trades).omit({ id: true });
 export const insertAgentRewardSchema = createInsertSchema(agentRewards).omit({ id: true });
 export const insertSignalSchema = createInsertSchema(signals).omit({ id: true });
+export const insertCanadaPaperTradeSchema = createInsertSchema(canadaPaperTrades).omit({ id: true });
 export const insertPortfolioSchema = createInsertSchema(portfolio).omit({ id: true });
 export const insertUserSchema = createInsertSchema(users).omit({ id: true });
 export const insertSessionSchema = createInsertSchema(sessions);
@@ -146,6 +180,8 @@ export type AgentReward = typeof agentRewards.$inferSelect;
 export type InsertAgentReward = z.infer<typeof insertAgentRewardSchema>;
 export type Signal = typeof signals.$inferSelect;
 export type InsertSignal = z.infer<typeof insertSignalSchema>;
+export type CanadaPaperTradeRow = typeof canadaPaperTrades.$inferSelect;
+export type InsertCanadaPaperTrade = z.infer<typeof insertCanadaPaperTradeSchema>;
 export type Portfolio = typeof portfolio.$inferSelect;
 export type InsertPortfolio = z.infer<typeof insertPortfolioSchema>;
 export type UserRow = typeof users.$inferSelect;
@@ -348,6 +384,31 @@ export const signalHealthCache = sqliteTable("signal_health_cache", {
   computedAt: text("computed_at").notNull(),
 });
 
+export const externalDataCache = sqliteTable(
+  "external_data_cache",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().references(() => users.id),
+    kind: text("kind").notNull(),
+    provider: text("provider").notNull(),
+    subjectKey: text("subject_key").notNull(),
+    payloadJson: text("payload_json").notNull(),
+    fetchedAt: text("fetched_at").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    sourceVersion: text("source_version"),
+    errorMessage: text("error_message"),
+  },
+  (table) => ({
+    uniqueKeyIdx: uniqueIndex("external_data_cache_unique_idx").on(
+      table.userId,
+      table.kind,
+      table.provider,
+      table.subjectKey,
+    ),
+    expiryIdx: index("external_data_cache_expiry_idx").on(table.userId, table.kind, table.expiresAt),
+  }),
+);
+
 export type ExternalApiKeysRow = typeof externalApiKeys.$inferSelect;
 export const insertMlModelSchema = createInsertSchema(mlModels).omit({ id: true });
 export const insertSignalMlModelSchema = createInsertSchema(signalMlModels).omit({ id: true });
@@ -365,6 +426,7 @@ export const insertReconciliationLogSchema = createInsertSchema(reconciliationLo
 export const insertRegimeStateSchema = createInsertSchema(regimeState).omit({ id: true });
 export const insertMlSummaryCacheSchema = createInsertSchema(mlSummaryCache).omit({ id: true });
 export const insertSignalHealthCacheSchema = createInsertSchema(signalHealthCache).omit({ id: true });
+export const insertExternalDataCacheSchema = createInsertSchema(externalDataCache).omit({ id: true });
 export type ShadowEvaluationRow = typeof shadowEvaluations.$inferSelect;
 export type InsertShadowEvaluation = z.infer<typeof insertShadowEvaluationSchema>;
 export type MlRuntimeConfigRow = typeof mlRuntimeConfig.$inferSelect;
@@ -385,3 +447,5 @@ export type MlSummaryCacheRow = typeof mlSummaryCache.$inferSelect;
 export type InsertMlSummaryCache = z.infer<typeof insertMlSummaryCacheSchema>;
 export type SignalHealthCacheRow = typeof signalHealthCache.$inferSelect;
 export type InsertSignalHealthCache = z.infer<typeof insertSignalHealthCacheSchema>;
+export type ExternalDataCacheRow = typeof externalDataCache.$inferSelect;
+export type InsertExternalDataCache = z.infer<typeof insertExternalDataCacheSchema>;

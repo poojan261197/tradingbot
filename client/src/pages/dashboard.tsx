@@ -674,8 +674,91 @@ interface DashboardSentimentRow {
   reasoning: string;
   catalysts: string[];
   timeHorizon: "intraday" | "swing" | "unclear";
-  modelUsed: "claude" | "keyword";
+  modelUsed: "claude" | "keyword" | "finbert" | "ensemble";
   fallbackReason?: string;
+}
+
+interface CanadaPaperSummary {
+  enabled: {
+    signals: boolean;
+    paperTrading: boolean;
+    providerConfigured: boolean;
+  };
+  provider: string;
+  watchlist: string[];
+  startingCashCad: number;
+  cashCad: number;
+  openCostCad: number;
+  openMarketValueCad: number;
+  realizedPnlCad: number;
+  unrealizedPnlCad: number;
+  equityCad: number;
+  totalPnlCad: number;
+  openTrades: Array<{
+    id: number;
+    symbol: string;
+    providerSymbol: string;
+    provider: string;
+    strategy: string;
+    quantity: number;
+    entryPrice: number;
+    exitPrice: number | null;
+    lastPrice: number | null;
+    pnl: number | null;
+    status: string;
+    confidence: number;
+    reason: string;
+    openedAt: string;
+    closedAt: string | null;
+    updatedAt: string;
+  }>;
+  recentClosedTrades: Array<{
+    id: number;
+    symbol: string;
+    providerSymbol: string;
+    provider: string;
+    strategy: string;
+    quantity: number;
+    entryPrice: number;
+    exitPrice: number | null;
+    lastPrice: number | null;
+    pnl: number | null;
+    status: string;
+    confidence: number;
+    reason: string;
+    openedAt: string;
+    closedAt: string | null;
+    updatedAt: string;
+  }>;
+  latestSignals: Array<{
+    id: number;
+    symbol: string;
+    strategy: string;
+    direction: string;
+    strength: number;
+    status: string;
+    reason: string;
+    timestamp: string;
+  }>;
+  marketRows: Array<{
+    symbol: string;
+    displaySymbol: string;
+    providerSymbol: string | null;
+    price: number | null;
+    changePct: number | null;
+    rsi: number | null;
+    volume: number | null;
+    latestDate: string | null;
+    provider: string;
+    fromCache: boolean;
+    warning: string | null;
+  }>;
+  lastRunAt: string | null;
+  warnings: string[];
+  scanned?: number;
+  signalsCreated?: number;
+  openedTrades?: number;
+  closedTrades?: number;
 }
 
 type TuningFieldKey = keyof UserTuningSettings;
@@ -935,6 +1018,15 @@ function formatCurrency(value: number): string {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
+function formatCadCurrency(value: number): string {
+  return new Intl.NumberFormat("en-CA", {
+    style: "currency",
+    currency: "CAD",
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(value);
@@ -1502,6 +1594,19 @@ export default function Dashboard() {
     refetchIntervalInBackground: false,
   });
 
+  const { data: canadaSummary, isFetching: canadaSummaryFetching } = useQuery<CanadaPaperSummary>({
+    queryKey: ["/api/canada/summary"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/canada/summary");
+      return res.json();
+    },
+    enabled: activeTab === "market",
+    placeholderData: (previousData) => previousData,
+    staleTime: 60_000,
+    refetchInterval: activeTab === "market" ? 60_000 : false,
+    refetchIntervalInBackground: false,
+  });
+
   useEffect(() => {
     if (!tuningConfig?.settings) return;
     setTuningForm(tuningSettingsToFormState(tuningConfig.settings));
@@ -1516,8 +1621,31 @@ export default function Dashboard() {
       queryClient.invalidateQueries({ queryKey: ["/api/dashboard/signals"] }),
       queryClient.invalidateQueries({ queryKey: ["/api/market"] }),
       queryClient.invalidateQueries({ queryKey: ["/api/health"] }),
+      queryClient.invalidateQueries({ queryKey: ["/api/canada/summary"] }),
     ]);
   };
+
+  const runCanadaCycle = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/canada/run", { forceRefresh: true });
+      return res.json() as Promise<CanadaPaperSummary>;
+    },
+    onSuccess: async (result) => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/canada/summary"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/dashboard/signals"] });
+      toast({
+        title: "Canada scan complete",
+        description: `Scanned ${result.scanned ?? 0}, signals ${result.signalsCreated ?? 0}, opened ${result.openedTrades ?? 0}.`,
+      });
+    },
+    onError: (e: Error) => {
+      toast({
+        title: "Canada scan failed",
+        description: e.message,
+        variant: "destructive",
+      });
+    },
+  });
 
   const { data: attributionReport, isFetching: attributionLoading } = useQuery<AttributionReport>({
     queryKey: ["/api/analytics/attribution", attributionDays],
@@ -2772,6 +2900,148 @@ export default function Dashboard() {
                       </div>
                     </div>
                   </div>
+                </CardContent>
+              </Card>
+
+              <Card className="border-border/50">
+                <CardHeader className="py-3 px-4">
+                  <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+                    <div>
+                      <CardTitle className="text-sm font-medium">Canada Paper Lane</CardTitle>
+                      <p className="text-[11px] text-muted-foreground font-normal">
+                        TSX/TSXV data is paper-only in CAD. It creates Canadian signals without touching Alpaca orders.
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-8 text-xs"
+                      disabled={runCanadaCycle.isPending || canadaSummaryFetching}
+                      onClick={() => runCanadaCycle.mutate()}
+                    >
+                      {runCanadaCycle.isPending ? "Scanning..." : "Run Canada scan"}
+                    </Button>
+                  </div>
+                </CardHeader>
+                <CardContent className="p-4 pt-0 space-y-4">
+                  {!canadaSummary ? (
+                    <p className="text-xs text-muted-foreground">Canada paper lane is loading...</p>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 text-xs">
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                          <p className="text-muted-foreground">Provider</p>
+                          <p className="mt-1 font-medium uppercase">{canadaSummary.provider}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                          <p className="text-muted-foreground">Signals</p>
+                          <p className={canadaSummary.enabled.signals ? "mt-1 font-medium text-profit" : "mt-1 font-medium text-muted-foreground"}>
+                            {canadaSummary.enabled.signals ? "Enabled" : "Disabled"}
+                          </p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                          <p className="text-muted-foreground">API Key</p>
+                          <p className={canadaSummary.enabled.providerConfigured ? "mt-1 font-medium text-profit" : "mt-1 font-medium text-loss"}>
+                            {canadaSummary.enabled.providerConfigured ? "Ready" : "Missing"}
+                          </p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                          <p className="text-muted-foreground">Equity CAD</p>
+                          <p className="mt-1 font-medium tabular-nums">{formatCadCurrency(canadaSummary.equityCad)}</p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                          <p className="text-muted-foreground">Total P&L</p>
+                          <p className={`mt-1 font-medium tabular-nums ${canadaSummary.totalPnlCad >= 0 ? "text-profit" : "text-loss"}`}>
+                            {formatCadCurrency(canadaSummary.totalPnlCad)}
+                          </p>
+                        </div>
+                        <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                          <p className="text-muted-foreground">Open</p>
+                          <p className="mt-1 font-medium tabular-nums">{canadaSummary.openTrades.length} trades</p>
+                        </div>
+                      </div>
+
+                      {canadaSummary.warnings.length > 0 ? (
+                        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-600">
+                          {canadaSummary.warnings.slice(0, 3).join(" | ")}
+                        </div>
+                      ) : null}
+
+                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                        <div className="rounded-lg border border-border/50 overflow-hidden">
+                          <div className="border-b border-border/50 px-3 py-2 text-xs font-medium">Canadian Watchlist</div>
+                          <div className="max-h-72 overflow-auto">
+                            <table className="w-full text-xs">
+                              <thead>
+                                <tr className="border-b border-border/40">
+                                  <th className="text-left p-2 text-muted-foreground font-medium">Symbol</th>
+                                  <th className="text-right p-2 text-muted-foreground font-medium">Price</th>
+                                  <th className="text-right p-2 text-muted-foreground font-medium">Change</th>
+                                  <th className="text-right p-2 text-muted-foreground font-medium">RSI</th>
+                                  <th className="text-right p-2 text-muted-foreground font-medium">Data</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {canadaSummary.marketRows.slice(0, 20).map((row) => (
+                                  <tr key={row.symbol} className="border-b border-border/20">
+                                    <td className="p-2 font-medium">{row.displaySymbol}</td>
+                                    <td className="p-2 text-right tabular-nums">{row.price == null ? "-" : formatCadCurrency(row.price)}</td>
+                                    <td className={`p-2 text-right tabular-nums ${(row.changePct ?? 0) >= 0 ? "text-profit" : "text-loss"}`}>
+                                      {row.changePct == null ? "-" : formatPct(row.changePct)}
+                                    </td>
+                                    <td className="p-2 text-right tabular-nums text-muted-foreground">{row.rsi == null ? "-" : row.rsi.toFixed(0)}</td>
+                                    <td className="p-2 text-right text-muted-foreground">{row.warning ? "warn" : row.fromCache ? "cache" : "fresh"}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-border/50 overflow-hidden">
+                          <div className="border-b border-border/50 px-3 py-2 text-xs font-medium">Open Canada Paper Trades</div>
+                          <div className="max-h-72 overflow-auto">
+                            <table className="w-full text-xs">
+                              <thead>
+                                <tr className="border-b border-border/40">
+                                  <th className="text-left p-2 text-muted-foreground font-medium">Symbol</th>
+                                  <th className="text-right p-2 text-muted-foreground font-medium">Qty</th>
+                                  <th className="text-right p-2 text-muted-foreground font-medium">Entry</th>
+                                  <th className="text-right p-2 text-muted-foreground font-medium">Last</th>
+                                  <th className="text-right p-2 text-muted-foreground font-medium">Unrealized</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {canadaSummary.openTrades.length === 0 ? (
+                                  <tr>
+                                    <td colSpan={5} className="p-4 text-center text-muted-foreground">
+                                      No Canada paper positions yet
+                                    </td>
+                                  </tr>
+                                ) : (
+                                  canadaSummary.openTrades.map((trade) => {
+                                    const last = trade.lastPrice ?? trade.entryPrice;
+                                    const unrealized = (last - trade.entryPrice) * trade.quantity;
+                                    return (
+                                      <tr key={trade.id} className="border-b border-border/20">
+                                        <td className="p-2 font-medium">{trade.symbol.replace(/^TSX:/, "").replace(/^TSXV:/, "")}</td>
+                                        <td className="p-2 text-right tabular-nums">{formatTradeQuantity(trade.quantity)}</td>
+                                        <td className="p-2 text-right tabular-nums">{formatCadCurrency(trade.entryPrice)}</td>
+                                        <td className="p-2 text-right tabular-nums">{formatCadCurrency(last)}</td>
+                                        <td className={`p-2 text-right tabular-nums ${unrealized >= 0 ? "text-profit" : "text-loss"}`}>
+                                          {formatCadCurrency(unrealized)}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </CardContent>
               </Card>
 

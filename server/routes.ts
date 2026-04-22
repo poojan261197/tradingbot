@@ -68,6 +68,11 @@ import {
   isSentimentAligned,
   type SentimentResult,
 } from "./sentiment/sentiment-scorer";
+import { getMarketIntelligenceSnapshot } from "./data/market-intelligence";
+import {
+  getCanadaPaperSummary,
+  runCanadaPaperCycle,
+} from "./canada/canada-paper-trading";
 import {
   getNewsApiKeyHint,
   getSentimentBatchDelayMs,
@@ -117,6 +122,10 @@ const signalOutcomeBackfillBodySchema = z.object({
 
 const signalModelTrainBodySchema = z.object({
   persist: z.boolean().optional(),
+});
+
+const canadaRunBodySchema = z.object({
+  forceRefresh: z.boolean().optional(),
 });
 
 const mlPromoteBodySchema = z.object({
@@ -285,7 +294,12 @@ function mapStoredSentimentToResult(row: Awaited<ReturnType<typeof storage.getLa
       row.timeHorizon === "intraday" || row.timeHorizon === "swing" || row.timeHorizon === "unclear"
         ? row.timeHorizon
         : "unclear",
-    modelUsed: row.modelUsed === "claude" ? "claude" : "keyword",
+    modelUsed:
+      row.modelUsed === "claude" ||
+      row.modelUsed === "finbert" ||
+      row.modelUsed === "ensemble"
+        ? row.modelUsed
+        : "keyword",
   };
 }
 
@@ -315,7 +329,7 @@ async function refreshSentimentBatch(symbols: string[], userId: number): Promise
     await Promise.all(
       batch.map((symbol) => {
         const cacheKey = `${userId}:${symbol}`;
-        const promise = getSymbolSentiment(symbol, userId)
+        const promise = getSymbolSentiment(symbol, userId, { forceRefresh: true })
           .catch((error) => {
             console.warn(`[sentiment/refresh] ${symbol}: ${error instanceof Error ? error.message : String(error)}`);
           })
@@ -620,6 +634,9 @@ async function buildDashboardCorePayload(userId: number, calendarDay: string) {
     agentReward,
     circuitBreaker: circuitBreakerStatus,
     marketRegime: runtimeSnapshot?.primaryMarketRegime ?? null,
+    marketIntelligence:
+      runtimeSnapshot?.marketIntelligence ??
+      (await withTimeout(getMarketIntelligenceSnapshot(userId).catch(() => null), 1_000, null)),
     watchlistConfig: runtimeSnapshot?.watchlistConfig ?? getWatchlistConfig(),
     isMarketOpen: clock?.is_open ?? false,
     nextOpen: clock?.next_open ?? null,
@@ -1097,6 +1114,72 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("[signals/health]", err);
       res.status(500).json({
         error: "Failed to build signal health payload",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/market-intelligence", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const forceRefresh = req.query.refresh === "true" || req.query.force === "true";
+      const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+      if (!forceRefresh && runtimeSnapshot?.marketIntelligence) {
+        return res.json({
+          ...runtimeSnapshot.marketIntelligence,
+          source: "engine_cache",
+        });
+      }
+      const snapshot = await getMarketIntelligenceSnapshot(userId, { forceRefresh });
+      return res.json({
+        ...snapshot,
+        source: forceRefresh ? "provider_refresh" : "external_cache",
+      });
+    } catch (err) {
+      console.error("[market-intelligence]", err);
+      res.status(500).json({
+        error: "Failed to load market intelligence",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/canada/summary", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const refresh = req.query.refresh === "true" || req.query.force === "true";
+      if (refresh) {
+        return res.json(await runCanadaPaperCycle(userId, { forceRefresh: true, source: "api-refresh" }));
+      }
+      return res.json(await getCanadaPaperSummary(userId));
+    } catch (err) {
+      console.error("[canada/summary]", err);
+      res.status(500).json({
+        error: "Failed to load Canada paper-trading summary",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/canada/run", async (req, res) => {
+    const parsed = canadaRunBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid Canada run request",
+        issues: parsed.error.flatten(),
+      });
+    }
+    try {
+      const userId = getRequestUserId(req);
+      const result = await runCanadaPaperCycle(userId, {
+        forceRefresh: parsed.data.forceRefresh ?? true,
+        source: "api-manual",
+      });
+      return res.json(result);
+    } catch (err) {
+      console.error("[canada/run]", err);
+      return res.status(500).json({
+        error: "Failed to run Canada paper-trading cycle",
         message: (err as Error).message,
       });
     }

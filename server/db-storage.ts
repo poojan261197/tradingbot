@@ -9,6 +9,7 @@ import {
   trades,
   agentRewards,
   signals,
+  canadaPaperTrades,
   portfolio,
   equityCurve,
   alpacaCredentials,
@@ -26,6 +27,7 @@ import {
   regimeState,
   mlSummaryCache,
   signalHealthCache,
+  externalDataCache,
 } from "@shared/schema";
 import type {
   Trade,
@@ -38,6 +40,8 @@ import type {
   InsertAgentReward,
   Signal,
   InsertSignal,
+  CanadaPaperTradeRow,
+  InsertCanadaPaperTrade,
   Portfolio,
   InsertPortfolio,
   AlpacaCredentialsRow,
@@ -63,6 +67,8 @@ import type {
   RegimeStateRow,
   MlSummaryCacheRow,
   SignalHealthCacheRow,
+  ExternalDataCacheRow,
+  InsertExternalDataCache,
 } from "@shared/schema";
 import type { IStorage, MlReadinessStats, SignalHealth, SignalHealthWindow } from "./storage-types";
 import { torontoDateKeyFromIso, torontoDayUtcRange } from "@shared/toronto-time";
@@ -241,6 +247,18 @@ export class DbStorage implements IStorage {
 
   private ensurePerformanceIndexes(): void {
     this.sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS external_data_cache (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        kind TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        subject_key TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        fetched_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        source_version TEXT,
+        error_message TEXT
+      );
       CREATE INDEX IF NOT EXISTS idx_trades_user_status_timestamp
         ON trades(user_id, status, timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_trades_user_pending_close
@@ -255,6 +273,36 @@ export class DbStorage implements IStorage {
         ON signals(user_id, status, timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_signals_user_strategy
         ON signals(user_id, strategy);
+      CREATE TABLE IF NOT EXISTS canada_paper_trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id),
+        symbol TEXT NOT NULL,
+        provider_symbol TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        exchange TEXT NOT NULL DEFAULT 'TSX',
+        currency TEXT NOT NULL DEFAULT 'CAD',
+        side TEXT NOT NULL DEFAULT 'buy',
+        strategy TEXT NOT NULL,
+        quantity REAL NOT NULL,
+        entry_price REAL NOT NULL,
+        exit_price REAL,
+        last_price REAL,
+        pnl REAL,
+        status TEXT NOT NULL DEFAULT 'open',
+        signal_id INTEGER,
+        confidence REAL NOT NULL,
+        reason TEXT NOT NULL,
+        feature_snapshot_json TEXT,
+        opened_at TEXT NOT NULL,
+        closed_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_canada_paper_trades_user_status
+        ON canada_paper_trades(user_id, status);
+      CREATE INDEX IF NOT EXISTS idx_canada_paper_trades_user_symbol
+        ON canada_paper_trades(user_id, symbol);
+      CREATE INDEX IF NOT EXISTS idx_canada_paper_trades_user_opened
+        ON canada_paper_trades(user_id, opened_at DESC);
       CREATE INDEX IF NOT EXISTS idx_shadow_evaluations_user_entry
         ON shadow_evaluations(user_id, entry_time DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_shadow_evaluations_user_resolved
@@ -265,6 +313,10 @@ export class DbStorage implements IStorage {
         ON reconciliation_log(user_id, checked_at DESC);
       CREATE INDEX IF NOT EXISTS idx_news_sentiment_user_symbol_timestamp
         ON news_sentiment(user_id, symbol, timestamp DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_external_data_cache_unique
+        ON external_data_cache(user_id, kind, provider, subject_key);
+      CREATE INDEX IF NOT EXISTS idx_external_data_cache_expiry
+        ON external_data_cache(user_id, kind, expires_at);
     `);
   }
 
@@ -384,12 +436,14 @@ export class DbStorage implements IStorage {
       this.db.delete(signalMlModels).where(eq(signalMlModels.userId, userId)).run();
       this.db.delete(mlSummaryCache).where(eq(mlSummaryCache.userId, userId)).run();
       this.db.delete(signalHealthCache).where(eq(signalHealthCache.userId, userId)).run();
+      this.db.delete(externalDataCache).where(eq(externalDataCache.userId, userId)).run();
       this.db.delete(reconciliationLog).where(eq(reconciliationLog.userId, userId)).run();
       this.db.delete(newsSentiment).where(eq(newsSentiment.userId, userId)).run();
       this.db.delete(equityCurve).where(eq(equityCurve.userId, userId)).run();
       this.db.delete(portfolio).where(eq(portfolio.userId, userId)).run();
       this.db.delete(agentRewards).where(eq(agentRewards.userId, userId)).run();
       this.db.delete(signals).where(eq(signals.userId, userId)).run();
+      this.db.delete(canadaPaperTrades).where(eq(canadaPaperTrades.userId, userId)).run();
       this.db.delete(trades).where(eq(trades.userId, userId)).run();
       this.db.delete(users).where(eq(users.id, userId)).run();
     };
@@ -1300,6 +1354,107 @@ export class DbStorage implements IStorage {
     };
   }
 
+  async getCanadaPaperTrades(
+    userId: number,
+    options: { status?: "open" | "closed"; limit?: number } = {},
+  ): Promise<CanadaPaperTradeRow[]> {
+    await this.init();
+    const limit = Math.max(1, Math.min(5000, options.limit ?? 500));
+    if (options.status) {
+      return this.db
+        .select()
+        .from(canadaPaperTrades)
+        .where(sql`${canadaPaperTrades.userId} = ${userId} and ${canadaPaperTrades.status} = ${options.status}`)
+        .orderBy(desc(canadaPaperTrades.openedAt), desc(canadaPaperTrades.id))
+        .limit(limit)
+        .all();
+    }
+    return this.db
+      .select()
+      .from(canadaPaperTrades)
+      .where(eq(canadaPaperTrades.userId, userId))
+      .orderBy(desc(canadaPaperTrades.openedAt), desc(canadaPaperTrades.id))
+      .limit(limit)
+      .all();
+  }
+
+  async getOpenCanadaPaperTradeBySymbol(userId: number, symbol: string): Promise<CanadaPaperTradeRow | null> {
+    await this.init();
+    return (
+      this.db
+        .select()
+        .from(canadaPaperTrades)
+        .where(
+          sql`${canadaPaperTrades.userId} = ${userId}
+            and ${canadaPaperTrades.symbol} = ${symbol}
+            and ${canadaPaperTrades.status} = 'open'`,
+        )
+        .orderBy(desc(canadaPaperTrades.openedAt), desc(canadaPaperTrades.id))
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
+  async createCanadaPaperTrade(t: InsertCanadaPaperTrade, userId = 1): Promise<CanadaPaperTradeRow> {
+    await this.init();
+    return this.db
+      .insert(canadaPaperTrades)
+      .values({
+        userId,
+        symbol: t.symbol,
+        providerSymbol: t.providerSymbol,
+        provider: t.provider,
+        exchange: t.exchange ?? "TSX",
+        currency: t.currency ?? "CAD",
+        side: t.side ?? "buy",
+        strategy: t.strategy,
+        quantity: t.quantity,
+        entryPrice: t.entryPrice,
+        exitPrice: t.exitPrice ?? null,
+        lastPrice: t.lastPrice ?? null,
+        pnl: t.pnl ?? null,
+        status: t.status ?? "open",
+        signalId: t.signalId ?? null,
+        confidence: t.confidence,
+        reason: t.reason,
+        featureSnapshotJson: t.featureSnapshotJson ?? null,
+        openedAt: t.openedAt,
+        closedAt: t.closedAt ?? null,
+        updatedAt: t.updatedAt,
+      })
+      .returning()
+      .get();
+  }
+
+  async updateCanadaPaperTrade(
+    id: number,
+    updates: Partial<CanadaPaperTradeRow>,
+    userId = 1,
+  ): Promise<CanadaPaperTradeRow | undefined> {
+    await this.init();
+    const existing = this.db
+      .select()
+      .from(canadaPaperTrades)
+      .where(sql`${canadaPaperTrades.id} = ${id} and ${canadaPaperTrades.userId} = ${userId}`)
+      .limit(1)
+      .get();
+    if (!existing) return undefined;
+    const merged = {
+      ...existing,
+      ...updates,
+      id: existing.id,
+      userId: existing.userId,
+      updatedAt: updates.updatedAt ?? new Date().toISOString(),
+    };
+    const { id: _rowId, ...data } = merged;
+    return this.db
+      .update(canadaPaperTrades)
+      .set(data)
+      .where(sql`${canadaPaperTrades.id} = ${id} and ${canadaPaperTrades.userId} = ${userId}`)
+      .returning()
+      .get();
+  }
+
   async getPortfolio(userId = 1): Promise<Portfolio> {
     await this.init();
     const row = this.db
@@ -1669,6 +1824,105 @@ export class DbStorage implements IStorage {
         `,
       )
       .run({ userId, payload, computedAt });
+  }
+
+  async getExternalDataCache(
+    userId: number,
+    kind: string,
+    provider: string,
+    subjectKey: string,
+  ): Promise<ExternalDataCacheRow | null> {
+    await this.init();
+    const row = this.sqlite
+      .prepare(
+        `
+        select
+          id,
+          user_id as userId,
+          kind,
+          provider,
+          subject_key as subjectKey,
+          payload_json as payloadJson,
+          fetched_at as fetchedAt,
+          expires_at as expiresAt,
+          source_version as sourceVersion,
+          error_message as errorMessage
+        from external_data_cache
+        where user_id = @userId
+          and kind = @kind
+          and provider = @provider
+          and subject_key = @subjectKey
+        limit 1
+        `,
+      )
+      .get({ userId, kind, provider, subjectKey }) as ExternalDataCacheRow | undefined;
+    return row ?? null;
+  }
+
+  async setExternalDataCache(
+    entry: InsertExternalDataCache & { userId: number },
+  ): Promise<ExternalDataCacheRow> {
+    await this.init();
+    this.sqlite
+      .prepare(
+        `
+        insert into external_data_cache (
+          user_id,
+          kind,
+          provider,
+          subject_key,
+          payload_json,
+          fetched_at,
+          expires_at,
+          source_version,
+          error_message
+        ) values (
+          @userId,
+          @kind,
+          @provider,
+          @subjectKey,
+          @payloadJson,
+          @fetchedAt,
+          @expiresAt,
+          @sourceVersion,
+          @errorMessage
+        )
+        on conflict(user_id, kind, provider, subject_key) do update set
+          payload_json = excluded.payload_json,
+          fetched_at = excluded.fetched_at,
+          expires_at = excluded.expires_at,
+          source_version = excluded.source_version,
+          error_message = excluded.error_message
+        `,
+      )
+      .run({
+        userId: entry.userId,
+        kind: entry.kind,
+        provider: entry.provider,
+        subjectKey: entry.subjectKey,
+        payloadJson: entry.payloadJson,
+        fetchedAt: entry.fetchedAt,
+        expiresAt: entry.expiresAt,
+        sourceVersion: entry.sourceVersion ?? null,
+        errorMessage: entry.errorMessage ?? null,
+      });
+
+    const row = await this.getExternalDataCache(
+      entry.userId,
+      entry.kind,
+      entry.provider,
+      entry.subjectKey,
+    );
+    if (!row) throw new Error("Failed to upsert external data cache");
+    return row;
+  }
+
+  async pruneExpiredExternalDataCache(nowIso: string): Promise<number> {
+    await this.init();
+    const result = this.sqlite
+      .prepare(`delete from external_data_cache where expires_at < @nowIso`)
+      .run({ nowIso });
+    return Number(result.changes ?? 0);
   }
 
   async getRecentShadowEvaluations(limit = 250, userId = 1): Promise<ShadowEvaluationRow[]> {

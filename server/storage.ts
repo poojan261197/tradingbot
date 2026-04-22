@@ -6,6 +6,8 @@ import type {
   InsertAgentReward,
   Signal,
   InsertSignal,
+  CanadaPaperTradeRow,
+  InsertCanadaPaperTrade,
   Portfolio,
   InsertPortfolio,
   NewsSentiment,
@@ -30,6 +32,8 @@ import type {
   RegimeStateRow,
   MlSummaryCacheRow,
   SignalHealthCacheRow,
+  ExternalDataCacheRow,
+  InsertExternalDataCache,
   UserRow,
   InsertUser,
   SessionRow,
@@ -60,6 +64,8 @@ export class MemStorage implements IStorage {
   private agentRewards: Map<number, AgentReward> = new Map();
   private signals: Map<number, Signal> = new Map();
   private signalId = 1;
+  private canadaPaperTrades: Map<number, CanadaPaperTradeRow> = new Map();
+  private canadaPaperTradeId = 1;
   private portfolioByUser: Map<number, Portfolio> = new Map();
   private equityCurveByUser: Map<number, { timestamp: string; value: number }[]> = new Map();
   private latestMlModelByUser: Map<number, MlModelRow> = new Map();
@@ -75,6 +81,8 @@ export class MemStorage implements IStorage {
   private regimeStateByUser: Map<number, RegimeStateRow> = new Map();
   private mlSummaryCacheByUser: Map<number, Pick<MlSummaryCacheRow, "payload" | "computedAt">> = new Map();
   private signalHealthCacheByUser: Map<number, Pick<SignalHealthCacheRow, "payload" | "computedAt">> = new Map();
+  private externalDataCache: Map<string, ExternalDataCacheRow> = new Map();
+  private externalDataCacheId = 1;
 
   constructor() {
     const now = new Date().toISOString();
@@ -187,6 +195,9 @@ export class MemStorage implements IStorage {
     for (const [id, signal] of Array.from(this.signals.entries())) {
       if (signal.userId === userId) this.signals.delete(id);
     }
+    for (const [id, trade] of Array.from(this.canadaPaperTrades.entries())) {
+      if (trade.userId === userId) this.canadaPaperTrades.delete(id);
+    }
     for (const [id, row] of Array.from(this.shadowEvaluations.entries())) {
       if (row.userId === userId) this.shadowEvaluations.delete(id);
     }
@@ -204,6 +215,9 @@ export class MemStorage implements IStorage {
     this.regimeStateByUser.delete(userId);
     this.mlSummaryCacheByUser.delete(userId);
     this.signalHealthCacheByUser.delete(userId);
+    for (const key of Array.from(this.externalDataCache.keys())) {
+      if (key.startsWith(`${userId}:`)) this.externalDataCache.delete(key);
+    }
 
     this.portfolioByUser.delete(userId);
     this.equityCurveByUser.delete(userId);
@@ -766,6 +780,66 @@ export class MemStorage implements IStorage {
     };
   }
 
+  async getCanadaPaperTrades(
+    userId: number,
+    options: { status?: "open" | "closed"; limit?: number } = {},
+  ): Promise<CanadaPaperTradeRow[]> {
+    const limit = Math.max(1, Math.min(5000, options.limit ?? 500));
+    return Array.from(this.canadaPaperTrades.values())
+      .filter((trade) => trade.userId === userId && (!options.status || trade.status === options.status))
+      .sort((a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime())
+      .slice(0, limit);
+  }
+
+  async getOpenCanadaPaperTradeBySymbol(userId: number, symbol: string): Promise<CanadaPaperTradeRow | null> {
+    return (
+      Array.from(this.canadaPaperTrades.values())
+        .filter((trade) => trade.userId === userId && trade.symbol === symbol && trade.status === "open")
+        .sort((a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime())[0] ?? null
+    );
+  }
+
+  async createCanadaPaperTrade(trade: InsertCanadaPaperTrade, userId = 1): Promise<CanadaPaperTradeRow> {
+    const id = this.canadaPaperTradeId++;
+    const now = new Date().toISOString();
+    const row: CanadaPaperTradeRow = {
+      ...trade,
+      id,
+      userId,
+      exchange: trade.exchange ?? "TSX",
+      currency: trade.currency ?? "CAD",
+      side: trade.side ?? "buy",
+      exitPrice: trade.exitPrice ?? null,
+      lastPrice: trade.lastPrice ?? null,
+      pnl: trade.pnl ?? null,
+      status: trade.status ?? "open",
+      signalId: trade.signalId ?? null,
+      featureSnapshotJson: trade.featureSnapshotJson ?? null,
+      closedAt: trade.closedAt ?? null,
+      updatedAt: trade.updatedAt ?? now,
+    };
+    this.canadaPaperTrades.set(id, row);
+    return row;
+  }
+
+  async updateCanadaPaperTrade(
+    id: number,
+    updates: Partial<CanadaPaperTradeRow>,
+    userId = 1,
+  ): Promise<CanadaPaperTradeRow | undefined> {
+    const existing = this.canadaPaperTrades.get(id);
+    if (!existing || existing.userId !== userId) return undefined;
+    const next: CanadaPaperTradeRow = {
+      ...existing,
+      ...updates,
+      id: existing.id,
+      userId: existing.userId,
+      updatedAt: updates.updatedAt ?? new Date().toISOString(),
+    };
+    this.canadaPaperTrades.set(id, next);
+    return next;
+  }
+
   async getPortfolio(userId = 1): Promise<Portfolio> {
     const existing = this.portfolioByUser.get(userId);
     if (existing) return existing;
@@ -1006,6 +1080,56 @@ export class MemStorage implements IStorage {
       payload,
       computedAt: new Date().toISOString(),
     });
+  }
+
+  private externalDataCacheKey(
+    userId: number,
+    kind: string,
+    provider: string,
+    subjectKey: string,
+  ): string {
+    return `${userId}:${kind}:${provider}:${subjectKey}`;
+  }
+
+  async getExternalDataCache(
+    userId: number,
+    kind: string,
+    provider: string,
+    subjectKey: string,
+  ): Promise<ExternalDataCacheRow | null> {
+    return this.externalDataCache.get(this.externalDataCacheKey(userId, kind, provider, subjectKey)) ?? null;
+  }
+
+  async setExternalDataCache(
+    entry: InsertExternalDataCache & { userId: number },
+  ): Promise<ExternalDataCacheRow> {
+    const key = this.externalDataCacheKey(entry.userId, entry.kind, entry.provider, entry.subjectKey);
+    const existing = this.externalDataCache.get(key);
+    const row: ExternalDataCacheRow = {
+      id: existing?.id ?? this.externalDataCacheId++,
+      userId: entry.userId,
+      kind: entry.kind,
+      provider: entry.provider,
+      subjectKey: entry.subjectKey,
+      payloadJson: entry.payloadJson,
+      fetchedAt: entry.fetchedAt,
+      expiresAt: entry.expiresAt,
+      sourceVersion: entry.sourceVersion ?? null,
+      errorMessage: entry.errorMessage ?? null,
+    };
+    this.externalDataCache.set(key, row);
+    return row;
+  }
+
+  async pruneExpiredExternalDataCache(nowIso: string): Promise<number> {
+    let deleted = 0;
+    for (const [key, row] of Array.from(this.externalDataCache.entries())) {
+      if (row.expiresAt < nowIso) {
+        this.externalDataCache.delete(key);
+        deleted += 1;
+      }
+    }
+    return deleted;
   }
 
   async getRecentShadowEvaluations(limit = 250, userId = 1): Promise<ShadowEvaluationRow[]> {

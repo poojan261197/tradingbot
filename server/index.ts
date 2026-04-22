@@ -96,14 +96,26 @@ app.use((req, res, next) => {
   await alignCircuitBreakerTenantIfEngineIdle();
   await registerRoutes(httpServer, app);
 
-  app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+  app.use((err: any, req: Request, res: Response, next: NextFunction) => {
     const status = err.status || err.statusCode || 500;
-    const message = err.message || "Internal Server Error";
-
-    console.error("Internal Server Error:", err);
 
     if (res.headersSent) {
       return next(err);
+    }
+
+    if (err.type === "entity.parse.failed" || err instanceof SyntaxError && status === 400) {
+      log(`[BAD REQUEST] Invalid JSON body for ${req.method} ${req.originalUrl}`, "express");
+      return res.status(400).json({
+        error: "Invalid JSON body",
+        message: "Request body must be valid JSON. Use quoted property names, for example {\"symbol\":\"AAPL\"}.",
+      });
+    }
+
+    const message = err.message || "Internal Server Error";
+    if (status >= 500) {
+      console.error("Internal Server Error:", err);
+    } else {
+      log(`[BAD REQUEST] ${req.method} ${req.originalUrl} ${status}: ${message}`, "express");
     }
 
     return res.status(status).json({ message });

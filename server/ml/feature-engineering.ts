@@ -1,4 +1,5 @@
 import type { TradingViewIndicatorSnapshot } from "@shared/indicators/tradingview-hybrid";
+import type { CryptoRegimeSnapshot, MacroRegimeSnapshot } from "../data/market-intelligence-types";
 import type { MarketRegimeSnapshot } from "../regime/market-regime";
 
 export interface MlSignalContext {
@@ -57,6 +58,19 @@ export interface MlFeatureVector {
   sslEntryFar: number;
   tvConfluenceBias: number;
   tvConfluenceScore: number;
+  macroAvailable: number;
+  macroRiskScore: number;
+  macroRiskOff: number;
+  yieldCurveSpread: number;
+  ratesLevel: number;
+  inflationPressure: number;
+  unemploymentPressure: number;
+  cryptoAvailable: number;
+  cryptoRiskScore: number;
+  cryptoRiskOff: number;
+  btcDominance: number;
+  cryptoMarketMomentum: number;
+  cryptoLiquidity: number;
 }
 
 export function buildFeatureVector(params: {
@@ -65,8 +79,10 @@ export function buildFeatureVector(params: {
   marketRegime: MarketRegimeSnapshot | null;
   explorationTrade?: boolean;
   tradingViewIndicators?: TradingViewIndicatorSnapshot | null;
+  macroRegime?: MacroRegimeSnapshot | null;
+  cryptoRegime?: CryptoRegimeSnapshot | null;
 }): MlFeatureVector {
-  const { signal, price, marketRegime, tradingViewIndicators } = params;
+  const { signal, price, marketRegime, tradingViewIndicators, macroRegime, cryptoRegime } = params;
   const directionSign =
     signal.direction === "bullish" ? 1 : signal.direction === "bearish" ? -1 : 0;
   const trendBiasRaw =
@@ -99,6 +115,8 @@ export function buildFeatureVector(params: {
   const sslContinuationBias = encodeBias(tradingViewIndicators?.ssl.continuationBias);
   const sslExitBias = encodeBias(tradingViewIndicators?.ssl.exitBias);
   const tvConfluenceBias = encodeBias(tradingViewIndicators?.confluenceBias);
+  const macroFeatures = buildMacroFeatures(macroRegime);
+  const cryptoFeatures = buildCryptoFeatures(cryptoRegime);
 
   return {
     symbol: signal.symbol,
@@ -135,6 +153,52 @@ export function buildFeatureVector(params: {
     sslEntryFar: tradingViewIndicators?.ssl.entryDistance === "far" ? 1 : 0,
     tvConfluenceBias,
     tvConfluenceScore: clamp(tradingViewIndicators?.confluenceScore ?? 0, -1, 1),
+    ...macroFeatures,
+    ...cryptoFeatures,
+  };
+}
+
+function buildMacroFeatures(snapshot: MacroRegimeSnapshot | null | undefined) {
+  if (!snapshot?.available) {
+    return {
+      macroRiskScore: 0.5,
+      macroAvailable: 0,
+      macroRiskOff: 0,
+      yieldCurveSpread: 0,
+      ratesLevel: 0,
+      inflationPressure: 0,
+      unemploymentPressure: 0,
+    };
+  }
+  return {
+    macroAvailable: 1,
+    macroRiskScore: clamp(snapshot.riskScore, 0, 1),
+    macroRiskOff: snapshot.regime === "risk_off" ? 1 : 0,
+    yieldCurveSpread: clamp((snapshot.yieldCurveSpread ?? 0) / 3, -1, 1),
+    ratesLevel: clamp((snapshot.fedFundsRate ?? 0) / 8, 0, 1),
+    inflationPressure: clamp(((snapshot.cpiYoY ?? 2) - 2) / 6, 0, 1),
+    unemploymentPressure: clamp(((snapshot.unemploymentRate ?? 4) - 4) / 6, 0, 1),
+  };
+}
+
+function buildCryptoFeatures(snapshot: CryptoRegimeSnapshot | null | undefined) {
+  if (!snapshot?.available) {
+    return {
+      cryptoRiskScore: 0.5,
+      cryptoAvailable: 0,
+      cryptoRiskOff: 0,
+      btcDominance: 0.5,
+      cryptoMarketMomentum: 0,
+      cryptoLiquidity: 0,
+    };
+  }
+  return {
+    cryptoAvailable: 1,
+    cryptoRiskScore: clamp(snapshot.riskScore, 0, 1),
+    cryptoRiskOff: snapshot.regime === "risk_off" ? 1 : 0,
+    btcDominance: clamp((snapshot.bitcoinDominancePct ?? 50) / 100, 0, 1),
+    cryptoMarketMomentum: clamp((snapshot.marketCapChangePct24h ?? 0) / 10, -1, 1),
+    cryptoLiquidity: clamp((snapshot.volumeToMarketCapPct ?? 0) / 12, 0, 1),
   };
 }
 

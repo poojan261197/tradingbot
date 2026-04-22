@@ -184,7 +184,20 @@ type MlTelemetryFeatureKey =
   | "sslContinuationBias"
   | "sslExitBias"
   | "tvConfluenceBias"
-  | "tvConfluenceScore";
+  | "tvConfluenceScore"
+  | "macroAvailable"
+  | "macroRiskScore"
+  | "macroRiskOff"
+  | "yieldCurveSpread"
+  | "ratesLevel"
+  | "inflationPressure"
+  | "unemploymentPressure"
+  | "cryptoAvailable"
+  | "cryptoRiskScore"
+  | "cryptoRiskOff"
+  | "btcDominance"
+  | "cryptoMarketMomentum"
+  | "cryptoLiquidity";
 
 type MlTrainingFeatureKey =
   | "signalStrength"
@@ -211,7 +224,20 @@ type MlTrainingFeatureKey =
   | "sslEntryExtended"
   | "sslEntryFar"
   | "tvConfluenceBias"
-  | "tvConfluenceScore";
+  | "tvConfluenceScore"
+  | "macroAvailable"
+  | "macroRiskScore"
+  | "macroRiskOff"
+  | "yieldCurveSpread"
+  | "ratesLevel"
+  | "inflationPressure"
+  | "unemploymentPressure"
+  | "cryptoAvailable"
+  | "cryptoRiskScore"
+  | "cryptoRiskOff"
+  | "btcDominance"
+  | "cryptoMarketMomentum"
+  | "cryptoLiquidity";
 
 type MlTelemetryFeatureRecord = Record<MlTelemetryFeatureKey, number | null>;
 type MlTrainingFeatureRecord = Record<MlTrainingFeatureKey, number | null>;
@@ -301,6 +327,19 @@ const TELEMETRY_FEATURE_LABELS: Record<MlTelemetryFeatureKey, string> = {
   sslExitBias: "SSL exit bias",
   tvConfluenceBias: "TV confluence bias",
   tvConfluenceScore: "TV confluence score",
+  macroAvailable: "Macro data available",
+  macroRiskScore: "Macro risk score",
+  macroRiskOff: "Macro risk-off",
+  yieldCurveSpread: "Yield curve spread",
+  ratesLevel: "Rates level",
+  inflationPressure: "Inflation pressure",
+  unemploymentPressure: "Unemployment pressure",
+  cryptoAvailable: "Crypto data available",
+  cryptoRiskScore: "Crypto risk score",
+  cryptoRiskOff: "Crypto risk-off",
+  btcDominance: "BTC dominance",
+  cryptoMarketMomentum: "Crypto market momentum",
+  cryptoLiquidity: "Crypto liquidity",
 };
 
 const TRAINING_FEATURE_LABELS: Record<MlTrainingFeatureKey, string> = {
@@ -329,6 +368,19 @@ const TRAINING_FEATURE_LABELS: Record<MlTrainingFeatureKey, string> = {
   sslEntryFar: "SSL entry far",
   tvConfluenceBias: "TV confluence bias",
   tvConfluenceScore: "TV confluence score",
+  macroAvailable: "Macro data available",
+  macroRiskScore: "Macro risk score",
+  macroRiskOff: "Macro risk-off",
+  yieldCurveSpread: "Yield curve spread",
+  ratesLevel: "Rates level",
+  inflationPressure: "Inflation pressure",
+  unemploymentPressure: "Unemployment pressure",
+  cryptoAvailable: "Crypto data available",
+  cryptoRiskScore: "Crypto risk score",
+  cryptoRiskOff: "Crypto risk-off",
+  btcDominance: "BTC dominance",
+  cryptoMarketMomentum: "Crypto market momentum",
+  cryptoLiquidity: "Crypto liquidity",
 };
 
 const TELEMETRY_FEATURE_KEYS = Object.keys(TELEMETRY_FEATURE_LABELS) as MlTelemetryFeatureKey[];
@@ -1448,6 +1500,19 @@ function deriveTrainingFeatures(
     sslEntryFar: readNumericFeature(parsed, "sslEntryFar"),
     tvConfluenceBias: readNumericFeature(parsed, "tvConfluenceBias"),
     tvConfluenceScore: readNumericFeature(parsed, "tvConfluenceScore"),
+    macroAvailable: readNumericFeature(parsed, "macroAvailable"),
+    macroRiskScore: readNumericFeature(parsed, "macroRiskScore"),
+    macroRiskOff: readNumericFeature(parsed, "macroRiskOff"),
+    yieldCurveSpread: readNumericFeature(parsed, "yieldCurveSpread"),
+    ratesLevel: readNumericFeature(parsed, "ratesLevel"),
+    inflationPressure: readNumericFeature(parsed, "inflationPressure"),
+    unemploymentPressure: readNumericFeature(parsed, "unemploymentPressure"),
+    cryptoAvailable: readNumericFeature(parsed, "cryptoAvailable"),
+    cryptoRiskScore: readNumericFeature(parsed, "cryptoRiskScore"),
+    cryptoRiskOff: readNumericFeature(parsed, "cryptoRiskOff"),
+    btcDominance: readNumericFeature(parsed, "btcDominance"),
+    cryptoMarketMomentum: readNumericFeature(parsed, "cryptoMarketMomentum"),
+    cryptoLiquidity: readNumericFeature(parsed, "cryptoLiquidity"),
   };
 }
 

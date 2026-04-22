@@ -1,10 +1,12 @@
 // ============================================================
-// SENTIMENT SCORER - Claude-backed sentiment analysis with
-// keyword fallback. External consumers still use
+// SENTIMENT SCORER - finance-specific model scoring with Claude/keyword
+// fallbacks. External consumers still use
 // getSymbolSentiment/getBatchSentiment/isSentimentAligned.
 // ============================================================
 
+import { createHash } from "crypto";
 import { storage } from "../storage";
+import { getCachedJson, isCacheFresh, setCachedJson } from "../data/external-data-cache";
 import { fetchRecentNews, getSentimentTtlMs, type NewsItem } from "./news-aggregator.js";
 
 const BULLISH_WORDS = new Set([
@@ -45,7 +47,18 @@ const STRONG_MODIFIERS = new Set([
 const CACHE_TTL_MS = getSentimentTtlMs();
 const CLAUDE_CACHE_TTL_MS = 10 * 60 * 1000;
 const CLAUDE_SENTIMENT_RPM = Math.max(1, parseInt(process.env.CLAUDE_SENTIMENT_RPM ?? "30", 10));
-const ANTHROPIC_MODEL = "claude-haiku-4-5-20251001";
+const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL?.trim() || "claude-haiku-4-5-20251001";
+const SENTIMENT_PROVIDER = (process.env.SENTIMENT_PROVIDER ?? "auto").trim().toLowerCase();
+const FINBERT_MODEL_ID = process.env.FINBERT_MODEL_ID?.trim() || "ProsusAI/finbert";
+const FINBERT_TIMEOUT_MS = clampInt(process.env.FINBERT_TIMEOUT_MS, 2_500, 500, 30_000);
+const FINBERT_MAX_ARTICLES = clampInt(process.env.FINBERT_MAX_ARTICLES, 8, 1, 20);
+const FINBERT_CACHE_TTL_MS = clampInt(process.env.FINBERT_CACHE_TTL_MINUTES, 10, 1, 24 * 60) * 60_000;
+const HF_INFERENCE_BASE_URL =
+  process.env.HUGGINGFACE_INFERENCE_BASE_URL?.trim() ||
+  "https://router.huggingface.co/hf-inference/models";
+const HF_API_KEY = process.env.HUGGINGFACE_API_KEY?.trim() || process.env.HF_TOKEN?.trim() || "";
+
+type SentimentModelUsed = "claude" | "keyword" | "finbert" | "ensemble";
 
 export interface SentimentResult {
   symbol: string;
@@ -58,7 +71,7 @@ export interface SentimentResult {
   reasoning: string;
   catalysts: string[];
   timeHorizon: "intraday" | "swing" | "unclear";
-  modelUsed: "claude" | "keyword";
+  modelUsed: SentimentModelUsed;
   fallbackReason?: string;
 }
 
@@ -70,6 +83,11 @@ const sentimentCache = new Map<
 const claudeScoreCache = new Map<
   string,
   { articleCount: number; result: SentimentResult; timestamp: number }
+>();
+
+const finbertScoreCache = new Map<
+  string,
+  { digest: string; result: SentimentResult; timestamp: number }
 >();
 
 const claudeRequestTimestamps: number[] = [];
@@ -131,6 +149,29 @@ function resolveDirection(score: number): "bullish" | "bearish" | "neutral" {
   if (score > 0.15) return "bullish";
   if (score < -0.15) return "bearish";
   return "neutral";
+}
+
+function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const parsed = parseInt(raw ?? "", 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+function getValidatedProvider(): "auto" | "finbert" | "claude" | "keyword" {
+  return SENTIMENT_PROVIDER === "finbert" ||
+    SENTIMENT_PROVIDER === "claude" ||
+    SENTIMENT_PROVIDER === "keyword"
+    ? SENTIMENT_PROVIDER
+    : "auto";
+}
+
+function getSentimentCacheNamespace(): string {
+  return [
+    getValidatedProvider(),
+    HF_API_KEY ? "hf" : "no-hf",
+    process.env.ANTHROPIC_API_KEY?.trim() ? "claude" : "no-claude",
+    FINBERT_MODEL_ID,
+  ].join(":");
 }
 
 function buildKeywordSentiment(
@@ -210,6 +251,27 @@ function parseClaudeJson(text: string): any {
   }
 }
 
+async function readProviderErrorType(response: Response): Promise<string> {
+  try {
+    const payload = await response.json();
+    const rawType =
+      typeof payload?.error === "string"
+        ? payload.error
+        : typeof payload?.error?.type === "string"
+          ? payload.error.type
+          : typeof payload?.message === "string"
+            ? payload.message
+            : "error";
+    return rawType
+      .toLowerCase()
+      .replace(/[^a-z0-9_ -]/g, "")
+      .replace(/\s+/g, "_")
+      .slice(0, 80) || "error";
+  } catch {
+    return "error";
+  }
+}
+
 async function persistSentiment(result: SentimentResult, userId: number): Promise<void> {
   try {
     await storage.saveSentiment({
@@ -227,6 +289,172 @@ async function persistSentiment(result: SentimentResult, userId: number): Promis
     }, userId);
   } catch (error) {
     console.warn(`[SENTIMENT] Failed to persist sentiment for ${result.symbol}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function buildArticleText(article: NewsItem): string {
+  const summary = article.summary?.trim() ? ` ${article.summary.trim()}` : "";
+  return `${article.headline.trim()}.${summary}`.slice(0, 1_000);
+}
+
+function buildArticleDigest(articles: NewsItem[]): string {
+  const input = articles
+    .slice(0, FINBERT_MAX_ARTICLES)
+    .map((article) => `${article.datetime ?? 0}|${article.headline}|${article.summary ?? ""}`)
+    .join("\n");
+  return createHash("sha256").update(input).digest("hex");
+}
+
+function buildFinbertCacheSubject(symbol: string, digest: string): string {
+  const modelHash = createHash("sha1").update(FINBERT_MODEL_ID).digest("hex").slice(0, 12);
+  return `${symbol}:${modelHash}:${digest}`;
+}
+
+function parseFinbertScores(raw: any): Array<Array<{ label: string; score: number }>> {
+  if (raw?.error) {
+    throw new Error(String(raw.error));
+  }
+  if (!Array.isArray(raw)) {
+    throw new Error("invalid_finbert_response");
+  }
+  const nested = Array.isArray(raw[0]) ? raw : [raw];
+  return nested.map((row) => {
+    if (!Array.isArray(row)) return [];
+    return row
+      .map((item) => ({
+        label: String(item?.label ?? "").toLowerCase(),
+        score: Number(item?.score ?? 0),
+      }))
+      .filter((item) => item.label && Number.isFinite(item.score));
+  });
+}
+
+function scoreFinbertRows(rows: Array<Array<{ label: string; score: number }>>, articles: NewsItem[]) {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  let weightedScoreSum = 0;
+  let confidenceSum = 0;
+  let totalWeight = 0;
+  const catalysts: string[] = [];
+
+  rows.forEach((row, index) => {
+    const article = articles[index];
+    const positive = row.find((item) => item.label.includes("positive"))?.score ?? 0;
+    const negative = row.find((item) => item.label.includes("negative"))?.score ?? 0;
+    const articleScore = clamp(positive - negative, -1, 1);
+    const articleAgeSeconds = Math.max(0, nowSeconds - (article?.datetime || nowSeconds));
+    const timeWeight = Math.max(0.35, 1 - articleAgeSeconds / (3 * 24 * 60 * 60));
+    weightedScoreSum += articleScore * timeWeight;
+    confidenceSum += Math.abs(articleScore) * timeWeight;
+    totalWeight += timeWeight;
+    if (article && Math.abs(articleScore) >= 0.25 && catalysts.length < 4) {
+      catalysts.push(article.headline.slice(0, 100));
+    }
+  });
+
+  const score = totalWeight > 0 ? weightedScoreSum / totalWeight : 0;
+  const evidenceBoost = Math.min(1, rows.length / Math.max(1, Math.min(FINBERT_MAX_ARTICLES, 6)));
+  const confidence = clamp((totalWeight > 0 ? confidenceSum / totalWeight : 0) * evidenceBoost, 0, 1);
+  return {
+    score: roundScore(score),
+    confidence: roundScore(confidence),
+    catalysts,
+  };
+}
+
+async function scoreWithFinbert(
+  symbol: string,
+  articles: NewsItem[],
+  userId: number,
+): Promise<SentimentResult> {
+  if (!HF_API_KEY) {
+    throw new Error("no_huggingface_api_key");
+  }
+  if (articles.length === 0) {
+    throw new Error("no_articles");
+  }
+
+  const selectedArticles = articles.slice(0, FINBERT_MAX_ARTICLES);
+  const digest = buildArticleDigest(selectedArticles);
+  const memoryCacheKey = `${userId}:${FINBERT_MODEL_ID}:${symbol}`;
+  const now = Date.now();
+  const cached = finbertScoreCache.get(memoryCacheKey);
+  if (cached && cached.digest === digest && now - cached.timestamp < FINBERT_CACHE_TTL_MS) {
+    return {
+      ...cached.result,
+      scoredAt: new Date().toISOString(),
+      lastUpdated: new Date().toISOString(),
+    };
+  }
+
+  const cacheSubject = buildFinbertCacheSubject(symbol, digest);
+  const persisted = await getCachedJson<SentimentResult>({
+    userId,
+    kind: "sentiment",
+    provider: "finbert",
+    subjectKey: cacheSubject,
+  });
+  if (persisted && isCacheFresh(persisted.expiresAt)) {
+    const scoredAt = new Date().toISOString();
+    const result = {
+      ...persisted.data,
+      scoredAt,
+      lastUpdated: scoredAt,
+    };
+    finbertScoreCache.set(memoryCacheKey, { digest, result, timestamp: now });
+    return result;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FINBERT_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${HF_INFERENCE_BASE_URL}/${FINBERT_MODEL_ID}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${HF_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        inputs: selectedArticles.map(buildArticleText),
+        options: { wait_for_model: false },
+      }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`huggingface_${response.status}_${await readProviderErrorType(response)}`);
+    }
+
+    const rows = parseFinbertScores(await response.json());
+    const scored = scoreFinbertRows(rows, selectedArticles);
+    const scoredAt = new Date().toISOString();
+    const result: SentimentResult = {
+      symbol,
+      score: scored.score,
+      confidence: scored.confidence,
+      articleCount: articles.length,
+      scoredAt,
+      lastUpdated: scoredAt,
+      direction: resolveDirection(scored.score),
+      reasoning: `FinBERT scored ${selectedArticles.length} recent finance article${selectedArticles.length === 1 ? "" : "s"} for ${symbol}.`,
+      catalysts: scored.catalysts,
+      timeHorizon: selectedArticles.some((article) => Date.now() / 1000 - (article.datetime || 0) < 6 * 60 * 60)
+        ? "intraday"
+        : "swing",
+      modelUsed: "finbert",
+    };
+
+    finbertScoreCache.set(memoryCacheKey, { digest, result, timestamp: now });
+    await setCachedJson({
+      userId,
+      kind: "sentiment",
+      provider: "finbert",
+      subjectKey: cacheSubject,
+      payload: result,
+      ttlMs: FINBERT_CACHE_TTL_MS,
+      sourceVersion: FINBERT_MODEL_ID,
+    });
+    return result;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -331,14 +559,43 @@ export async function scoreSentiment(
   articles: NewsItem[],
   userId = 1,
 ): Promise<SentimentResult> {
+  const provider = getValidatedProvider();
+  let upstreamFallbackReason: string | undefined;
+  if (provider === "keyword") {
+    const keyword = buildKeywordSentiment(symbol, articles, "provider_keyword");
+    await persistSentiment(keyword, userId);
+    return keyword;
+  }
+
+  if (provider === "finbert" || (provider === "auto" && HF_API_KEY)) {
+    try {
+      const result = await scoreWithFinbert(symbol, articles, userId);
+      await persistSentiment(result, userId);
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[SENTIMENT] FinBERT scoring failed for ${symbol}, falling back: ${message}`);
+      upstreamFallbackReason = `finbert_failed:${message}`;
+      if (provider === "finbert" || !process.env.ANTHROPIC_API_KEY?.trim()) {
+        const keyword = buildKeywordSentiment(symbol, articles, message);
+        await persistSentiment(keyword, userId);
+        return keyword;
+      }
+    }
+  }
+
   if (!process.env.ANTHROPIC_API_KEY?.trim()) {
-    const keyword = buildKeywordSentiment(symbol, articles, "no_api_key");
+    const keyword = buildKeywordSentiment(symbol, articles, "no_sentiment_model_api_key");
     await persistSentiment(keyword, userId);
     return keyword;
   }
 
   try {
     const result = await scoreWithClaude(symbol, articles);
+    if (upstreamFallbackReason) {
+      result.fallbackReason = upstreamFallbackReason;
+      result.reasoning = `${result.reasoning} Fallback note: ${upstreamFallbackReason}.`;
+    }
     await persistSentiment(result, userId);
     return result;
   } catch (error) {
@@ -350,11 +607,15 @@ export async function scoreSentiment(
   }
 }
 
-export async function getSymbolSentiment(symbol: string, userId = 1): Promise<SentimentResult> {
-  const cacheKey = `${userId}:${symbol}`;
+export async function getSymbolSentiment(
+  symbol: string,
+  userId = 1,
+  options: { forceRefresh?: boolean } = {},
+): Promise<SentimentResult> {
+  const cacheKey = `${userId}:${getSentimentCacheNamespace()}:${symbol}`;
   const now = Date.now();
   const cached = sentimentCache.get(cacheKey);
-  if (cached && now - cached.timestamp < CACHE_TTL_MS) {
+  if (!options.forceRefresh && cached && now - cached.timestamp < CACHE_TTL_MS) {
     return cached.result;
   }
 

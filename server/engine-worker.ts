@@ -3,6 +3,8 @@ import "./file-logger";
 import { initStorage, storage } from "./storage";
 import { buildDashboardMlPayload } from "./dashboard-ml-summary";
 import type { EngineRuntimeSnapshot } from "./trading-engine";
+import { getCanadaConfig } from "./canada/canada-config";
+import { runCanadaPaperCycle } from "./canada/canada-paper-trading";
 import {
   applyUserTuningSettingsToEnv,
   ensureTuningKeysExist,
@@ -46,6 +48,7 @@ async function publishSnapshot(): Promise<void> {
 let snapshotTimer: ReturnType<typeof setInterval> | null = null;
 let signalHealthCacheTimer: ReturnType<typeof setInterval> | null = null;
 let mlSummaryCacheTimer: ReturnType<typeof setInterval> | null = null;
+let canadaPaperTimer: ReturnType<typeof setInterval> | null = null;
 let shuttingDown = false;
 let tradingEngine: Awaited<typeof import("./trading-engine")> | null = null;
 
@@ -80,6 +83,23 @@ function startDashboardCacheRefreshers(): void {
   }, 60_000);
 }
 
+function startCanadaPaperRefresher(): void {
+  const config = getCanadaConfig();
+  if (!config.signalsEnabled) return;
+
+  const run = (source: string) => {
+    void runCanadaPaperCycle(userId, { source }).catch((error) => {
+      console.warn(`[CANADA] Paper cycle failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  };
+
+  run("engine-startup");
+  canadaPaperTimer = setInterval(
+    () => run("engine-scheduled"),
+    Math.max(5, config.refreshMinutes) * 60_000,
+  );
+}
+
 async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -94,6 +114,10 @@ async function shutdown(): Promise<void> {
   if (mlSummaryCacheTimer) {
     clearInterval(mlSummaryCacheTimer);
     mlSummaryCacheTimer = null;
+  }
+  if (canadaPaperTimer) {
+    clearInterval(canadaPaperTimer);
+    canadaPaperTimer = null;
   }
   try {
     tradingEngine?.stopTradingEngine();
@@ -112,6 +136,7 @@ async function main(): Promise<void> {
   send({ type: "started", userId });
   await publishSnapshot();
   startDashboardCacheRefreshers();
+  startCanadaPaperRefresher();
   snapshotTimer = setInterval(() => {
     void publishSnapshot();
   }, 10_000);

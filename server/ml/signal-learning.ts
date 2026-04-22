@@ -203,7 +203,20 @@ type OpportunityFeatureKey =
   | "sslEntryExtended"
   | "sslEntryFar"
   | "tvConfluenceBias"
-  | "tvConfluenceScore";
+  | "tvConfluenceScore"
+  | "macroAvailable"
+  | "macroRiskScore"
+  | "macroRiskOff"
+  | "yieldCurveSpread"
+  | "ratesLevel"
+  | "inflationPressure"
+  | "unemploymentPressure"
+  | "cryptoAvailable"
+  | "cryptoRiskScore"
+  | "cryptoRiskOff"
+  | "btcDominance"
+  | "cryptoMarketMomentum"
+  | "cryptoLiquidity";
 
 type OpportunityFeatureRecord = Record<OpportunityFeatureKey, number | null>;
 
@@ -287,6 +300,19 @@ const FEATURE_KEYS: OpportunityFeatureKey[] = [
   "sslEntryFar",
   "tvConfluenceBias",
   "tvConfluenceScore",
+  "macroAvailable",
+  "macroRiskScore",
+  "macroRiskOff",
+  "yieldCurveSpread",
+  "ratesLevel",
+  "inflationPressure",
+  "unemploymentPressure",
+  "cryptoAvailable",
+  "cryptoRiskScore",
+  "cryptoRiskOff",
+  "btcDominance",
+  "cryptoMarketMomentum",
+  "cryptoLiquidity",
 ];
 
 function normalizeSignalLabelHorizon(minutes: number): SignalOutcomeLabel["horizon"] {
@@ -960,6 +986,19 @@ function buildFallbackFeatureSnapshot(signal: Signal): OpportunityFeatureRecord 
     sslEntryFar: 0,
     tvConfluenceBias: 0,
     tvConfluenceScore: 0,
+    macroAvailable: 0,
+    macroRiskScore: 0.5,
+    macroRiskOff: 0,
+    yieldCurveSpread: 0,
+    ratesLevel: 0,
+    inflationPressure: 0,
+    unemploymentPressure: 0,
+    cryptoAvailable: 0,
+    cryptoRiskScore: 0.5,
+    cryptoRiskOff: 0,
+    btcDominance: 0.5,
+    cryptoMarketMomentum: 0,
+    cryptoLiquidity: 0,
   };
 }
 

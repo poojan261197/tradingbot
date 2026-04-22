@@ -75,7 +75,12 @@ Copy `.env.example` to `.env` and adjust as needed.
 |----------|---------|
 | `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` | Legacy/global Alpaca credentials fallback |
 | `FINNHUB_API_KEY` | Finnhub news API key for real sentiment ingestion |
-| `ANTHROPIC_API_KEY` | Optional Claude API key for upgraded sentiment scoring |
+| `HUGGINGFACE_API_KEY` | Optional FinBERT sentiment provider key |
+| `ANTHROPIC_API_KEY` | Optional Claude sentiment fallback key |
+| `FRED_API_KEY` | Optional macro regime sidecar input |
+| `COINGECKO_API_KEY` | Optional CoinGecko demo key for crypto regime sidecar input |
+| `ALPHA_VANTAGE_API_KEY` | Optional free key for Canadian TSX/TSXV daily bars |
+| `FMP_API_KEY` | Optional free FMP key for Canadian daily bars if using `CANADA_MARKET_DATA_PROVIDER=fmp` |
 | `SQLITE_PATH` | Optional SQLite file path, defaults to `data/trading-agent.db` |
 | `STORAGE=memory` | Optional in-memory mode, no persistence |
 | `PORT` | HTTP port, default `5000` |
@@ -145,7 +150,11 @@ Recent signal-quality and observability additions:
   worker reconnects and the next polling cycle lands; `/api/signals/health` and the
   latest signal timestamp are the best source of truth during that gap
 - daily reports now flag sessions where reconciliation divergence may make P&L less reliable
-- sentiment scoring now prefers Claude with a silent keyword fallback
+- sentiment scoring now supports a provider stack: FinBERT through Hugging Face,
+  optional Claude fallback, and keyword fallback when no model key is configured
+- external market-intelligence snapshots now cache FRED macro regime and CoinGecko
+  crypto regime data in SQLite; those features are attached to live ML feature vectors
+  as advisory inputs rather than direct trade triggers
 - earnings-risk blocking and relative-strength filtering are now part of the live pre-trade flow
 - signal replay analytics can now label historical signals and train a separate opportunity model
 - the opportunity model is shadow-scored on live signals, but it does not control entries yet
@@ -184,6 +193,42 @@ Legacy names still supported:
 |----------|---------|
 | `WATCHLIST_STOCKS` | Legacy stock watchlist |
 | `WATCHLIST_CRYPTO` | Legacy crypto watchlist |
+
+The default stock universe now includes a Canada-focused sleeve using Alpaca-supported US-listed Canadian shares, ADRs, and ETFs such as `EWC`, `RY`, `TD`, `SHOP`, `ENB`, `CNQ`, `CNI`, `CP`, `NTR`, `AEM`, `BCE`, `GIB`, `CLS`, and `DOOO`. Native TSX symbols like `HPS.A` are not included in the executable universe because Alpaca market data and trading are centered on US stocks/ETFs/ADRs; add those only after wiring a separate TSX data/broker path.
+
+### Canadian TSX/TSXV paper lane
+
+Native Canadian symbols are supported through a separate paper-only lane. This lane fetches TSX/TSXV daily bars from a free data provider, generates Canadian signals, and tracks a CAD paper ledger in `canada_paper_trades`. It never submits Alpaca orders.
+
+Use this lane for:
+- collecting Canadian signal/training data
+- monitoring TSX names such as `HPS.A`
+- validating daily/swing logic before any real Canadian broker integration
+
+Key variables:
+
+| Variable | Purpose |
+|----------|---------|
+| `CANADA_SIGNALS_ENABLED` | Enables scheduled Canadian data scans and signal writes |
+| `CANADA_PAPER_TRADING_ENABLED` | Allows the Canadian lane to open/close internal CAD paper trades |
+| `CANADA_MARKET_DATA_PROVIDER` | `alpha_vantage` or `fmp` |
+| `CANADA_WATCHLIST` | Comma-separated TSX/TSXV symbols, e.g. `HPS.A,SHOP,RY,TD` |
+| `CANADA_MAX_SYMBOLS_PER_RUN` | Caps provider calls per scan to protect free tiers |
+| `CANADA_PROVIDER_DELAY_MS` | Delay between provider calls; keep this conservative on free keys |
+| `CANADA_PAPER_CASH_CAD` | Starting CAD paper cash |
+| `CANADA_MIN_SIGNAL_STRENGTH` | Minimum Canadian signal strength before a paper entry is allowed |
+
+Free credential steps:
+
+1. Alpha Vantage: go to `https://www.alphavantage.co/support/#api-key`, request a free key, then set `ALPHA_VANTAGE_API_KEY`.
+2. FMP alternative: create a free account at `https://site.financialmodelingprep.com/developer/docs`, copy the API key, set `FMP_API_KEY`, and set `CANADA_MARKET_DATA_PROVIDER=fmp`.
+3. Restart the app after changing `.env`.
+4. Open the dashboard Market tab and use `Run Canada scan` to force the first fetch.
+
+Provider notes:
+- Alpha Vantage documents Toronto symbols with `.TRT` and TSX Venture with `.TRV`, for example `SHOP.TRT`.
+- The app maps `HPS.A` to `HPS-A.TRT` for Alpha Vantage and `HPS-A.TO` for FMP. Use `CANADA_SYMBOL_OVERRIDES` if a provider expects a different code.
+- Free tiers are slow enough that this should be treated as delayed daily/swing data, not high-frequency intraday execution data.
 
 Options routing:
 
@@ -366,6 +411,9 @@ trading-agent/
 | GET | `/api/trades` | Bot trades |
 | GET | `/api/signals` | Signal log for a Toronto calendar day |
 | GET | `/api/signals/health` | Aggregate signal flow, blocker, and recency metrics |
+| GET | `/api/market-intelligence` | Cached macro and crypto regime sidecar snapshot |
+| GET | `/api/canada/summary` | Canadian paper-lane CAD ledger, cached market rows, and recent Canada signals |
+| POST | `/api/canada/run` | Manually run a Canadian data/signal/paper-trading scan |
 | GET | `/api/sentiment` | Batch sentiment snapshot |
 | GET | `/api/sentiment/:symbol` | Sentiment history for one symbol |
 | GET | `/api/ml/signal-label-stats` | Clear-vs-neutral signal label distribution and recommendation |

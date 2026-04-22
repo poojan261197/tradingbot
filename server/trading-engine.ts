@@ -47,6 +47,10 @@ import { getSymbolSentiment, isSentimentAligned } from "./sentiment/sentiment-sc
 import { isNewsApiConfigured } from "./sentiment/news-aggregator";
 import { isEarningsRisk } from "./sentiment/earnings-guard";
 import { getRSRankings, type RelativeStrengthRanking } from "./market/relative-strength";
+import {
+  getMarketIntelligenceSnapshot,
+  type MarketIntelligenceSnapshot,
+} from "./data/market-intelligence";
 
 function parseEnvCommaList(key: string, fallback: string[]): string[] {
   const raw = process.env[key];
@@ -413,6 +417,7 @@ let cachedMarketRegimes: Record<string, MarketRegimeSnapshot> = {};
 let cachedTradingViewIndicators: Record<string, TradingViewIndicatorSnapshot> = {};
 let lastTradingViewIndicatorRefreshAt = 0;
 let persistedPrimaryRegimeFallback: MarketRegimeSnapshot | null = null;
+let latestMarketIntelligence: MarketIntelligenceSnapshot | null = null;
 const lastRegimeDebugAtBySymbol = new Map<string, number>();
 
 // Marks (premium per share) for open option legs — refreshed each engine tick
@@ -798,18 +803,27 @@ async function fetchAndCachePrices(): Promise<void> {
   const needStockRest = !stockWsOk || !stocksHavePrices;
   const needCryptoRest = !cryptoWsOk || !cryptosHavePrices;
   const now = Date.now();
+  let refreshStockRest = needStockRest;
+  let refreshCryptoRest = needCryptoRest;
 
   if (!needStockRest && !needCryptoRest) {
     if (now - lastPriceFetch < REST_BACKOFF_WHEN_WS_MS) return;
-    lastPriceFetch = now;
+    // Symbols beyond the Alpaca websocket cap still need periodic snapshots;
+    // otherwise expanded watchlists can appear live while tail symbols go stale.
+    refreshStockRest = WATCHLIST_STOCKS.length > ALPACA_STOCK_STREAM_SYMBOLS.length;
+    refreshCryptoRest = false;
+    if (!refreshStockRest) {
+      lastPriceFetch = now;
+      return;
+    }
+  } else if (now - lastPriceFetch < PRICE_CACHE_TTL) {
     return;
   }
 
-  if (now - lastPriceFetch < PRICE_CACHE_TTL) return;
   lastPriceFetch = now;
 
   try {
-    if (needStockRest) {
+    if (refreshStockRest) {
       const stockSnaps = await alpaca.getStockSnapshots(WATCHLIST_STOCKS, currentEngineUserId());
       for (const [sym, snap] of Object.entries(stockSnaps)) {
         const price = snap.latestTrade?.p || snap.dailyBar?.c || 0;
@@ -854,7 +868,7 @@ async function fetchAndCachePrices(): Promise<void> {
       }
     }
 
-    if (needCryptoRest) {
+    if (refreshCryptoRest) {
       const cryptoSnaps = await alpaca.getCryptoSnapshots(CRYPTO_SYMBOLS, currentEngineUserId());
       for (const [sym, snap] of Object.entries(cryptoSnaps)) {
         const price = snap.latestTrade?.p || snap.dailyBar?.c || 0;
@@ -1235,10 +1249,7 @@ function wouldRouteSignalToListedOptionsWithoutMasterLock(signal: StrategySignal
 }
 
 function shouldApplyOptionsMasterLock(signal: StrategySignal): boolean {
-  return (
-    !OPTIONS_MASTER_ENABLED &&
-    (signal.strategy === "options" || wouldRouteSignalToListedOptionsWithoutMasterLock(signal))
-  );
+  return !OPTIONS_MASTER_ENABLED && signal.strategy === "options";
 }
 
 async function importRecoveredBrokerPosition(
@@ -1843,8 +1854,13 @@ async function updateStrategyWeights(strategy: string, reward: number) {
 // TRADE EXECUTION (Real Alpaca Orders)
 // ============================================================
 
-async function executeTrade(signal: StrategySignal, priceData: PriceData) {
-  if (signal.direction === "neutral" || signal.strength < 0.3) return null;
+async function executeTrade(
+  signal: StrategySignal,
+  priceData: PriceData,
+  params: { minEffectiveConfidenceOverride?: number; minSignalStrengthOverride?: number } = {},
+) {
+  const minSignalStrength = params.minSignalStrengthOverride ?? TRADE_MIN_SIGNAL_STRENGTH;
+  if (signal.direction === "neutral" || signal.strength < minSignalStrength) return null;
 
   const marketRegime = getSymbolMarketRegime(signal.symbol);
   maybeLogRegimeDebug(signal.symbol, marketRegime);
@@ -1975,7 +1991,22 @@ async function executeTrade(signal: StrategySignal, priceData: PriceData) {
     marketRegime,
   );
   const effectiveConfidence = signal.strength * strategyWeight;
-  if (effectiveConfidence < TRADE_MIN_EFFECTIVE_CONFIDENCE) return null;
+  const minEffectiveConfidence =
+    params.minEffectiveConfidenceOverride ?? TRADE_MIN_EFFECTIVE_CONFIDENCE;
+  if (effectiveConfidence < minEffectiveConfidence) {
+    await storage.createSignal({
+      symbol: signal.symbol,
+      strategy: signal.strategy,
+      ...buildSignalPersistenceMetadata(signal),
+      reason: appendRegimeContext(
+        `EXECUTION BLOCKED: Effective confidence ${(effectiveConfidence * 100).toFixed(1)}% below ${(minEffectiveConfidence * 100).toFixed(1)}% execution gate. ${signal.reason}`,
+        marketRegime,
+      ),
+      ...buildSignalSnapshotFields(signal, "execution_blocked"),
+      timestamp: new Date().toISOString(),
+    }, currentEngineUserId());
+    return null;
+  }
 
   const openTrades = await storage.getOpenTrades(currentEngineUserId());
   const duplicateOpenTrade = openTrades.find(
@@ -3624,8 +3655,28 @@ let tradingInterval: ReturnType<typeof setInterval> | null = null;
 let pendingCloseInterval: ReturnType<typeof setInterval> | null = null;
 let lastSignalOutcomeRefreshAt = 0;
 let lastRegimeRefreshAt = 0;
+let lastMarketIntelligenceRefreshAt = 0;
 let lastMemoryCheckAt = 0;
 let lastSignalPruneDay: string | null = null;
+
+async function refreshMarketIntelligenceIfDue(force = false): Promise<void> {
+  const now = Date.now();
+  const intervalMs = cachedMarketClock?.is_open ? 15 * 60_000 : 60 * 60_000;
+  if (!force && latestMarketIntelligence && now - lastMarketIntelligenceRefreshAt < intervalMs) return;
+  try {
+    latestMarketIntelligence = await getMarketIntelligenceSnapshot(currentEngineUserId(), {
+      forceRefresh: force,
+    });
+    lastMarketIntelligenceRefreshAt = now;
+    console.log(
+      `[MARKET INTEL] Macro=${latestMarketIntelligence.macro.summary}; Crypto=${latestMarketIntelligence.crypto.summary}`,
+    );
+  } catch (error) {
+    console.warn(
+      `[MARKET INTEL] Refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
 
 function maybeLogMemoryUsage(): void {
   const now = Date.now();
@@ -3641,6 +3692,10 @@ function maybeLogMemoryUsage(): void {
 }
 
 async function pruneOldSignalsWithCheckpoint(reason: "startup" | "eod"): Promise<void> {
+  const expiredExternalRows = await storage.pruneExpiredExternalDataCache(new Date().toISOString());
+  if (expiredExternalRows > 0) {
+    console.log(`[PRUNE] Deleted ${expiredExternalRows} expired external-data cache rows`);
+  }
   if (!SIGNAL_RETENTION_ENABLED) return;
   console.log(`[PRUNE] Running ${reason} signal prune...`);
   const deleted = await storage.pruneOldSignals(currentEngineUserId(), SIGNAL_RETENTION_DAYS);
@@ -3704,6 +3759,7 @@ export async function startTradingEngine(userId = 1) {
   }
   await refreshTradingViewIndicatorSnapshots(true);
   await fetchAndCachePrices();
+  await refreshMarketIntelligenceIfDue(true);
   await syncAlpacaState();
   await syncPositionsFromBrokerSafely({ verboseSummary: true });
   await checkPendingCloseOrders().catch((error) => {
@@ -3744,6 +3800,7 @@ export async function startTradingEngine(userId = 1) {
       await fetchAndCachePrices();
       await refreshTradingViewIndicatorSnapshots();
       await refreshOpenOptionMarks();
+      await refreshMarketIntelligenceIfDue();
       await syncAlpacaState();
       await syncPositionsFromBrokerSafely({ verboseSummary: false });
       maybeLogMemoryUsage();
@@ -3993,6 +4050,8 @@ export async function startTradingEngine(userId = 1) {
             price: priceData,
             marketRegime,
             tradingViewIndicators,
+            macroRegime: latestMarketIntelligence?.macro ?? null,
+            cryptoRegime: latestMarketIntelligence?.crypto ?? null,
           });
           const heuristicPrediction = predictSignalProbability(mlFeatures);
           const logisticPrediction = latestMlModel
@@ -4196,7 +4255,10 @@ export async function startTradingEngine(userId = 1) {
         ) {
           const entryProbability = dailyTradeTargetState?.entryProbability ?? TRADE_ENTRY_PROBABILITY;
           if (Math.random() < entryProbability) {
-            const created = await executeTrade(bestSignal, priceData);
+            const created = await executeTrade(bestSignal, priceData, {
+              minEffectiveConfidenceOverride: dailyTradeTargetState?.minEffectiveConfidence,
+              minSignalStrengthOverride: TRADE_MIN_SIGNAL_STRENGTH,
+            });
             if (created) {
               openBotCount += 1;
               if (
@@ -4244,6 +4306,7 @@ export interface EngineRuntimeSnapshot {
   updatedAt: string;
   marketData: { stocks: PriceData[]; crypto: PriceData[] };
   primaryMarketRegime: MarketRegimeSnapshot | null;
+  marketIntelligence: MarketIntelligenceSnapshot | null;
   watchlistConfig: ReturnType<typeof getWatchlistConfig>;
   historicalPriceSeries: Record<string, number[]>;
   dynamicExitSnapshots: Record<string, DynamicExitThresholds | null>;
@@ -4351,6 +4414,7 @@ export async function getEngineRuntimeSnapshot(): Promise<EngineRuntimeSnapshot>
     updatedAt: new Date().toISOString(),
     marketData: getMarketData(),
     primaryMarketRegime: getPrimaryMarketRegime(),
+    marketIntelligence: latestMarketIntelligence,
     watchlistConfig: getWatchlistConfig(),
     historicalPriceSeries,
     dynamicExitSnapshots,

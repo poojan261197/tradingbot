@@ -61,6 +61,7 @@ server/
   auth/auth.ts             Password hashing, session cookie, requireAuth
   tuning-config.ts         Per-user tuning schema/defaults/validation
   default-watchlists.ts    Shared default stock/crypto universes
+  canada/                  TSX/TSXV daily data, Canadian signals, CAD paper ledger
   ml/model-training.ts     ML training and feature backfill
 client/src/
   App.tsx                  Auth gate + route shell
@@ -73,6 +74,36 @@ shared/
   indicators/tradingview-hybrid.ts
                            Native QQE MOD + SSL Hybrid calculations shared by server/UI
 ```
+
+### Default Trading Universe
+- `server/default-watchlists.ts` contains the shared default symbols used when a user has no saved Admin tuning watchlist
+- the stock defaults include a Canada-focused sleeve of Alpaca-supported US-listed Canadian names/ADRs/ETFs
+- examples: `EWC`, `RY`, `TD`, `BNS`, `BMO`, `SHOP`, `ENB`, `TRP`, `CNQ`, `SU`, `CNI`, `CP`, `WCN`, `NTR`, `TECK`, `AEM`, `FNV`, `BCE`, `GIB`, `CLS`, `DOOO`
+- native TSX symbols such as `HPS.A` are intentionally not in the executable Alpaca universe because Alpaca equity data/trading is US stocks/ETFs/ADRs
+- native TSX/TSXV symbols now live in the separate Canada paper lane, not in Alpaca execution
+- the Canada paper lane writes `assetType=ca_stock` signals and tracks CAD paper trades in `canada_paper_trades`
+
+### Canada Paper Lane
+- files:
+  - `server/canada/canada-config.ts`
+  - `server/canada/canada-market-data.ts`
+  - `server/canada/canada-indicators.ts`
+  - `server/canada/canada-paper-trading.ts`
+- routes:
+  - `GET /api/canada/summary`
+  - `POST /api/canada/run`
+- table:
+  - `canada_paper_trades`
+- this lane is intentionally paper-only and must not route through Alpaca
+- it fetches daily TSX/TSXV bars from either Alpha Vantage or FMP using free API keys
+- it mirrors Canada candidates into the normal `signals` table with `assetType=ca_stock`
+- Canadian P&L is CAD-only and must not be mixed into Alpaca USD account/circuit-breaker math
+- default provider mapping:
+  - Alpha Vantage TSX: `SHOP` -> `SHOP.TRT`
+  - Alpha Vantage TSXV: `TSXV:XYZ` -> `XYZ.TRV`
+  - FMP TSX: `SHOP` -> `SHOP.TO`
+  - class shares replace dot with dash, e.g. `HPS.A` -> `HPS-A.TRT`
+- if a provider uses a different code, use `CANADA_SYMBOL_OVERRIDES`
 
 ## Development Patterns
 
@@ -511,6 +542,247 @@ Notes:
 - `npm run db:push` showing `No changes detected` is normal when the schema and
   target SQLite file already match
 - production login cookies require HTTPS because auth cookies are marked `Secure`
+
+### Oracle CloudShell Status - Paused Overnight
+- Oracle region in use: `ca-toronto-1` / Canada Southeast (Toronto)
+- root compartment / tenancy OCID discovered from Cloud Shell:
+  `ocid1.tenancy.oc1..aaaaaaaa3l6bay5myltc7qmnutkvlgcobdqrbbeocgsoell7vh7v3hobxmaa`
+- availability domain:
+  `jMeD:CA-TORONTO-1-AD-1`
+- Cloud Shell auth uses instance-principal / OBO user; `~/.oci/config` does not
+  exist, so scripts should use `$OCI_TENANCY`
+- VCN/network resources were successfully created from Cloud Shell:
+  - VCN display name: `trading-bot-vcn`
+  - VCN OCID: `ocid1.vcn.oc1.ca-toronto-1.amaaaaaacp7ujsaakpjjkdcdtqnbbulcm6ap36h5xfrwk5lmut6sggwjkl5a`
+  - public subnet display name: `trading-bot-public-subnet`
+  - subnet OCID: `ocid1.subnet.oc1.ca-toronto-1.aaaaaaaa7ml2ktjq24aifh6ni7m3uxdhz4nlqv7hsq5tyl5foujh5et3mewq`
+  - internet gateway, route table, and security list for ports `22`, `80`, `443`
+    were also created
+- Cloud Shell is in FIPS mode, so Ed25519 keys fail with:
+  `ED25519 keys are not allowed in FIPS mode`
+- RSA key was generated successfully:
+  - private key: `~/.ssh/trading-bot-oracle`
+  - public key: `~/.ssh/trading-bot-oracle.pub`
+- attempted A1 launches:
+  - `VM.Standard.A1.Flex`, `1 OCPU`, `6 GB RAM`: failed with
+    `Out of host capacity`
+  - `VM.Standard.A1.Flex`, `1 OCPU`, `3 GB RAM`: failed with the same capacity
+    error
+- no `trading-bot` VM was successfully created as of the pause
+- user plans to retry tomorrow morning; do not recreate VCN/subnet unless missing
+- AMD fallback was checked:
+  - `VM.Standard.E2.1.Micro`
+  - `1 OCPU`, `1 GB RAM`
+  - available in the shape list, but not recommended except as a temporary
+    validation host because the app/build is memory heavy
+
+### Oracle Resume Commands
+- first check if an aborted attempt created an instance:
+
+```bash
+oci compute instance list \
+  --compartment-id "$OCI_TENANCY" \
+  --display-name "trading-bot" \
+  --query 'data[*].{name:"display-name",id:id,state:"lifecycle-state",time:"time-created"}' \
+  --output table
+```
+
+- if no instance exists, retry the saved Cloud Shell script:
+
+```bash
+bash retry-trading-bot-vm.sh
+```
+
+- to retry smaller A1 if desired:
+
+```bash
+cp retry-trading-bot-vm.sh retry-trading-bot-vm-small.sh
+sed -i 's/MEMORY_GB="6"/MEMORY_GB="3"/' retry-trading-bot-vm-small.sh
+bash retry-trading-bot-vm-small.sh
+```
+
+- if A1 capacity appears and the VM is created, continue with SSH:
+
+```bash
+ssh -i ~/.ssh/trading-bot-oracle ubuntu@<PUBLIC_IP>
+```
+
+- then bootstrap/deploy:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git
+git clone https://github.com/dholamanthan/trading-bot.git /tmp/trading-bot
+cd /tmp/trading-bot
+sudo bash deploy/oracle/bootstrap-ubuntu.sh
+sudo su - tradebot
+REPO_URL=https://github.com/dholamanthan/trading-bot.git BRANCH=main bash /tmp/trading-bot/deploy/oracle/deploy-app.sh
+```
+
+## AI Finance Guide Implementation Pass (April 21, 2026)
+
+### Scope
+- implemented the highest-value, low-risk ideas from `AI Finance Guide V2_1.pdf`
+- did not add LLM-directed trading or change strategy decision logic
+- new data is advisory/contextual and feeds observability + ML features
+
+### External Data Cache
+- added `external_data_cache` table in `shared/schema.ts`
+- storage methods added in both `db-storage.ts` and `storage.ts`:
+  - `getExternalDataCache`
+  - `setExternalDataCache`
+  - `pruneExpiredExternalDataCache`
+- cache is keyed by `userId + kind + provider + subjectKey`
+- expired external cache rows are pruned during the existing startup/EOD prune path
+- `npm run db:push` applied the new table/indexes successfully
+
+### Market Intelligence Sidecar
+- new files under `server/data/`:
+  - `external-data-cache.ts`
+  - `macro-regime.ts`
+  - `crypto-regime.ts`
+  - `market-intelligence.ts`
+  - `market-intelligence-types.ts`
+- FRED macro snapshot tracks:
+  - 10Y yield
+  - 2Y yield
+  - 10Y-2Y spread
+  - Fed funds
+  - CPI YoY
+  - unemployment
+- CoinGecko crypto snapshot tracks:
+  - total crypto market cap
+  - 24h market-cap change
+  - BTC / ETH dominance
+  - volume-to-market-cap
+- new authenticated route:
+  - `GET /api/market-intelligence`
+- `/api/dashboard/core` now includes `marketIntelligence`
+- engine refreshes market intelligence at startup, then every 15 minutes while market is open
+  and hourly outside market hours
+- missing `FRED_API_KEY` degrades safely to an unavailable macro snapshot; CoinGecko can run
+  without an API key but supports `COINGECKO_API_KEY`
+
+### ML Feature Additions
+- live ML feature vectors now include:
+  - `macroAvailable`
+  - `macroRiskScore`
+  - `macroRiskOff`
+  - `yieldCurveSpread`
+  - `ratesLevel`
+  - `inflationPressure`
+  - `unemploymentPressure`
+  - `cryptoAvailable`
+  - `cryptoRiskScore`
+  - `cryptoRiskOff`
+  - `btcDominance`
+  - `cryptoMarketMomentum`
+  - `cryptoLiquidity`
+- these fields were added to feature engineering, logistic model training feature keys,
+  telemetry feature labels, and signal-opportunity feature snapshots
+- default fallback values are neutral, so model training remains stable when external
+  providers are unavailable
+- availability flags tell the model whether macro/crypto sidecar values are real provider
+  observations or neutral fallbacks; this reduces the risk of mixing old legacy snapshots
+  with new sidecar-enriched snapshots as if they had equal data coverage
+
+### FinBERT Sentiment Provider
+- sentiment provider stack now supports:
+  - `SENTIMENT_PROVIDER=auto`
+  - `SENTIMENT_PROVIDER=finbert`
+  - `SENTIMENT_PROVIDER=claude`
+  - `SENTIMENT_PROVIDER=keyword`
+- FinBERT uses Hugging Face Inference API with `ProsusAI/finbert` by default
+- FinBERT article digests are cached in `external_data_cache`
+- FinBERT cache subject keys include a hash of `FINBERT_MODEL_ID`, so changing models
+  cannot keep serving an old persisted score for the same article digest
+- the in-memory sentiment cache is now provider-aware and includes the active
+  provider/model namespace so switching `SENTIMENT_PROVIDER`, Hugging Face, or Claude
+  availability does not keep serving stale keyword/old-provider scores
+- queued background sentiment refreshes call `getSymbolSentiment(..., { forceRefresh: true })`
+  so the route cache can refresh even when the short in-memory symbol cache is warm
+- if FinBERT fails and Claude succeeds, the Claude result keeps a fallback note in
+  `fallbackReason` and persisted reasoning, making degraded-provider sessions visible
+- fallback order in `auto` mode:
+  - FinBERT if `HUGGINGFACE_API_KEY` / `HF_TOKEN` exists
+  - Claude if `ANTHROPIC_API_KEY` exists
+  - keyword scoring
+- dashboard sentiment types and stored sentiment mapping now preserve `finbert`
+  and `ensemble` model labels
+
+### New .env.example Keys
+- `SENTIMENT_PROVIDER`
+- `HUGGINGFACE_API_KEY`
+- `FINBERT_MODEL_ID`
+- `FINBERT_TIMEOUT_MS`
+- `FINBERT_MAX_ARTICLES`
+- `FINBERT_CACHE_TTL_MINUTES`
+- `FRED_API_KEY`
+- `FRED_TIMEOUT_MS`
+- `MACRO_REGIME_CACHE_TTL_MINUTES`
+- `COINGECKO_API_KEY`
+- `COINGECKO_TIMEOUT_MS`
+- `CRYPTO_REGIME_CACHE_TTL_MINUTES`
+
+### Verification
+- `npm run check` passed
+- `npm run db:push` applied schema changes
+- `npm run build` passed
+- market-intelligence smoke test passed:
+  - macro unavailable because `FRED_API_KEY` is not configured
+  - crypto regime fetched successfully from CoinGecko and cached
+
+## Canada Paper Lane (April 22, 2026)
+
+### What Changed
+- added a native TSX/TSXV paper-only lane so names like `HPS.A` can generate signals
+  without being forced into the Alpaca executable universe
+- added `canada_paper_trades` for an internal CAD paper ledger
+- added provider adapters for:
+  - Alpha Vantage daily global equity bars
+  - Financial Modeling Prep stable EOD bars
+- added Canadian strategy signals:
+  - `canada_momentum`
+  - `canada_mean_reversion`
+  - `canada_breakout`
+- Canadian signals are written to the existing `signals` table with `assetType=ca_stock`
+- added engine-worker scheduling plus manual dashboard/API triggering
+- added dashboard Market-tab Canada panel showing provider state, CAD equity/P&L,
+  watchlist rows, open paper trades, and warnings
+
+### Safety Rules
+- this lane must remain paper-only until a real Canadian broker integration is explicitly
+  designed and reviewed
+- do not mix CAD Canada paper P&L into Alpaca account equity or circuit-breaker math
+- keep provider scans slow and capped because free API tiers are limited
+- use `CANADA_SYMBOL_OVERRIDES` when a provider uses a non-obvious class-share code
+
+### New Env Keys
+- `CANADA_SIGNALS_ENABLED`
+- `CANADA_PAPER_TRADING_ENABLED`
+- `CANADA_MARKET_DATA_PROVIDER`
+- `ALPHA_VANTAGE_API_KEY`
+- `FMP_API_KEY`
+- `CANADA_WATCHLIST`
+- `CANADA_MAX_SYMBOLS_PER_RUN`
+- `CANADA_REFRESH_MINUTES`
+- `CANADA_PROVIDER_DELAY_MS`
+- `CANADA_DATA_TTL_HOURS`
+- `CANADA_PAPER_CASH_CAD`
+- `CANADA_MAX_OPEN_TRADES`
+- `CANADA_TRADE_RISK_FRACTION`
+- `CANADA_MIN_SIGNAL_STRENGTH`
+- `CANADA_STOP_LOSS_PCT`
+- `CANADA_TAKE_PROFIT_PCT`
+- `CANADA_MAX_HOLD_DAYS`
+- `CANADA_SYMBOL_OVERRIDES`
+
+### Verification
+- `npm run check` passed
+- `npm run db:push` applied `canada_paper_trades`
+- disabled-lane smoke test passed with `CANADA_SIGNALS_ENABLED=false`
+- synthetic indicator/signal smoke test produced bullish Canada momentum for synthetic
+  rising bars
 
 ## Testing Commands
 
