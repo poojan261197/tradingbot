@@ -784,6 +784,57 @@ REPO_URL=https://github.com/dholamanthan/trading-bot.git BRANCH=main bash /tmp/t
 - synthetic indicator/signal smoke test produced bullish Canada momentum for synthetic
   rising bars
 
+## Runtime Quality Pass (April 22, 2026)
+
+### What Changed
+- added `TRADE_MIN_EXPECTED_VALUE_PCT` as a post-ML expected-value gate so entries must
+  clear reward/risk math instead of relying on raw probability alone
+- added separate momentum ML floors:
+  - `MOMENTUM_MIN_ML_PROBABILITY`
+  - `CRYPTO_MOMENTUM_MIN_ML_PROBABILITY`
+- stock entries now have a configurable Toronto-time cutoff via:
+  - `STOCK_ENTRY_CUTOFF_HOUR`
+  - `STOCK_ENTRY_CUTOFF_MINUTE`
+- after the stock cutoff, signals are still persisted as filtered rows so the dashboard
+  explains why stock entries stopped instead of making signal flow look broken
+- Alpaca stock REST snapshots now refresh in rotating batches via
+  `ALPACA_STOCK_REST_BATCH_SIZE`
+- QQE/SSL stock indicator history now refreshes in rotating batches via
+  `TV_INDICATOR_STOCK_BATCH_SIZE`, while preserving previous snapshots for symbols not
+  in the current batch
+- default `ALPACA_BAR_FETCH_RPS` lowered from `5` to `2` to reduce 429 pressure
+- reconciliation recovery now blocks same-day symbol/underlying imports by default via
+  `RECOVERY_IMPORT_ALLOW_SAME_DAY_SYMBOL=false`
+- crypto liquidation now floors close quantities to 8 decimals and uses the broker
+  quantity when available, reducing insufficient-balance close errors from rounded crypto
+  quantities
+- Admin tuning UI exposes the new entry-quality, momentum, cutoff, and recovery controls
+
+### Why
+- April 22 showed profitable trade frequency but weak expectancy: wins were smaller than
+  losses, so low-edge entries needed an explicit EV gate
+- crypto was overrepresented because stock refreshes and late-day stock blocking were not
+  visible enough; filtered stock rows now make that state observable
+- Alpaca 429 bursts and rising heap usage pointed to too much full-watchlist refresh work
+  as the symbol universe grew
+- recovered broker positions still leaked after the grace window, so same-day recovery
+  imports now default to off unless explicitly enabled for manual recovery work
+
+### New Env Keys
+- `TRADE_MIN_EXPECTED_VALUE_PCT`
+- `MOMENTUM_MIN_ML_PROBABILITY`
+- `CRYPTO_MOMENTUM_MIN_ML_PROBABILITY`
+- `STOCK_ENTRY_CUTOFF_HOUR`
+- `STOCK_ENTRY_CUTOFF_MINUTE`
+- `RECOVERY_IMPORT_ALLOW_SAME_DAY_SYMBOL`
+- `TV_INDICATOR_STOCK_BATCH_SIZE`
+- `ALPACA_STOCK_REST_BATCH_SIZE`
+
+### Verification
+- `npm run check` passed
+- `npm run build` passed
+- no schema change; `npm run db:push` is not required for this pass
+
 ## Testing Commands
 
 ```bash

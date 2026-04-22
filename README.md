@@ -172,6 +172,14 @@ Recent signal-quality and observability additions:
   starves bar history
 - primary regime state is now persisted in SQLite so a worker restart can recover the
   last valid regime instead of immediately reverting to `Insufficient data`
+- Alpaca stock REST snapshots and QQE/SSL stock history refreshes now run in rotating
+  batches to reduce 429 bursts and lower memory pressure as the watchlist grows
+- low-edge entries can now be blocked with `TRADE_MIN_EXPECTED_VALUE_PCT`, while
+  momentum-specific ML floors separately gate stock and crypto momentum entries
+- late-day stock entries are now logged as explicit filtered signals after the configured
+  Toronto cutoff instead of disappearing from the dashboard with no explanation
+- reconciliation recovery now refuses same-day symbol re-imports by default, preventing
+  closed broker positions from being recreated as phantom recovered trades later in the day
 
 Environment variables still matter because they provide:
 - global defaults for users who have no saved override
@@ -186,6 +194,13 @@ Preferred env names:
 |----------|---------|
 | `TRADE_WATCHLIST` | Stock watchlist |
 | `TRADE_CRYPTO_SYMBOLS` | Crypto watchlist |
+| `ALPACA_STOCK_REST_BATCH_SIZE` | Rotating stock snapshot batch size for REST fallback refreshes |
+| `TV_INDICATOR_STOCK_BATCH_SIZE` | Rotating stock batch size for QQE/SSL range-bar refreshes |
+| `TRADE_MIN_EXPECTED_VALUE_PCT` | Minimum expected value required after model probability and stop/target math |
+| `MOMENTUM_MIN_ML_PROBABILITY` | Stock momentum model probability floor |
+| `CRYPTO_MOMENTUM_MIN_ML_PROBABILITY` | Crypto momentum model probability floor |
+| `STOCK_ENTRY_CUTOFF_HOUR` / `STOCK_ENTRY_CUTOFF_MINUTE` | Toronto-time cutoff for new stock entries |
+| `RECOVERY_IMPORT_ALLOW_SAME_DAY_SYMBOL` | Allows same-day reconciliation recovery imports when explicitly set true |
 
 Legacy names still supported:
 

@@ -180,6 +180,10 @@ const TRADE_MIN_SIGNAL_STRENGTH = parseEnvFloat("TRADE_MIN_SIGNAL_STRENGTH", 0.3
   min: 0,
   max: 1,
 });
+const TRADE_MIN_EXPECTED_VALUE_PCT = parseEnvFloat("TRADE_MIN_EXPECTED_VALUE_PCT", 0.002, {
+  min: -0.05,
+  max: 0.25,
+});
 const TRADE_ENTRY_PROBABILITY = parseEnvFloat("TRADE_ENTRY_PROBABILITY", 0.4, {
   min: 0,
   max: 1,
@@ -294,6 +298,14 @@ const TV_INDICATOR_REFRESH_MS = parseEnvInt("TV_INDICATOR_REFRESH_MS", 300_000, 
   min: 60_000,
   max: 3_600_000,
 });
+const TV_INDICATOR_STOCK_BATCH_SIZE = parseEnvInt("TV_INDICATOR_STOCK_BATCH_SIZE", 40, {
+  min: 5,
+  max: 500,
+});
+const ALPACA_STOCK_REST_BATCH_SIZE = parseEnvInt("ALPACA_STOCK_REST_BATCH_SIZE", 50, {
+  min: 5,
+  max: 500,
+});
 const MOMENTUM_TV_VETO_ENABLED =
   process.env.MOMENTUM_TV_VETO_ENABLED !== "0" &&
   process.env.MOMENTUM_TV_VETO_ENABLED !== "false";
@@ -305,6 +317,22 @@ const MOMENTUM_MESSY_REGIME_HOURLY_CAP = parseEnvInt("MOMENTUM_MESSY_REGIME_HOUR
   min: 1,
   max: 60,
 });
+const MOMENTUM_MIN_ML_PROBABILITY = parseEnvFloat("MOMENTUM_MIN_ML_PROBABILITY", 0.68, {
+  min: 0,
+  max: 1,
+});
+const CRYPTO_MOMENTUM_MIN_ML_PROBABILITY = parseEnvFloat("CRYPTO_MOMENTUM_MIN_ML_PROBABILITY", 0.72, {
+  min: 0,
+  max: 1,
+});
+const STOCK_ENTRY_CUTOFF_HOUR = parseEnvInt("STOCK_ENTRY_CUTOFF_HOUR", 15, {
+  min: 0,
+  max: 23,
+});
+const STOCK_ENTRY_CUTOFF_MINUTE = parseEnvInt("STOCK_ENTRY_CUTOFF_MINUTE", 30, {
+  min: 0,
+  max: 59,
+});
 const RECONCILIATION_QTY_TOLERANCE = parseEnvFloat("RECONCILIATION_QTY_TOLERANCE", 0.0001, {
   min: 0,
   max: 1,
@@ -313,6 +341,9 @@ const RECOVERY_CLOSE_GRACE_SECONDS = parseEnvInt("RECOVERY_CLOSE_GRACE_SECONDS",
   min: 0,
   max: 3600,
 });
+const RECOVERY_IMPORT_ALLOW_SAME_DAY_SYMBOL =
+  process.env.RECOVERY_IMPORT_ALLOW_SAME_DAY_SYMBOL === "true" ||
+  process.env.RECOVERY_IMPORT_ALLOW_SAME_DAY_SYMBOL === "1";
 const SIGNAL_RETENTION_DAYS = parseEnvInt("SIGNAL_RETENTION_DAYS", 14, {
   min: 1,
   max: 3650,
@@ -416,6 +447,8 @@ let historicalRegimeBars: Record<string, RegimeBar[]> = {};
 let cachedMarketRegimes: Record<string, MarketRegimeSnapshot> = {};
 let cachedTradingViewIndicators: Record<string, TradingViewIndicatorSnapshot> = {};
 let lastTradingViewIndicatorRefreshAt = 0;
+let stockRestSnapshotCursor = 0;
+let tvIndicatorStockCursor = 0;
 let persistedPrimaryRegimeFallback: MarketRegimeSnapshot | null = null;
 let latestMarketIntelligence: MarketIntelligenceSnapshot | null = null;
 const lastRegimeDebugAtBySymbol = new Map<string, number>();
@@ -824,7 +857,11 @@ async function fetchAndCachePrices(): Promise<void> {
 
   try {
     if (refreshStockRest) {
-      const stockSnaps = await alpaca.getStockSnapshots(WATCHLIST_STOCKS, currentEngineUserId());
+      const missingStockSymbols = WATCHLIST_STOCKS.filter((s) => (cachedStockData[s]?.price ?? 0) <= 0);
+      const batchSource = missingStockSymbols.length > 0 ? missingStockSymbols : WATCHLIST_STOCKS;
+      const stockBatch = rotatingSlice(batchSource, stockRestSnapshotCursor, ALPACA_STOCK_REST_BATCH_SIZE);
+      stockRestSnapshotCursor = stockBatch.nextCursor;
+      const stockSnaps = await alpaca.getStockSnapshots(stockBatch.batch, currentEngineUserId());
       for (const [sym, snap] of Object.entries(stockSnaps)) {
         const price = snap.latestTrade?.p || snap.dailyBar?.c || 0;
         const prevClose = snap.prevDailyBar?.c || snap.dailyBar?.o || price;
@@ -1005,6 +1042,9 @@ async function refreshTradingViewIndicatorSnapshots(force = false): Promise<void
 
   try {
     const endIso = new Date(now).toISOString();
+    const stockBatch = rotatingSlice(WATCHLIST_STOCKS, tvIndicatorStockCursor, TV_INDICATOR_STOCK_BATCH_SIZE);
+    tvIndicatorStockCursor = stockBatch.nextCursor;
+    const stockSymbolsForRefresh = stockBatch.batch;
 
     for (const timeframe of Array.from(stockTimeframes)) {
       const startIso = computeIndicatorLookbackStartIso(
@@ -1017,13 +1057,13 @@ async function refreshTradingViewIndicatorSnapshots(force = false): Promise<void
         timeframe,
         trimBarsToLimit(
           await alpaca.getStockBarsRange(
-            WATCHLIST_STOCKS,
+            stockSymbolsForRefresh,
             timeframe,
             startIso,
             endIso,
             currentEngineUserId(),
           ),
-          WATCHLIST_STOCKS,
+          stockSymbolsForRefresh,
           TV_INDICATOR_BAR_LIMIT,
         ),
       );
@@ -1051,8 +1091,8 @@ async function refreshTradingViewIndicatorSnapshots(force = false): Promise<void
       );
     }
 
-    const nextSnapshots: Record<string, TradingViewIndicatorSnapshot> = {};
-    for (const symbol of [...WATCHLIST_STOCKS, ...CRYPTO_SYMBOLS]) {
+    const nextSnapshots: Record<string, TradingViewIndicatorSnapshot> = { ...cachedTradingViewIndicators };
+    for (const symbol of [...stockSymbolsForRefresh, ...CRYPTO_SYMBOLS]) {
       const barsByTimeframe = symbol.includes("/") ? cryptoBarsByTimeframe : stockBarsByTimeframe;
       const qqeBars = toIndicatorBars(barsByTimeframe.get(TV_QQE_TIMEFRAME)?.[symbol] ?? []);
       const sslBars = toIndicatorBars(barsByTimeframe.get(TV_SSL_TIMEFRAME)?.[symbol] ?? []);
@@ -1071,8 +1111,8 @@ async function refreshTradingViewIndicatorSnapshots(force = false): Promise<void
         (snapshot) => snapshot.qqe.available || snapshot.ssl.available,
       ).length;
       console.log(
-        `[TV INDICATORS] Seeded ${availableCount}/${WATCHLIST_STOCKS.length + CRYPTO_SYMBOLS.length} symbol snapshots ` +
-          `using range-based bars (${TV_QQE_TIMEFRAME}/${TV_SSL_TIMEFRAME}, limit=${TV_INDICATOR_BAR_LIMIT}).`,
+        `[TV INDICATORS] Seeded/updated ${availableCount}/${WATCHLIST_STOCKS.length + CRYPTO_SYMBOLS.length} symbol snapshots ` +
+          `using batched range bars (${stockSymbolsForRefresh.length} stocks + ${CRYPTO_SYMBOLS.length} crypto, ${TV_QQE_TIMEFRAME}/${TV_SSL_TIMEFRAME}, limit=${TV_INDICATOR_BAR_LIMIT}).`,
       );
     }
   } catch (error) {
@@ -1139,6 +1179,12 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+function floorToDecimals(value: number, decimals: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const factor = 10 ** decimals;
+  return Math.floor(value * factor) / factor;
+}
+
 function normalizeBrokerSymbol(symbol: string): string {
   return symbol.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
 }
@@ -1162,6 +1208,34 @@ function getTorontoHour(date: Date = new Date()): number {
     10,
   );
   return Number.isFinite(hour) ? hour : 0;
+}
+
+function getTorontoMinutesSinceMidnight(date: Date = new Date()): number {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: DISPLAY_TIMEZONE,
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+  const hour = Number(parts.find((part) => part.type === "hour")?.value ?? "0");
+  const minute = Number(parts.find((part) => part.type === "minute")?.value ?? "0");
+  if (!Number.isFinite(hour) || !Number.isFinite(minute)) return 0;
+  return hour * 60 + minute;
+}
+
+function isAfterStockEntryCutoff(date: Date = new Date()): boolean {
+  return getTorontoMinutesSinceMidnight(date) >= STOCK_ENTRY_CUTOFF_HOUR * 60 + STOCK_ENTRY_CUTOFF_MINUTE;
+}
+
+function rotatingSlice<T>(items: T[], cursor: number, batchSize: number): { batch: T[]; nextCursor: number } {
+  if (items.length === 0) return { batch: [], nextCursor: 0 };
+  const size = Math.min(Math.max(1, batchSize), items.length);
+  const start = ((cursor % items.length) + items.length) % items.length;
+  const batch: T[] = [];
+  for (let i = 0; i < size; i += 1) {
+    batch.push(items[(start + i) % items.length]);
+  }
+  return { batch, nextCursor: (start + size) % items.length };
 }
 
 function countTradesForStrategyInTorontoHour(
@@ -2762,20 +2836,30 @@ async function liquidateBotTrade(
         );
       }
     }
-    const side =
-      matchedPosition?.side === "long"
-        ? "sell"
-        : matchedPosition?.side === "short"
-          ? "buy"
-          : trade.side === "buy"
-            ? "sell"
-            : "buy";
     const isCrypto = trade.symbol.includes("/");
+    const side =
+      isCrypto
+        ? "sell"
+        : matchedPosition?.side === "long"
+          ? "sell"
+          : matchedPosition?.side === "short"
+            ? "buy"
+            : trade.side === "buy"
+              ? "sell"
+              : "buy";
     const brokerQty = matchedPosition ? Math.abs(parseFloat(matchedPosition.qty)) : NaN;
-    const closeQty =
+    let closeQty =
       !Number.isNaN(brokerQty) && brokerQty > 0
         ? Math.min(trade.quantity, brokerQty)
         : trade.quantity;
+    if (isCrypto) {
+      closeQty = floorToDecimals(!Number.isNaN(brokerQty) && brokerQty > 0 ? brokerQty : closeQty, 8);
+    }
+
+    if (!(closeQty > 0)) {
+      console.warn(`[CLOSE] ${trade.symbol} has no broker quantity available for close; waiting for next sync (${reason})`);
+      return false;
+    }
 
     if (matchedPosition && closeQty !== trade.quantity) {
       console.log(
@@ -3465,6 +3549,7 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
   try {
     const openTrades = await storage.getOpenTrades(userId);
     const tradeHistory = await storage.getTrades(userId);
+    const todayTrades = await storage.getTradesForTorontoDay(torontoTodayYmd(), userId);
     const nowIso = new Date().toISOString();
     let staleTradesClosed = 0;
     let untrackedBrokerPositions = 0;
@@ -3511,6 +3596,15 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
       const underlying = resolveUnderlyingSymbolKey(position.symbol);
       const tracked = trackedSymbols.has(normalizedSymbol);
       if (tracked) continue;
+      const sameDayTrade = todayTrades.find(
+        (trade) => resolveUnderlyingSymbolKey(trade.symbol) === underlying,
+      );
+      if (sameDayTrade && !RECOVERY_IMPORT_ALLOW_SAME_DAY_SYMBOL) {
+        console.log(
+          `[SYNC SKIP] ${position.symbol} - same-day ${underlying} bot history exists (trade ${sameDayTrade.id}); recovery import disabled`,
+        );
+        continue;
+      }
       const recentClose =
         (await storage.getLastCloseTimeForSymbol(userId, position.symbol)) ??
         (await storage.getLastCloseTimeForUnderlying(userId, underlying));
@@ -3888,8 +3982,10 @@ export async function startTradingEngine(userId = 1) {
           : cachedStockData[symbol];
         if (!priceData || priceData.price === 0) continue;
 
-        // No new US stock/option entries in the pre-close flatten window
-        if (!symbol.includes("/") && isPreCloseEodWindow()) continue;
+        // No new US stock/option entries late in the session; persist filtered rows
+        // instead of going silent so the dashboard explains why entries stopped.
+        const stockEntryCutoffActive = !symbol.includes("/") &&
+          (isAfterStockEntryCutoff() || isPreCloseEodWindow());
 
         const strategySignals = [
           momentumStrategy(priceData),
@@ -3912,6 +4008,27 @@ export async function startTradingEngine(userId = 1) {
           const currentRegime = resolveRegimeGuardLabel(marketRegime);
           const isUncertainRegime =
             currentRegime === "uncertain" || currentRegime === "insufficient_data";
+          if (stockEntryCutoffActive) {
+            const blockedSignal: StrategySignal = {
+              ...sig,
+              reason: `${sig.reason} [Stock entry cutoff after ${String(STOCK_ENTRY_CUTOFF_HOUR).padStart(2, "0")}:${String(STOCK_ENTRY_CUTOFF_MINUTE).padStart(2, "0")} ET]`,
+              relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+              relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            };
+            return {
+              signal: blockedSignal,
+              allowed: false,
+              status: "filtered" as const,
+              direction: "neutral" as const,
+              strength: 0,
+              mlProbability: null,
+              reason: appendRegimeContext(
+                `FILTERED: Late-day stock entry cutoff. ${blockedSignal.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot: null,
+            };
+          }
           if (shouldApplyOptionsMasterLock(sig)) {
             const blockedSignal: StrategySignal = {
               ...sig,
@@ -4096,6 +4213,56 @@ export async function startTradingEngine(userId = 1) {
               ...shadowSnapshot,
               opportunityPrediction,
             };
+          }
+          const estimatedExpectedValuePct =
+            livePrediction.probability * TAKE_PROFIT_PCT -
+            (1 - livePrediction.probability) * STOP_LOSS_PCT;
+          if (estimatedExpectedValuePct < TRADE_MIN_EXPECTED_VALUE_PCT) {
+            const blockedSignal: StrategySignal = {
+              ...sig,
+              reason: `${sig.reason} [EV ${(estimatedExpectedValuePct * 100).toFixed(2)}% below ${(TRADE_MIN_EXPECTED_VALUE_PCT * 100).toFixed(2)}% floor]`,
+              relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+              relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            };
+            return {
+              signal: blockedSignal,
+              allowed: false,
+              status: "filtered" as const,
+              direction: "neutral" as const,
+              strength: 0,
+              mlProbability: livePrediction.probability,
+              reason: appendRegimeContext(
+                `FILTERED: Expected value below floor. ${blockedSignal.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot,
+            };
+          }
+          if (sig.strategy === "momentum") {
+            const momentumProbabilityFloor = sig.symbol.includes("/")
+              ? CRYPTO_MOMENTUM_MIN_ML_PROBABILITY
+              : MOMENTUM_MIN_ML_PROBABILITY;
+            if (livePrediction.probability < momentumProbabilityFloor) {
+              const blockedSignal: StrategySignal = {
+                ...sig,
+                reason: `${sig.reason} [Momentum ML ${(livePrediction.probability * 100).toFixed(0)}% below ${(momentumProbabilityFloor * 100).toFixed(0)}% floor]`,
+                relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+                relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+              };
+              return {
+                signal: blockedSignal,
+                allowed: false,
+                status: "filtered" as const,
+                direction: "neutral" as const,
+                strength: 0,
+                mlProbability: livePrediction.probability,
+                reason: appendRegimeContext(
+                  `FILTERED: Momentum ML probability below floor. ${blockedSignal.reason}`,
+                  marketRegime,
+                ),
+                shadowSnapshot,
+              };
+            }
           }
           const signalWithMl: StrategySignal = {
             ...sig,

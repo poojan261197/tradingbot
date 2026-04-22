@@ -526,6 +526,7 @@ interface UserTuningSettings {
   tradeMaxOpenTrades: number;
   tradeBudgetConfidenceMultiplier: number;
   tradeMinSignalStrength: number;
+  tradeMinExpectedValuePct: number;
   tradeEntryProbability: number;
   tradeMinEffectiveConfidence: number;
   tradeMinDailyTarget: number;
@@ -546,6 +547,10 @@ interface UserTuningSettings {
   momentumTvVetoEnabled: boolean;
   momentumTvVetoThreshold: number;
   momentumMessyRegimeHourlyCap: number;
+  momentumMinMlProbability: number;
+  cryptoMomentumMinMlProbability: number;
+  stockEntryCutoffHour: number;
+  stockEntryCutoffMinute: number;
   symbolCooldownMinutes: number;
   optionsTradingEnabled: boolean;
   preferListedOptions: boolean;
@@ -555,6 +560,8 @@ interface UserTuningSettings {
   contractDailyMax: number;
   underlyingCooldownMinutes: number;
   minHoldBeforeCloseSeconds: number;
+  recoveryCloseGraceSeconds: number;
+  recoveryImportAllowSameDaySymbol: boolean;
   optionsCutoffHour: number;
   regimeLookbackDays: number;
   volatilityThreshold: number;
@@ -797,8 +804,11 @@ const TUNING_SECTIONS: Array<{
       { key: "tradeMaxOpenTrades", label: "Max open trades", description: "Hard cap on simultaneous open trades.", kind: "integer", step: "1", min: 1, max: 500 },
       { key: "tradeBudgetConfidenceMultiplier", label: "Budget confidence multiplier", description: "Scales notional allocation by confidence.", kind: "number", step: "0.05", min: 0.01, max: 100 },
       { key: "tradeMinSignalStrength", label: "Min signal strength", description: "Base signal-strength gate before execution.", kind: "number", step: "0.01", min: 0, max: 1 },
+      { key: "tradeMinExpectedValuePct", label: "Min expected value %", description: "Blocks trades whose model probability does not clear the configured reward/risk edge.", kind: "number", step: "0.0005", min: -0.05, max: 0.25 },
       { key: "tradeEntryProbability", label: "Entry probability", description: "Randomized entry throttle after all checks pass.", kind: "number", step: "0.01", min: 0, max: 1 },
       { key: "tradeMinEffectiveConfidence", label: "Min effective confidence", description: "Final effective-confidence gate.", kind: "number", step: "0.005", min: 0, max: 1 },
+      { key: "stockEntryCutoffHour", label: "Stock cutoff hour ET", description: "No new stock entries at or after this Toronto hour; signals are still logged as filtered.", kind: "integer", step: "1", min: 0, max: 23 },
+      { key: "stockEntryCutoffMinute", label: "Stock cutoff minute ET", description: "Minute component for the late-day stock entry cutoff.", kind: "integer", step: "1", min: 0, max: 59 },
       { key: "tradeCorrelationLookback", label: "Correlation lookback", description: "Historical bars used for correlation checks.", kind: "integer", step: "1", min: 10, max: 60 },
       { key: "tradeMaxOrderFractionOfBuyingPower", label: "Max order / buying power", description: "Cap order notional as a fraction of buying power.", kind: "number", step: "0.01", min: 0.01, max: 1 },
       { key: "tradeCorrelationReduceAt", label: "Reduce-at correlation", description: "Begin scaling down size above this pair correlation.", kind: "number", step: "0.01", min: 0.1, max: 0.99 },
@@ -830,6 +840,8 @@ const TUNING_SECTIONS: Array<{
       { key: "contractDailyMax", label: "Contract daily max", description: "Max times the same exact symbol or option contract can trade in one Toronto day.", kind: "integer", step: "1", min: 1, max: 20 },
       { key: "underlyingCooldownMinutes", label: "Underlying cooldown (min)", description: "Minimum minutes before any new trade on the same underlying after a close.", kind: "integer", step: "1", min: 0, max: 1440 },
       { key: "minHoldBeforeCloseSeconds", label: "Min hold before close (sec)", description: "Minimum seconds an auto-managed position must be held before stop/take-profit exits can fire.", kind: "integer", step: "1", min: 0, max: 600 },
+      { key: "recoveryCloseGraceSeconds", label: "Recovery close grace (sec)", description: "Broker-position recovery will not re-import a symbol recently closed within this window.", kind: "integer", step: "1", min: 0, max: 3600 },
+      { key: "recoveryImportAllowSameDaySymbol", label: "Allow same-day recovery import", description: "If disabled, reconciliation will not import broker positions for underlyings already traded today.", kind: "boolean" },
     ],
   },
   {
@@ -843,6 +855,8 @@ const TUNING_SECTIONS: Array<{
       { key: "momentumTvVetoEnabled", label: "Momentum TV veto", description: "Block momentum entries when QQE/SSL confluence clearly opposes the trade direction.", kind: "boolean" },
       { key: "momentumTvVetoThreshold", label: "Momentum TV veto threshold", description: "Absolute TV confluence score needed before the veto blocks a momentum setup.", kind: "number", step: "0.01", min: 0, max: 1 },
       { key: "momentumMessyRegimeHourlyCap", label: "Momentum messy-regime hourly cap", description: "Max momentum entries per Toronto hour while regime is uncertain or ranging with high volatility.", kind: "integer", step: "1", min: 1, max: 60 },
+      { key: "momentumMinMlProbability", label: "Stock momentum ML floor", description: "Minimum model probability required before stock momentum entries can execute.", kind: "number", step: "0.01", min: 0, max: 1 },
+      { key: "cryptoMomentumMinMlProbability", label: "Crypto momentum ML floor", description: "Minimum model probability required before crypto momentum entries can execute.", kind: "number", step: "0.01", min: 0, max: 1 },
       { key: "signalNeutralBand", label: "Signal neutral band", description: "Directional return band treated as neutral during signal labeling.", kind: "number", step: "0.0005", min: 0.0001, max: 0.05 },
       { key: "signalLabelHorizonMinutes", label: "Signal label horizon fallback", description: "Default fallback horizon for unlabeled strategies and summaries.", kind: "integer", step: "1", min: 5, max: 60 },
       { key: "signalLabelHorizonMomentumMinutes", label: "Momentum label horizon", description: "Forward horizon for momentum signal labeling.", kind: "integer", step: "1", min: 5, max: 60 },

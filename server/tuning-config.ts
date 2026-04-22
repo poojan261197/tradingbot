@@ -49,6 +49,7 @@ export const userTuningSettingsSchema = z.object({
   tradeMaxOpenTrades: z.number().int().min(1).max(500),
   tradeBudgetConfidenceMultiplier: z.number().min(0.01).max(100),
   tradeMinSignalStrength: z.number().min(0).max(1),
+  tradeMinExpectedValuePct: z.number().min(-0.05).max(0.25),
   tradeEntryProbability: z.number().min(0).max(1),
   tradeMinEffectiveConfidence: z.number().min(0).max(1),
   tradeMinDailyTarget: z.number().int().min(0).max(100),
@@ -77,6 +78,10 @@ export const userTuningSettingsSchema = z.object({
   momentumTvVetoEnabled: z.boolean(),
   momentumTvVetoThreshold: z.number().min(0).max(1),
   momentumMessyRegimeHourlyCap: z.number().int().min(1).max(60),
+  momentumMinMlProbability: z.number().min(0).max(1),
+  cryptoMomentumMinMlProbability: z.number().min(0).max(1),
+  stockEntryCutoffHour: z.number().int().min(0).max(23),
+  stockEntryCutoffMinute: z.number().int().min(0).max(59),
   symbolCooldownMinutes: z.number().int().min(0).max(24 * 60),
   optionsTradingEnabled: z.boolean(),
   preferListedOptions: z.boolean(),
@@ -87,6 +92,7 @@ export const userTuningSettingsSchema = z.object({
   underlyingCooldownMinutes: z.number().int().min(0).max(24 * 60),
   minHoldBeforeCloseSeconds: z.number().int().min(0).max(600),
   recoveryCloseGraceSeconds: z.number().int().min(0).max(3600),
+  recoveryImportAllowSameDaySymbol: z.boolean(),
   optionsCutoffHour: z.number().int().min(0).max(23),
   regimeLookbackDays: z.number().int().min(10).max(50),
   volatilityThreshold: z.number().min(0.005).max(0.2),
@@ -137,6 +143,10 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       max: 100,
     }),
     tradeMinSignalStrength: parseFloatEnv("TRADE_MIN_SIGNAL_STRENGTH", 0.35, { min: 0, max: 1 }),
+    tradeMinExpectedValuePct: parseFloatEnv("TRADE_MIN_EXPECTED_VALUE_PCT", 0.002, {
+      min: -0.05,
+      max: 0.25,
+    }),
     tradeEntryProbability: parseFloatEnv("TRADE_ENTRY_PROBABILITY", 0.4, { min: 0, max: 1 }),
     tradeMinEffectiveConfidence: parseFloatEnv("TRADE_MIN_EFFECTIVE_CONFIDENCE", 0.08, { min: 0, max: 1 }),
     tradeMinDailyTarget: parseIntEnv("TRADE_MIN_DAILY_TARGET", 10, { min: 0, max: 100 }),
@@ -218,6 +228,22 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       min: 1,
       max: 60,
     }),
+    momentumMinMlProbability: parseFloatEnv("MOMENTUM_MIN_ML_PROBABILITY", 0.68, {
+      min: 0,
+      max: 1,
+    }),
+    cryptoMomentumMinMlProbability: parseFloatEnv("CRYPTO_MOMENTUM_MIN_ML_PROBABILITY", 0.72, {
+      min: 0,
+      max: 1,
+    }),
+    stockEntryCutoffHour: parseIntEnv("STOCK_ENTRY_CUTOFF_HOUR", 15, {
+      min: 0,
+      max: 23,
+    }),
+    stockEntryCutoffMinute: parseIntEnv("STOCK_ENTRY_CUTOFF_MINUTE", 30, {
+      min: 0,
+      max: 59,
+    }),
     symbolCooldownMinutes: parseIntEnv("SYMBOL_COOLDOWN_MINUTES", 30, { min: 0, max: 24 * 60 }),
     optionsTradingEnabled: parseBooleanEnv("OPTIONS_TRADING", false),
     preferListedOptions: parseBooleanEnv("PREFER_LISTED_OPTIONS", true),
@@ -237,6 +263,7 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       min: 0,
       max: 3600,
     }),
+    recoveryImportAllowSameDaySymbol: parseBooleanEnv("RECOVERY_IMPORT_ALLOW_SAME_DAY_SYMBOL", false),
     optionsCutoffHour: parseIntEnv("OPTIONS_CUTOFF_HOUR", 11, {
       min: 0,
       max: 23,
@@ -375,6 +402,7 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.TRADE_MAX_OPEN_TRADES = String(settings.tradeMaxOpenTrades);
   process.env.TRADE_BUDGET_CONFIDENCE_MULTIPLIER = String(settings.tradeBudgetConfidenceMultiplier);
   process.env.TRADE_MIN_SIGNAL_STRENGTH = String(settings.tradeMinSignalStrength);
+  process.env.TRADE_MIN_EXPECTED_VALUE_PCT = String(settings.tradeMinExpectedValuePct);
   process.env.TRADE_ENTRY_PROBABILITY = String(settings.tradeEntryProbability);
   process.env.TRADE_MIN_EFFECTIVE_CONFIDENCE = String(settings.tradeMinEffectiveConfidence);
   process.env.TRADE_MIN_DAILY_TARGET = String(settings.tradeMinDailyTarget);
@@ -405,6 +433,10 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.MOMENTUM_TV_VETO_ENABLED = settings.momentumTvVetoEnabled ? "true" : "false";
   process.env.MOMENTUM_TV_VETO_THRESHOLD = String(settings.momentumTvVetoThreshold);
   process.env.MOMENTUM_MESSY_REGIME_HOURLY_CAP = String(settings.momentumMessyRegimeHourlyCap);
+  process.env.MOMENTUM_MIN_ML_PROBABILITY = String(settings.momentumMinMlProbability);
+  process.env.CRYPTO_MOMENTUM_MIN_ML_PROBABILITY = String(settings.cryptoMomentumMinMlProbability);
+  process.env.STOCK_ENTRY_CUTOFF_HOUR = String(settings.stockEntryCutoffHour);
+  process.env.STOCK_ENTRY_CUTOFF_MINUTE = String(settings.stockEntryCutoffMinute);
   process.env.SYMBOL_COOLDOWN_MINUTES = String(settings.symbolCooldownMinutes);
   process.env.OPTIONS_TRADING = settings.optionsTradingEnabled ? "true" : "false";
   process.env.PREFER_LISTED_OPTIONS = settings.preferListedOptions ? "true" : "false";
@@ -415,6 +447,7 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.UNDERLYING_COOLDOWN_MINUTES = String(settings.underlyingCooldownMinutes);
   process.env.MIN_HOLD_BEFORE_CLOSE_SECONDS = String(settings.minHoldBeforeCloseSeconds);
   process.env.RECOVERY_CLOSE_GRACE_SECONDS = String(settings.recoveryCloseGraceSeconds);
+  process.env.RECOVERY_IMPORT_ALLOW_SAME_DAY_SYMBOL = settings.recoveryImportAllowSameDaySymbol ? "true" : "false";
   process.env.OPTIONS_CUTOFF_HOUR = String(settings.optionsCutoffHour);
   process.env.REGIME_LOOKBACK_DAYS = String(settings.regimeLookbackDays);
   process.env.VOLATILITY_THRESHOLD = String(settings.volatilityThreshold);

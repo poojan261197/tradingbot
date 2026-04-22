@@ -221,7 +221,7 @@ class RateLimiter {
   }
 }
 
-const barFetchLimiter = new RateLimiter(clampInt(process.env.ALPACA_BAR_FETCH_RPS, 5, 1, 100));
+const barFetchLimiter = new RateLimiter(clampInt(process.env.ALPACA_BAR_FETCH_RPS, 2, 1, 100));
 
 async function alpacaFetch(url: string, options: RequestInit = {}, userId?: number): Promise<any> {
   let attempt = 0;
