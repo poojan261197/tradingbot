@@ -222,6 +222,41 @@ Notes:
 - Dashboard Signals tab now shows a live Signal Health widget polling every 15 seconds
 - widget shows signals/min, filter rate, top blockers, last signal timestamp, and flow state
 
+## Local Deployment Notes (April 23, 2026)
+
+### Current Laptop Deployment
+- the copied working deployment now lives at `C:\tradebot\trading-bot`
+- the copied SQLite database, WAL, and SHM files were preserved in `data/`
+- local startup helper:
+  - `powershell -NoProfile -ExecutionPolicy Bypass -File C:\tradebot\trading-bot\start-local.ps1`
+
+### Cookie / Access Mode Rules
+- `server/auth/auth.ts` now respects `SESSION_COOKIE_SECURE`
+- use `SESSION_COOKIE_SECURE=false` for plain HTTP local access such as same-Wi-Fi LAN testing
+- use `SESSION_COOKIE_SECURE=true` only when the app is actually behind HTTPS
+- current active local mode is LAN mode:
+  - `HOST=0.0.0.0`
+  - `PORT=5000`
+  - `SESSION_COOKIE_SECURE=false`
+- Tailscale Serve was tested as a private access path, but is currently disabled; do not assume the tailnet URL is active unless `tailscale serve status` confirms it
+
+### Frontend Delivery Tweaks
+- `server/static.ts` now enables `compression()` and serves built assets with a short cache window
+- `client/index.html` no longer pulls the oversized Google Fonts bundle for the local build
+- `client/src/index.css` now uses system font stacks so first-load performance on phones/LAN devices is less fragile
+
+### Node / Native Module Notes
+- after upgrading Node on Windows, `better-sqlite3` may fail with a `NODE_MODULE_VERSION` mismatch
+- if that happens, run:
+  - `npm install`
+  - `npm rebuild better-sqlite3`
+
+### Runtime Notes From April 23
+- repeated `alpaca-ws` connection-limit warnings were observed, with fallback to REST
+- repeated `TV INDICATORS` refresh failures (`fetch failed`) were observed
+- heap-usage warnings climbed through the afternoon and reached ~`855MB`
+- despite that noise, the log showed no HTTP 500 responses for the app routes on that day
+
 ### Signal Label Quality
 - `GET /api/ml/signal-label-stats` surfaces clear vs neutral label distribution
 - neutral band and label horizon are now per-user tunables in `server/tuning-config.ts`
