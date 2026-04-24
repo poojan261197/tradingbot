@@ -3,6 +3,11 @@ $ErrorActionPreference = "Stop"
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $AppDir
 
+$npmCmd = Join-Path $env:ProgramFiles "nodejs\npm.cmd"
+if (-not (Test-Path -LiteralPath $npmCmd -PathType Leaf)) {
+  $npmCmd = "npm.cmd"
+}
+
 New-Item -ItemType Directory -Force logs | Out-Null
 
 $existing = Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -19,7 +24,7 @@ $proc = Start-Process powershell -ArgumentList @(
   "-NoProfile",
   "-ExecutionPolicy", "Bypass",
   "-Command",
-  "cd '$AppDir'; npm start *> logs\app-local.log"
+  "cd '$AppDir'; & '$npmCmd' start *> logs\app-local.log"
 ) -PassThru -WindowStyle Minimized
 
 Start-Sleep -Seconds 6
