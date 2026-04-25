@@ -24,3 +24,4 @@ CLAUDE*.md
 .codex-origin-main/
 .external/
 restart-watch.log
+backtest-dev-server.*.log
