@@ -1,0 +1,2525 @@
+import fs from "fs";
+import path from "path";
+import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { asc, desc, eq, sql } from "drizzle-orm";
+import {
+  users,
+  sessions,
+  trades,
+  agentRewards,
+  signals,
+  canadaPaperTrades,
+  portfolio,
+  equityCurve,
+  alpacaCredentials,
+  newsSentiment,
+  externalApiKeys,
+  mlModels,
+  signalMlModels,
+  shadowEvaluations,
+  mlRuntimeConfig,
+  userTuningConfig,
+  circuitBreakerState,
+  deferredLiquidations,
+  weightRecommendationLog,
+  reconciliationLog,
+  regimeState,
+  mlSummaryCache,
+  signalHealthCache,
+  externalDataCache,
+  historicalBarCache,
+  backtestRuns,
+  backtestTrainingExamples,
+} from "@shared/schema";
+import type {
+  Trade,
+  InsertTrade,
+  UserRow,
+  InsertUser,
+  SessionRow,
+  InsertSession,
+  AgentReward,
+  InsertAgentReward,
+  Signal,
+  InsertSignal,
+  CanadaPaperTradeRow,
+  InsertCanadaPaperTrade,
+  Portfolio,
+  InsertPortfolio,
+  AlpacaCredentialsRow,
+  NewsSentiment,
+  InsertNewsSentiment,
+  ExternalApiKeysRow,
+  MlModelRow,
+  InsertMlModel,
+  SignalMlModelRow,
+  InsertSignalMlModel,
+  ShadowEvaluationRow,
+  InsertShadowEvaluation,
+  MlRuntimeConfigRow,
+  InsertMlRuntimeConfig,
+  UserTuningConfigRow,
+  CircuitBreakerStateRow,
+  InsertCircuitBreakerState,
+  DeferredLiquidationRow,
+  WeightRecommendationLogRow,
+  InsertWeightRecommendationLog,
+  ReconciliationLogRow,
+  InsertReconciliationLog,
+  RegimeStateRow,
+  MlSummaryCacheRow,
+  SignalHealthCacheRow,
+  ExternalDataCacheRow,
+  InsertExternalDataCache,
+  HistoricalBarCacheRow,
+  InsertHistoricalBarCache,
+  BacktestRunRow,
+  InsertBacktestRun,
+  BacktestTrainingExampleRow,
+  InsertBacktestTrainingExample,
+} from "@shared/schema";
+import type { IStorage, MlReadinessStats, SignalHealth, SignalHealthWindow } from "./storage-types";
+import { torontoDateKeyFromIso, torontoDayUtcRange } from "@shared/toronto-time";
+import type { MarketRegimeSnapshot } from "./regime/market-regime";
+import type { BacktestRunKind, BacktestRunProgress } from "./backtest/types";
+
+const DEFAULT_WEIGHTS = {
+  momentum: 0.25,
+  sentiment: 0.25,
+  mean_reversion: 0.25,
+  options: 0.25,
+};
+
+function extractUnderlyingSymbolKey(symbol: string): string {
+  const trimmed = symbol.trim().toUpperCase();
+  const optionMatch = trimmed.match(/^([A-Z]+)\d{6}[CP]\d{8}$/);
+  if (optionMatch) return optionMatch[1];
+  const prefixedLetters = trimmed.match(/^([A-Z]+)\d/);
+  if (prefixedLetters) return prefixedLetters[1];
+  return trimmed.replace(/[^A-Z0-9]/g, "");
+}
+
+function buildFallbackRegimeSnapshot(row: RegimeStateRow): MarketRegimeSnapshot {
+  const regime =
+    row.classification === "trending" ||
+    row.classification === "ranging" ||
+    row.classification === "uncertain"
+      ? row.classification
+      : "uncertain";
+  const volatility =
+    row.volatilityLabel === "high" ||
+    row.volatilityLabel === "normal" ||
+    row.volatilityLabel === "low"
+      ? row.volatilityLabel
+      : "normal";
+  return {
+    symbol: "SPY",
+    regime,
+    volatility,
+    trend: "sideways",
+    adx: Number(row.adx ?? 0),
+    plusDI: 0,
+    minusDI: 0,
+    atr: 0,
+    atrPercent: Number(row.atrPct ?? 0),
+    confidence: Number(row.confidence ?? 0),
+    positionSizeMultiplier: regime === "uncertain" ? 0.7 : 1,
+    strategyMultipliers: {
+      momentum: 1,
+      sentiment: 1,
+      mean_reversion: 1,
+      options: 1,
+    },
+    summary: `${regime} | ${volatility} vol`,
+    updatedAt: row.updatedAt,
+  };
+}
+
+const EQUITY_LIMIT = Math.min(
+  100_000,
+  Math.max(1000, parseInt(process.env.EQUITY_CURVE_MAX_POINTS || "25000", 10)),
+);
+
+export class DbStorage implements IStorage {
+  private sqlite: Database.Database;
+  private db: ReturnType<typeof drizzle>;
+  private initPromise: Promise<void> | null = null;
+
+  constructor(filePath: string) {
+    const abs = path.isAbsolute(filePath)
+      ? filePath
+      : path.join(process.cwd(), filePath);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    this.sqlite = new Database(abs);
+    this.sqlite.pragma("journal_mode = WAL");
+    this.db = drizzle(this.sqlite);
+  }
+
+  async init(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = Promise.resolve().then(() => {
+        this.ensurePerformanceIndexes();
+        this.seedIfEmpty();
+      });
+    }
+    await this.initPromise;
+  }
+
+  close(): void {
+    this.sqlite.close();
+  }
+
+  private seedIfEmpty(): void {
+    const now = new Date().toISOString();
+
+    const firstUser = this.db
+      .select({ id: users.id })
+      .from(users)
+      .orderBy(asc(users.id))
+      .limit(1)
+      .get();
+    // Portfolio / agent_rewards reference users.id — skip until at least one user exists
+    // (avoids FOREIGN KEY constraint failed on fresh DB before create-user).
+    if (!firstUser) {
+      return;
+    }
+    const seedUserId = firstUser.id;
+
+    const pRows = this.db.select().from(portfolio).orderBy(asc(portfolio.id)).limit(1).all();
+    if (pRows.length === 0) {
+      this.db.insert(portfolio).values({
+        userId: seedUserId,
+        cash: 25000,
+        totalValue: 25000,
+        dailyPnl: 0,
+        totalPnl: 0,
+        updatedAt: now,
+      }).run();
+      this.db.insert(equityCurve).values({
+        userId: seedUserId,
+        timestamp: now,
+        value: 25000,
+      }).run();
+    }
+
+    const aRows = this.db.select().from(agentRewards).orderBy(asc(agentRewards.id)).limit(1).all();
+    if (aRows.length === 0) {
+      this.db.insert(agentRewards).values({
+        userId: seedUserId,
+        totalReward: 0,
+        winRate: 0,
+        totalTrades: 0,
+        wins: 0,
+        losses: 0,
+        strategyWeights: JSON.stringify(DEFAULT_WEIGHTS),
+        updatedAt: now,
+      }).run();
+    }
+  }
+
+  /** First dashboard read for a user with no row yet (multi-user; seed only guaranteed userId 1). */
+  private ensurePortfolioRowForUser(userId: number): Portfolio {
+    const user = this.db.select().from(users).where(eq(users.id, userId)).limit(1).get();
+    if (!user) {
+      throw new Error(`portfolio: no user with id ${userId}`);
+    }
+    const now = new Date().toISOString();
+    const inserted = this.db
+      .insert(portfolio)
+      .values({
+        userId,
+        cash: 25000,
+        totalValue: 25000,
+        dailyPnl: 0,
+        totalPnl: 0,
+        updatedAt: now,
+      })
+      .returning()
+      .get();
+    if (!inserted) {
+      throw new Error("portfolio: insert failed");
+    }
+    this.db
+      .insert(equityCurve)
+      .values({
+        userId,
+        timestamp: now,
+        value: 25000,
+      })
+      .run();
+    return inserted;
+  }
+
+  private userEq<TColumn>(column: TColumn, userId?: number) {
+    return userId == null ? undefined : eq(column as never, userId as never);
+  }
+
+  private ensurePerformanceIndexes(): void {
+    this.sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS external_data_cache (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        kind TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        subject_key TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        fetched_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        source_version TEXT,
+        error_message TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_trades_user_status_timestamp
+        ON trades(user_id, status, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_trades_user_pending_close
+        ON trades(user_id, status, pending_close_order_id, pending_close_since DESC);
+      CREATE INDEX IF NOT EXISTS idx_trades_user_symbol
+        ON trades(user_id, symbol);
+      CREATE INDEX IF NOT EXISTS idx_signals_user_timestamp
+        ON signals(user_id, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_signals_user_status
+        ON signals(user_id, status);
+      CREATE INDEX IF NOT EXISTS idx_signals_user_status_timestamp
+        ON signals(user_id, status, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_signals_user_strategy
+        ON signals(user_id, strategy);
+      CREATE TABLE IF NOT EXISTS canada_paper_trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id),
+        symbol TEXT NOT NULL,
+        provider_symbol TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        exchange TEXT NOT NULL DEFAULT 'TSX',
+        currency TEXT NOT NULL DEFAULT 'CAD',
+        side TEXT NOT NULL DEFAULT 'buy',
+        strategy TEXT NOT NULL,
+        quantity REAL NOT NULL,
+        entry_price REAL NOT NULL,
+        exit_price REAL,
+        last_price REAL,
+        pnl REAL,
+        status TEXT NOT NULL DEFAULT 'open',
+        signal_id INTEGER,
+        confidence REAL NOT NULL,
+        reason TEXT NOT NULL,
+        feature_snapshot_json TEXT,
+        opened_at TEXT NOT NULL,
+        closed_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_canada_paper_trades_user_status
+        ON canada_paper_trades(user_id, status);
+      CREATE INDEX IF NOT EXISTS idx_canada_paper_trades_user_symbol
+        ON canada_paper_trades(user_id, symbol);
+      CREATE INDEX IF NOT EXISTS idx_canada_paper_trades_user_opened
+        ON canada_paper_trades(user_id, opened_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_shadow_evaluations_user_entry
+        ON shadow_evaluations(user_id, entry_time DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_shadow_evaluations_user_resolved
+        ON shadow_evaluations(user_id, resolved_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_equity_curve_user_id
+        ON equity_curve(user_id, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_reconciliation_log_user_checked
+        ON reconciliation_log(user_id, checked_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_news_sentiment_user_symbol_timestamp
+        ON news_sentiment(user_id, symbol, timestamp DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_external_data_cache_unique
+        ON external_data_cache(user_id, kind, provider, subject_key);
+      CREATE INDEX IF NOT EXISTS idx_external_data_cache_expiry
+        ON external_data_cache(user_id, kind, expires_at);
+    `);
+  }
+
+  private getSignalWindowCounts(
+    userId: number,
+    params: { sinceIso?: string; startIso?: string; endIso?: string },
+  ): SignalHealthWindow {
+    const conditions = [`user_id = @userId`];
+    if (params.sinceIso) conditions.push(`timestamp >= @sinceIso`);
+    if (params.startIso) conditions.push(`timestamp >= @startIso`);
+    if (params.endIso) conditions.push(`timestamp < @endIso`);
+    const whereClause = conditions.join(" and ");
+    const row = this.sqlite
+      .prepare(
+        `
+        select
+          count(*) as total,
+          sum(case when status = 'filtered' then 1 else 0 end) as filtered,
+          sum(case when status = 'execution_blocked' then 1 else 0 end) as execution_blocked,
+          sum(case when status = 'candidate' then 1 else 0 end) as candidates,
+          sum(case when status = 'executed' then 1 else 0 end) as executed
+        from signals
+        where ${whereClause}
+        `,
+      )
+      .get({
+        userId,
+        sinceIso: params.sinceIso,
+        startIso: params.startIso,
+        endIso: params.endIso,
+      }) as
+      | {
+          total?: number;
+          filtered?: number;
+          execution_blocked?: number;
+          candidates?: number;
+          executed?: number;
+        }
+      | undefined;
+    const total = Number(row?.total ?? 0);
+    const filtered = Number(row?.filtered ?? 0);
+    const executionBlocked = Number(row?.execution_blocked ?? 0);
+    const candidates = Number(row?.candidates ?? 0);
+    const executed = Number(row?.executed ?? 0);
+    return {
+      total,
+      filtered,
+      executionBlocked,
+      candidates,
+      executed,
+      filterRate: total > 0 ? filtered / total : 0,
+    };
+  }
+
+  async getUserById(userId: number): Promise<UserRow | undefined> {
+    await this.init();
+    return this.db.select().from(users).where(eq(users.id, userId)).limit(1).get();
+  }
+
+  async getUserByUsername(username: string): Promise<UserRow | undefined> {
+    await this.init();
+    return this.db.select().from(users).where(eq(users.username, username)).limit(1).get();
+  }
+
+  async getAllUsers(): Promise<UserRow[]> {
+    await this.init();
+    return this.db.select().from(users).orderBy(asc(users.id)).all();
+  }
+
+  async getActiveUsers(): Promise<UserRow[]> {
+    await this.init();
+    return this.db.select().from(users).where(eq(users.isActive, true)).orderBy(asc(users.id)).all();
+  }
+
+  async createUser(user: InsertUser): Promise<UserRow> {
+    await this.init();
+    return this.db.insert(users).values({
+      username: user.username,
+      passwordHash: user.passwordHash,
+      alpacaKeyId: user.alpacaKeyId,
+      alpacaSecretKey: user.alpacaSecretKey,
+      alpacaPaper: user.alpacaPaper ?? true,
+      isActive: user.isActive ?? true,
+      createdAt: user.createdAt,
+      lastLoginAt: user.lastLoginAt ?? null,
+    }).returning().get();
+  }
+
+  async updateUser(id: number, updates: Partial<UserRow>): Promise<UserRow | undefined> {
+    await this.init();
+    const existing = await this.getUserById(id);
+    if (!existing) return undefined;
+    const merged = { ...existing, ...updates };
+    const { id: _rowId, ...data } = merged;
+    return this.db.update(users).set(data).where(eq(users.id, id)).returning().get();
+  }
+
+  async touchUserLastLogin(userId: number, timestamp: string): Promise<void> {
+    await this.init();
+    this.db.update(users).set({ lastLoginAt: timestamp }).where(eq(users.id, userId)).run();
+  }
+
+  async deleteUser(userId: number): Promise<boolean> {
+    await this.init();
+    const user = await this.getUserById(userId);
+    if (!user) return false;
+
+    const run = (): void => {
+      this.db.delete(sessions).where(eq(sessions.userId, userId)).run();
+      this.db.delete(weightRecommendationLog).where(eq(weightRecommendationLog.userId, userId)).run();
+      this.db.delete(deferredLiquidations).where(eq(deferredLiquidations.userId, userId)).run();
+      this.db.delete(circuitBreakerState).where(eq(circuitBreakerState.userId, userId)).run();
+      this.db.delete(mlRuntimeConfig).where(eq(mlRuntimeConfig.userId, userId)).run();
+      this.db.delete(userTuningConfig).where(eq(userTuningConfig.userId, userId)).run();
+      this.db.delete(shadowEvaluations).where(eq(shadowEvaluations.userId, userId)).run();
+      this.db.delete(mlModels).where(eq(mlModels.userId, userId)).run();
+      this.db.delete(signalMlModels).where(eq(signalMlModels.userId, userId)).run();
+      this.db.delete(mlSummaryCache).where(eq(mlSummaryCache.userId, userId)).run();
+      this.db.delete(signalHealthCache).where(eq(signalHealthCache.userId, userId)).run();
+      this.db.delete(externalDataCache).where(eq(externalDataCache.userId, userId)).run();
+      this.db.delete(historicalBarCache).where(eq(historicalBarCache.userId, userId)).run();
+      this.db.delete(backtestTrainingExamples).where(eq(backtestTrainingExamples.userId, userId)).run();
+      this.db.delete(backtestRuns).where(eq(backtestRuns.userId, userId)).run();
+      this.db.delete(reconciliationLog).where(eq(reconciliationLog.userId, userId)).run();
+      this.db.delete(newsSentiment).where(eq(newsSentiment.userId, userId)).run();
+      this.db.delete(equityCurve).where(eq(equityCurve.userId, userId)).run();
+      this.db.delete(portfolio).where(eq(portfolio.userId, userId)).run();
+      this.db.delete(agentRewards).where(eq(agentRewards.userId, userId)).run();
+      this.db.delete(signals).where(eq(signals.userId, userId)).run();
+      this.db.delete(canadaPaperTrades).where(eq(canadaPaperTrades.userId, userId)).run();
+      this.db.delete(trades).where(eq(trades.userId, userId)).run();
+      this.db.delete(users).where(eq(users.id, userId)).run();
+    };
+
+    this.sqlite.transaction(run)();
+    return true;
+  }
+
+  async createSession(session: InsertSession): Promise<SessionRow> {
+    await this.init();
+    return this.db.insert(sessions).values({
+      id: session.id,
+      userId: session.userId,
+      createdAt: session.createdAt,
+      expiresAt: session.expiresAt,
+      ipAddress: session.ipAddress ?? null,
+    }).returning().get();
+  }
+
+  async getSession(sessionId: string): Promise<SessionRow | undefined> {
+    await this.init();
+    return this.db.select().from(sessions).where(eq(sessions.id, sessionId)).limit(1).get();
+  }
+
+  async updateSession(sessionId: string, updates: Partial<SessionRow>): Promise<SessionRow | undefined> {
+    await this.init();
+    const existing = await this.getSession(sessionId);
+    if (!existing) return undefined;
+    const merged = { ...existing, ...updates };
+    const { id: _rowId, ...data } = merged;
+    return this.db.update(sessions).set(data).where(eq(sessions.id, sessionId)).returning().get();
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    await this.init();
+    this.db.delete(sessions).where(eq(sessions.id, sessionId)).run();
+  }
+
+  async deleteExpiredSessions(nowIso: string): Promise<void> {
+    await this.init();
+    this.db.delete(sessions).where(sql`${sessions.expiresAt} <= ${nowIso}`).run();
+  }
+
+  async getTrades(userId?: number): Promise<Trade[]> {
+    await this.init();
+    const query = this.db.select().from(trades);
+    if (userId != null) {
+      return query.where(eq(trades.userId, userId)).orderBy(desc(trades.timestamp)).all();
+    }
+    return query.orderBy(desc(trades.timestamp)).all();
+  }
+
+  async getTradesForTorontoDay(dayYmd: string, userId?: number): Promise<Trade[]> {
+    await this.init();
+    const { startIso, endIso } = torontoDayUtcRange(dayYmd);
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(trades)
+        .where(sql`${trades.userId} = ${userId} and ${trades.timestamp} >= ${startIso} and ${trades.timestamp} < ${endIso}`)
+        .orderBy(desc(trades.timestamp))
+        .all();
+    }
+    return this.db
+      .select()
+      .from(trades)
+      .where(sql`${trades.timestamp} >= ${startIso} and ${trades.timestamp} < ${endIso}`)
+      .orderBy(desc(trades.timestamp))
+      .all();
+  }
+
+  async getOpenTrades(userId?: number): Promise<Trade[]> {
+    await this.init();
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(trades)
+        .where(sql`${trades.userId} = ${userId} and ${trades.status} = 'open'`)
+        .orderBy(desc(trades.timestamp))
+        .all();
+    }
+    return this.db
+      .select()
+      .from(trades)
+      .where(eq(trades.status, "open"))
+      .orderBy(desc(trades.timestamp))
+      .all();
+  }
+
+  async getClosedTrades(userId?: number): Promise<Trade[]> {
+    await this.init();
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(trades)
+        .where(sql`${trades.userId} = ${userId} and ${trades.status} = 'closed'`)
+        .orderBy(desc(trades.timestamp))
+        .all();
+    }
+    return this.db
+      .select()
+      .from(trades)
+      .where(eq(trades.status, "closed"))
+      .orderBy(desc(trades.timestamp))
+      .all();
+  }
+
+  async getRecentClosedTrades(limit = 500, userId?: number): Promise<Trade[]> {
+    await this.init();
+    const safeLimit = Math.max(1, limit);
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(trades)
+        .where(sql`${trades.userId} = ${userId} and ${trades.status} = 'closed'`)
+        .orderBy(desc(trades.timestamp))
+        .limit(safeLimit)
+        .all();
+    }
+    return this.db
+      .select()
+      .from(trades)
+      .where(eq(trades.status, "closed"))
+      .orderBy(desc(trades.timestamp))
+      .limit(safeLimit)
+      .all();
+  }
+
+  async getMLReadinessStats(userId = 1): Promise<MlReadinessStats> {
+    await this.init();
+    const row = this.sqlite
+      .prepare(
+        `
+        select
+          count(*) as totalClosed,
+          sum(case when ml_features_json is not null and trim(ml_features_json) <> '' then 1 else 0 end) as totalFeatureRich,
+          sum(case when exploration_trade = 1 then 1 else 0 end) as totalExploration,
+          avg(
+            case
+              when ml_features_json is not null and trim(ml_features_json) <> ''
+                then case when pnl > 0 then 1.0 else 0.0 end
+              else null
+            end
+          ) as winRateOnFeatureRich,
+          sum(case when ml_probability is not null and ml_model is not null then 1 else 0 end) as tradesWithMLMetadata
+        from trades
+        where user_id = @userId and status = 'closed'
+        `,
+      )
+      .get({ userId }) as
+      | {
+          totalClosed?: number;
+          totalFeatureRich?: number;
+          totalExploration?: number;
+          winRateOnFeatureRich?: number | null;
+          tradesWithMLMetadata?: number;
+        }
+      | undefined;
+
+    return {
+      totalClosed: Number(row?.totalClosed ?? 0),
+      totalFeatureRich: Number(row?.totalFeatureRich ?? 0),
+      totalExploration: Number(row?.totalExploration ?? 0),
+      winRateOnFeatureRich:
+        row?.winRateOnFeatureRich == null ? null : Number(row.winRateOnFeatureRich),
+      tradesWithMLMetadata: Number(row?.tradesWithMLMetadata ?? 0),
+    };
+  }
+
+  async getTodayTradeCountBySymbol(userId: number, symbol: string, dayYmd: string): Promise<number> {
+    await this.init();
+    const { startIso, endIso } = torontoDayUtcRange(dayYmd);
+    const row = this.sqlite
+      .prepare(
+        `
+        select count(*) as tradeCount
+        from trades
+        where user_id = @userId
+          and symbol = @symbol
+          and timestamp >= @startIso
+          and timestamp < @endIso
+        `,
+      )
+      .get({
+        userId,
+        symbol,
+        startIso,
+        endIso,
+      }) as { tradeCount?: number } | undefined;
+    return Number(row?.tradeCount ?? 0);
+  }
+
+  async getLastCloseTimeForSymbol(userId: number, symbol: string): Promise<Date | null> {
+    await this.init();
+    const row = this.sqlite
+      .prepare(
+        `
+        select coalesce(closed_at, timestamp) as closed_at
+        from trades
+        where user_id = @userId
+          and symbol = @symbol
+          and status = 'closed'
+          and coalesce(closed_at, timestamp) is not null
+        order by coalesce(closed_at, timestamp) desc
+        limit 1
+        `,
+      )
+      .get({ userId, symbol }) as { closed_at?: string | null } | undefined;
+    if (!row?.closed_at) return null;
+    const parsed = new Date(row.closed_at);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  async getLastCloseTimeForUnderlying(userId: number, underlying: string): Promise<Date | null> {
+    await this.init();
+    const rows = this.sqlite
+      .prepare(
+        `
+        select symbol, coalesce(closed_at, timestamp) as closed_at
+        from trades
+        where user_id = @userId
+          and status = 'closed'
+          and coalesce(closed_at, timestamp) is not null
+        order by coalesce(closed_at, timestamp) desc
+        limit 1000
+        `,
+      )
+      .all({ userId }) as Array<{ symbol?: string; closed_at?: string | null }>;
+
+    const normalizedUnderlying = extractUnderlyingSymbolKey(underlying);
+    for (const row of rows) {
+      const symbol = row.symbol?.trim();
+      const closedAt = row.closed_at;
+      if (!symbol || !closedAt) continue;
+      if (extractUnderlyingSymbolKey(symbol) !== normalizedUnderlying) continue;
+      const parsed = new Date(closedAt);
+      if (Number.isNaN(parsed.getTime())) continue;
+      return parsed;
+    }
+    return null;
+  }
+
+  async getTradesWithPendingClose(userId = 1): Promise<Trade[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(trades)
+      .where(
+        sql`${trades.userId} = ${userId}
+          and ${trades.status} = 'open'
+          and ${trades.pendingCloseOrderId} is not null`,
+      )
+      .orderBy(desc(trades.pendingCloseSince), desc(trades.id))
+      .all();
+  }
+
+  async getTradeWithPendingCloseBySymbol(userId: number, symbol: string): Promise<Trade | null> {
+    await this.init();
+    const row = this.db
+      .select()
+      .from(trades)
+      .where(
+        sql`${trades.userId} = ${userId}
+          and ${trades.symbol} = ${symbol}
+          and ${trades.status} = 'open'
+          and ${trades.pendingCloseOrderId} is not null`,
+      )
+      .orderBy(desc(trades.pendingCloseSince), desc(trades.id))
+      .limit(1)
+      .get();
+    return row ?? null;
+  }
+
+  async getTradeWithPendingCloseByUnderlying(userId: number, underlying: string): Promise<Trade | null> {
+    await this.init();
+    const normalizedUnderlying = extractUnderlyingSymbolKey(underlying);
+    const rows = this.db
+      .select()
+      .from(trades)
+      .where(
+        sql`${trades.userId} = ${userId}
+          and ${trades.status} = 'open'
+          and ${trades.pendingCloseOrderId} is not null`,
+      )
+      .orderBy(desc(trades.pendingCloseSince), desc(trades.id))
+      .limit(500)
+      .all();
+    return rows.find((trade) => extractUnderlyingSymbolKey(trade.symbol) === normalizedUnderlying) ?? null;
+  }
+
+  async createTrade(t: InsertTrade, userId = 1): Promise<Trade> {
+    await this.init();
+    const row = this.db
+      .insert(trades)
+      .values({
+        userId,
+        symbol: t.symbol,
+        side: t.side,
+        type: t.type,
+        strategy: t.strategy,
+        quantity: t.quantity,
+        entryPrice: t.entryPrice,
+        exitPrice: t.exitPrice ?? null,
+        pnl: t.pnl ?? null,
+        status: t.status ?? "open",
+        signal: t.signal,
+        confidence: t.confidence,
+        mlProbability: t.mlProbability ?? null,
+        mlConfidence: t.mlConfidence ?? null,
+        mlDecision: t.mlDecision ?? null,
+        mlThreshold: t.mlThreshold ?? null,
+        mlModel: t.mlModel ?? null,
+        mlFeaturesJson: t.mlFeaturesJson ?? null,
+        explorationTrade: t.explorationTrade ?? false,
+        timestamp: t.timestamp,
+        closedAt: t.closedAt ?? null,
+        pendingCloseOrderId: t.pendingCloseOrderId ?? null,
+        pendingCloseSince: t.pendingCloseSince ?? null,
+      })
+      .returning()
+      .get();
+    return row;
+  }
+
+  async createTradeIfBelowDailySymbolCap(
+    t: InsertTrade,
+    userId: number,
+    dayYmd: string,
+    maxTrades: number,
+  ): Promise<{ trade: Trade | null; currentCount: number }> {
+    await this.init();
+    const { startIso, endIso } = torontoDayUtcRange(dayYmd);
+    const runTransaction = this.sqlite.transaction(() => {
+      const row = this.sqlite
+        .prepare(
+          `
+          select count(*) as tradeCount
+          from trades
+          where user_id = @userId
+            and symbol = @symbol
+            and timestamp >= @startIso
+            and timestamp < @endIso
+          `,
+        )
+        .get({
+          userId,
+          symbol: t.symbol,
+          startIso,
+          endIso,
+        }) as { tradeCount?: number } | undefined;
+      const currentCount = Number(row?.tradeCount ?? 0);
+      if (currentCount >= maxTrades) {
+        return { trade: null, currentCount };
+      }
+
+      const inserted = this.db
+        .insert(trades)
+        .values({
+          userId,
+          symbol: t.symbol,
+          side: t.side,
+          type: t.type,
+          strategy: t.strategy,
+          quantity: t.quantity,
+          entryPrice: t.entryPrice,
+          exitPrice: t.exitPrice ?? null,
+          pnl: t.pnl ?? null,
+          status: t.status ?? "open",
+          signal: t.signal,
+          confidence: t.confidence,
+          mlProbability: t.mlProbability ?? null,
+          mlConfidence: t.mlConfidence ?? null,
+          mlDecision: t.mlDecision ?? null,
+          mlThreshold: t.mlThreshold ?? null,
+          mlModel: t.mlModel ?? null,
+          mlFeaturesJson: t.mlFeaturesJson ?? null,
+          explorationTrade: t.explorationTrade ?? false,
+          timestamp: t.timestamp,
+          closedAt: t.closedAt ?? null,
+          pendingCloseOrderId: t.pendingCloseOrderId ?? null,
+          pendingCloseSince: t.pendingCloseSince ?? null,
+        })
+        .returning()
+        .get();
+      return {
+        trade: inserted,
+        currentCount: currentCount + 1,
+      };
+    });
+
+    return runTransaction();
+  }
+
+  async updateTrade(id: number, updates: Partial<Trade>, userId?: number): Promise<Trade | undefined> {
+    await this.init();
+    const existing = userId != null
+      ? this.db.select().from(trades).where(sql`${trades.id} = ${id} and ${trades.userId} = ${userId}`).limit(1).get()
+      : this.db.select().from(trades).where(eq(trades.id, id)).limit(1).get();
+    if (!existing) return undefined;
+    const merged = { ...existing, ...updates };
+    const { id: _rowId, ...data } = merged;
+    const row = userId != null
+      ? this.db.update(trades).set(data).where(sql`${trades.id} = ${id} and ${trades.userId} = ${userId}`).returning().get()
+      : this.db.update(trades).set(data).where(eq(trades.id, id)).returning().get();
+    return row;
+  }
+
+  async setPendingCloseOrder(tradeId: number, orderId: string, userId?: number): Promise<void> {
+    await this.updateTrade(
+      tradeId,
+      {
+        pendingCloseOrderId: orderId,
+        pendingCloseSince: new Date().toISOString(),
+      },
+      userId,
+    );
+  }
+
+  async clearPendingCloseOrder(tradeId: number, userId?: number): Promise<void> {
+    await this.updateTrade(
+      tradeId,
+      {
+        pendingCloseOrderId: null,
+        pendingCloseSince: null,
+      },
+      userId,
+    );
+  }
+
+  async confirmTradeClosed(
+    tradeId: number,
+    fillPrice: number,
+    fillTime: string,
+    userId?: number,
+  ): Promise<void> {
+    await this.updateTrade(
+      tradeId,
+      {
+        exitPrice: fillPrice,
+        status: "closed",
+        closedAt: fillTime,
+        pendingCloseOrderId: null,
+        pendingCloseSince: null,
+      },
+      userId,
+    );
+  }
+
+  async getRegimeState(userId: number): Promise<MarketRegimeSnapshot | null> {
+    await this.init();
+    const row = this.db
+      .select()
+      .from(regimeState)
+      .where(eq(regimeState.userId, userId))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    if (row.snapshotJson) {
+      try {
+        return JSON.parse(row.snapshotJson) as MarketRegimeSnapshot;
+      } catch {
+        // Fall through to the coarse fallback shape.
+      }
+    }
+    return buildFallbackRegimeSnapshot(row);
+  }
+
+  async upsertRegimeState(userId: number, state: MarketRegimeSnapshot): Promise<RegimeStateRow> {
+    await this.init();
+    this.sqlite
+      .prepare(
+        `
+        insert into regime_state (
+          user_id,
+          classification,
+          volatility_label,
+          adx,
+          atr_pct,
+          confidence,
+          snapshot_json,
+          updated_at
+        ) values (
+          @userId,
+          @classification,
+          @volatilityLabel,
+          @adx,
+          @atrPct,
+          @confidence,
+          @snapshotJson,
+          @updatedAt
+        )
+        on conflict(user_id) do update set
+          classification = excluded.classification,
+          volatility_label = excluded.volatility_label,
+          adx = excluded.adx,
+          atr_pct = excluded.atr_pct,
+          confidence = excluded.confidence,
+          snapshot_json = excluded.snapshot_json,
+          updated_at = excluded.updated_at
+        `,
+      )
+      .run({
+        userId,
+        classification: state.regime,
+        volatilityLabel: state.volatility,
+        adx: state.adx,
+        atrPct: state.atrPercent,
+        confidence: state.confidence,
+        snapshotJson: JSON.stringify(state),
+        updatedAt: state.updatedAt,
+      });
+
+    const row = this.db
+      .select()
+      .from(regimeState)
+      .where(eq(regimeState.userId, userId))
+      .limit(1)
+      .get();
+    if (!row) {
+      throw new Error(`Failed to upsert regime state for user ${userId}`);
+    }
+    return row;
+  }
+
+  async getAgentReward(userId = 1): Promise<AgentReward | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(agentRewards)
+      .where(eq(agentRewards.userId, userId))
+      .orderBy(asc(agentRewards.id))
+      .limit(1)
+      .get();
+  }
+
+  async updateAgentReward(reward: Partial<InsertAgentReward>, userId = 1): Promise<AgentReward> {
+    await this.init();
+    const current = await this.getAgentReward(userId);
+    const now = new Date().toISOString();
+    if (!current) {
+      return this.db
+        .insert(agentRewards)
+        .values({
+          userId,
+          totalReward: reward.totalReward ?? 0,
+          winRate: reward.winRate ?? 0,
+          totalTrades: reward.totalTrades ?? 0,
+          wins: reward.wins ?? 0,
+          losses: reward.losses ?? 0,
+          strategyWeights:
+            reward.strategyWeights ?? JSON.stringify(DEFAULT_WEIGHTS),
+          updatedAt: reward.updatedAt ?? now,
+        })
+        .returning()
+        .get();
+    }
+
+    const merged = { ...current, ...reward, updatedAt: now };
+    return this.db
+      .update(agentRewards)
+      .set({
+        totalReward: merged.totalReward,
+        winRate: merged.winRate,
+        totalTrades: merged.totalTrades,
+        wins: merged.wins,
+        losses: merged.losses,
+        strategyWeights: merged.strategyWeights,
+        updatedAt: merged.updatedAt,
+      })
+      .where(sql`${agentRewards.id} = ${current.id} and ${agentRewards.userId} = ${userId}`)
+      .returning()
+      .get();
+  }
+
+  async getSignals(limit = 50, userId?: number): Promise<Signal[]> {
+    await this.init();
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(signals)
+        .where(eq(signals.userId, userId))
+        .orderBy(desc(signals.id))
+        .limit(limit)
+        .all();
+    }
+    return this.db
+      .select()
+      .from(signals)
+      .orderBy(desc(signals.id))
+      .limit(limit)
+      .all();
+  }
+
+  async getSignalsForTorontoDay(dayYmd: string, limit = 500, userId?: number): Promise<Signal[]> {
+    await this.init();
+    const { startIso, endIso } = torontoDayUtcRange(dayYmd);
+    const safeLimit = Math.max(1, limit);
+    if (userId != null) {
+      return this.db
+        .select()
+        .from(signals)
+        .where(sql`${signals.userId} = ${userId} and ${signals.timestamp} >= ${startIso} and ${signals.timestamp} < ${endIso}`)
+        .orderBy(desc(signals.id))
+        .limit(safeLimit)
+        .all();
+    }
+    return this.db
+      .select()
+      .from(signals)
+      .where(sql`${signals.timestamp} >= ${startIso} and ${signals.timestamp} < ${endIso}`)
+      .orderBy(desc(signals.id))
+      .limit(safeLimit)
+      .all();
+  }
+
+  async getSignalById(id: number, userId = 1): Promise<Signal | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(signals)
+      .where(sql`${signals.id} = ${id} and ${signals.userId} = ${userId}`)
+      .limit(1)
+      .get();
+  }
+
+  async createSignal(s: InsertSignal, userId = 1): Promise<Signal> {
+    await this.init();
+    return this.db
+      .insert(signals)
+      .values({
+        userId,
+        symbol: s.symbol,
+        baseSymbol: s.baseSymbol ?? null,
+        assetType: s.assetType ?? null,
+        strategy: s.strategy,
+        direction: s.direction,
+        strength: s.strength,
+        rawDirection: s.rawDirection ?? null,
+        rawStrength: s.rawStrength ?? null,
+        status: s.status ?? "candidate",
+        reason: s.reason,
+        mlProbability: s.mlProbability ?? null,
+        mlConfidence: s.mlConfidence ?? null,
+        mlDecision: s.mlDecision ?? null,
+        mlThreshold: s.mlThreshold ?? null,
+        mlModel: s.mlModel ?? null,
+        referencePrice: s.referencePrice ?? null,
+        featureSnapshotJson: s.featureSnapshotJson ?? null,
+        shadowSnapshotJson: s.shadowSnapshotJson ?? null,
+        outcomeSummaryJson: s.outcomeSummaryJson ?? null,
+        outcomePrimaryLabel: s.outcomePrimaryLabel ?? null,
+        outcomePrimaryReturnPct: s.outcomePrimaryReturnPct ?? null,
+        mfePct: s.mfePct ?? null,
+        maePct: s.maePct ?? null,
+        outcomeResolvedAt: s.outcomeResolvedAt ?? null,
+        timestamp: s.timestamp,
+      })
+      .returning()
+      .get();
+  }
+
+  async updateSignal(id: number, updates: Partial<Signal>, userId = 1): Promise<Signal | undefined> {
+    await this.init();
+    const existing = await this.getSignalById(id, userId);
+    if (!existing) return undefined;
+    const merged = { ...existing, ...updates };
+    const { id: _rowId, ...data } = merged;
+    return this.db
+      .update(signals)
+      .set(data)
+      .where(sql`${signals.id} = ${id} and ${signals.userId} = ${userId}`)
+      .returning()
+      .get();
+  }
+
+  async getSignalsPendingOutcomeResolution(beforeIso: string, limit = 100, userId = 1): Promise<Signal[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(signals)
+      .where(
+        sql`${signals.userId} = ${userId}
+            and ${signals.outcomeResolvedAt} is null
+            and ${signals.timestamp} <= ${beforeIso}`,
+      )
+      .orderBy(asc(signals.timestamp), asc(signals.id))
+      .limit(limit)
+      .all();
+  }
+
+  async getResolvedSignals(limit = 250, userId = 1): Promise<Signal[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(signals)
+      .where(sql`${signals.userId} = ${userId} and ${signals.outcomeResolvedAt} is not null`)
+      .orderBy(desc(signals.outcomeResolvedAt), desc(signals.id))
+      .limit(limit)
+      .all();
+  }
+
+  async getSignalHealth(userId = 1): Promise<SignalHealth> {
+    await this.init();
+    const now = new Date();
+    const last5Iso = new Date(now.getTime() - 5 * 60_000).toISOString();
+    const last60Iso = new Date(now.getTime() - 60 * 60_000).toISOString();
+    const todayRange = torontoDayUtcRange(torontoDateKeyFromIso(now.toISOString()));
+    const last5min = this.getSignalWindowCounts(userId, { sinceIso: last5Iso });
+    const last60min = this.getSignalWindowCounts(userId, { sinceIso: last60Iso });
+    const today = this.getSignalWindowCounts(userId, {
+      startIso: todayRange.startIso,
+      endIso: todayRange.endIso,
+    });
+
+    const timestampsRow = this.sqlite
+      .prepare(
+        `
+        select
+          max(timestamp) as lastSignalAt,
+          max(case when status = 'executed' then timestamp else null end) as lastExecutedAt
+        from signals
+        where user_id = @userId
+        `,
+      )
+      .get({ userId }) as
+      | {
+          lastSignalAt?: string | null;
+          lastExecutedAt?: string | null;
+        }
+      | undefined;
+
+    const topBlockers = (
+      this.sqlite
+        .prepare(
+          `
+          select
+            case
+              when lower(reason) like '%ml confidence too low%' then 'ML confidence too low'
+              when lower(reason) like '%options entries paused while regime confidence is low%' then 'Options entries paused while regime confidence is low'
+              when lower(reason) like '%mean reversion blocked in uncertain regime%' then 'Mean reversion blocked in uncertain regime'
+              when lower(reason) like '%effective confidence%' and lower(reason) like '%gate%' then 'Effective confidence below execution gate'
+              when lower(reason) like '%entry guard active%' then 'Entry guard active'
+              when lower(reason) like '%bearish crypto not executable on alpaca paper%' then 'Bearish crypto not executable on Alpaca paper'
+              else trim(replace(replace(reason, 'FILTERED: ', ''), 'EXECUTION BLOCKED: ', ''))
+            end as normalized_reason,
+            count(*) as count
+          from signals
+          where user_id = @userId
+            and timestamp >= @startIso
+            and timestamp < @endIso
+            and status in ('filtered', 'execution_blocked')
+          group by normalized_reason
+          order by count desc, normalized_reason asc
+          limit 5
+          `,
+        )
+        .all({
+          userId,
+          startIso: todayRange.startIso,
+          endIso: todayRange.endIso,
+        }) as Array<{ normalized_reason: string; count: number }>
+    ).map((row) => ({
+      reason: row.normalized_reason,
+      count: Number(row.count ?? 0),
+    }));
+
+    const regimeRows = this.sqlite
+      .prepare(
+        `
+        select
+          case
+            when lower(reason) like '%uncertain%' then 'uncertain'
+            when lower(reason) like '%volatile%' then 'volatile'
+            when lower(reason) like '%ranging%' then 'ranging'
+            when lower(reason) like '%trending%' then 'trending'
+            else 'unknown'
+          end as regime,
+          count(*) as count
+        from signals
+        where user_id = @userId
+          and timestamp >= @sinceIso
+        group by regime
+        order by count desc, regime asc
+        `,
+      )
+      .all({ userId, sinceIso: last60Iso }) as Array<{ regime: string; count: number }>;
+
+    const dominantRegime = regimeRows[0]?.regime ?? "unknown";
+    const uncertainRow = regimeRows.find((row) => row.regime === "uncertain");
+    const uncertainRegimePct =
+      last60min.total > 0 ? Number(uncertainRow?.count ?? 0) / last60min.total : 0;
+
+    return {
+      last5min,
+      last60min,
+      today,
+      topBlockers,
+      signalsPerMinute: Math.round(last5min.total / 5),
+      lastSignalAt: timestampsRow?.lastSignalAt ?? null,
+      lastExecutedAt: timestampsRow?.lastExecutedAt ?? null,
+      dominantRegime,
+      uncertainRegimePct,
+    };
+  }
+
+  async getSignalHealthCache(
+    userId: number,
+  ): Promise<Pick<SignalHealthCacheRow, "payload" | "computedAt"> | null> {
+    await this.init();
+    const row = this.sqlite
+      .prepare(
+        `
+        select payload, computed_at as computedAt
+        from signal_health_cache
+        where user_id = @userId
+        limit 1
+        `,
+      )
+      .get({ userId }) as Pick<SignalHealthCacheRow, "payload" | "computedAt"> | undefined;
+    return row ?? null;
+  }
+
+  async setSignalHealthCache(userId: number, payload: string): Promise<void> {
+    await this.init();
+    const computedAt = new Date().toISOString();
+    this.sqlite
+      .prepare(
+        `
+        insert into signal_health_cache (user_id, payload, computed_at)
+        values (@userId, @payload, @computedAt)
+        on conflict(user_id) do update set
+          payload = excluded.payload,
+          computed_at = excluded.computed_at
+        `,
+      )
+      .run({ userId, payload, computedAt });
+  }
+
+  async pruneOldSignals(userId: number, retentionDays: number): Promise<number> {
+    await this.init();
+    const safeDays = Math.max(1, Math.min(3650, Math.floor(retentionDays)));
+    const cutoffIso = new Date(Date.now() - safeDays * 24 * 60 * 60_000).toISOString();
+    const result = this.sqlite
+      .prepare(
+        `
+        delete from signals
+        where user_id = @userId
+          and timestamp < @cutoffIso
+        `,
+      )
+      .run({ userId, cutoffIso });
+    return result.changes;
+  }
+
+  async getRecentCandidateSymbols(userId = 1, minutesBack: number): Promise<string[]> {
+    await this.init();
+    const minutes = Math.max(1, Math.min(24 * 60, Math.floor(minutesBack)));
+    const sinceIso = new Date(Date.now() - minutes * 60_000).toISOString();
+    const rows = this.sqlite
+      .prepare(
+        `
+        select
+          upper(coalesce(nullif(base_symbol, ''), symbol)) as candidate_symbol,
+          max(timestamp) as latest_timestamp
+        from signals
+        where user_id = @userId
+          and status = 'candidate'
+          and timestamp >= @sinceIso
+        group by candidate_symbol
+        order by latest_timestamp desc
+        `,
+      )
+      .all({ userId, sinceIso }) as Array<{ candidate_symbol: string | null }>;
+    return rows
+      .map((row) => row.candidate_symbol?.trim())
+      .filter((symbol): symbol is string => Boolean(symbol));
+  }
+
+  async getSignalLearningStats(userId = 1): Promise<{
+    totalSignals: number;
+    resolvedSignals: number;
+    correctSignals: number;
+    incorrectSignals: number;
+    mixedSignals: number;
+    neutralSignals: number;
+  }> {
+    await this.init();
+    const row = this.db
+      .select({
+        totalSignals: sql<number>`count(*)`,
+        resolvedSignals: sql<number>`sum(case when ${signals.outcomeResolvedAt} is not null then 1 else 0 end)`,
+        correctSignals: sql<number>`sum(case when ${signals.outcomePrimaryLabel} = 'correct' then 1 else 0 end)`,
+        incorrectSignals: sql<number>`sum(case when ${signals.outcomePrimaryLabel} = 'incorrect' then 1 else 0 end)`,
+        mixedSignals: sql<number>`sum(case when ${signals.outcomePrimaryLabel} = 'mixed' then 1 else 0 end)`,
+        neutralSignals: sql<number>`sum(case when ${signals.outcomePrimaryLabel} = 'neutral' then 1 else 0 end)`,
+      })
+      .from(signals)
+      .where(eq(signals.userId, userId))
+      .get();
+
+    return {
+      totalSignals: Number(row?.totalSignals ?? 0),
+      resolvedSignals: Number(row?.resolvedSignals ?? 0),
+      correctSignals: Number(row?.correctSignals ?? 0),
+      incorrectSignals: Number(row?.incorrectSignals ?? 0),
+      mixedSignals: Number(row?.mixedSignals ?? 0),
+      neutralSignals: Number(row?.neutralSignals ?? 0),
+    };
+  }
+
+  async getCanadaPaperTrades(
+    userId: number,
+    options: { status?: "open" | "closed"; limit?: number } = {},
+  ): Promise<CanadaPaperTradeRow[]> {
+    await this.init();
+    const limit = Math.max(1, Math.min(5000, options.limit ?? 500));
+    if (options.status) {
+      return this.db
+        .select()
+        .from(canadaPaperTrades)
+        .where(sql`${canadaPaperTrades.userId} = ${userId} and ${canadaPaperTrades.status} = ${options.status}`)
+        .orderBy(desc(canadaPaperTrades.openedAt), desc(canadaPaperTrades.id))
+        .limit(limit)
+        .all();
+    }
+    return this.db
+      .select()
+      .from(canadaPaperTrades)
+      .where(eq(canadaPaperTrades.userId, userId))
+      .orderBy(desc(canadaPaperTrades.openedAt), desc(canadaPaperTrades.id))
+      .limit(limit)
+      .all();
+  }
+
+  async getOpenCanadaPaperTradeBySymbol(userId: number, symbol: string): Promise<CanadaPaperTradeRow | null> {
+    await this.init();
+    return (
+      this.db
+        .select()
+        .from(canadaPaperTrades)
+        .where(
+          sql`${canadaPaperTrades.userId} = ${userId}
+            and ${canadaPaperTrades.symbol} = ${symbol}
+            and ${canadaPaperTrades.status} = 'open'`,
+        )
+        .orderBy(desc(canadaPaperTrades.openedAt), desc(canadaPaperTrades.id))
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
+  async createCanadaPaperTrade(t: InsertCanadaPaperTrade, userId = 1): Promise<CanadaPaperTradeRow> {
+    await this.init();
+    return this.db
+      .insert(canadaPaperTrades)
+      .values({
+        userId,
+        symbol: t.symbol,
+        providerSymbol: t.providerSymbol,
+        provider: t.provider,
+        exchange: t.exchange ?? "TSX",
+        currency: t.currency ?? "CAD",
+        side: t.side ?? "buy",
+        strategy: t.strategy,
+        quantity: t.quantity,
+        entryPrice: t.entryPrice,
+        exitPrice: t.exitPrice ?? null,
+        lastPrice: t.lastPrice ?? null,
+        pnl: t.pnl ?? null,
+        status: t.status ?? "open",
+        signalId: t.signalId ?? null,
+        confidence: t.confidence,
+        reason: t.reason,
+        featureSnapshotJson: t.featureSnapshotJson ?? null,
+        openedAt: t.openedAt,
+        closedAt: t.closedAt ?? null,
+        updatedAt: t.updatedAt,
+      })
+      .returning()
+      .get();
+  }
+
+  async updateCanadaPaperTrade(
+    id: number,
+    updates: Partial<CanadaPaperTradeRow>,
+    userId = 1,
+  ): Promise<CanadaPaperTradeRow | undefined> {
+    await this.init();
+    const existing = this.db
+      .select()
+      .from(canadaPaperTrades)
+      .where(sql`${canadaPaperTrades.id} = ${id} and ${canadaPaperTrades.userId} = ${userId}`)
+      .limit(1)
+      .get();
+    if (!existing) return undefined;
+    const merged = {
+      ...existing,
+      ...updates,
+      id: existing.id,
+      userId: existing.userId,
+      updatedAt: updates.updatedAt ?? new Date().toISOString(),
+    };
+    const { id: _rowId, ...data } = merged;
+    return this.db
+      .update(canadaPaperTrades)
+      .set(data)
+      .where(sql`${canadaPaperTrades.id} = ${id} and ${canadaPaperTrades.userId} = ${userId}`)
+      .returning()
+      .get();
+  }
+
+  async getPortfolio(userId = 1): Promise<Portfolio> {
+    await this.init();
+    const row = this.db
+      .select()
+      .from(portfolio)
+      .where(eq(portfolio.userId, userId))
+      .orderBy(asc(portfolio.id))
+      .limit(1)
+      .get();
+    if (row) return row;
+    return this.ensurePortfolioRowForUser(userId);
+  }
+
+  async updatePortfolio(updates: Partial<InsertPortfolio>, userId = 1): Promise<Portfolio> {
+    await this.init();
+    const current = await this.getPortfolio(userId);
+    const now = new Date().toISOString();
+    const merged = { ...current, ...updates, updatedAt: now };
+    return this.db
+      .update(portfolio)
+      .set({
+        cash: merged.cash,
+        totalValue: merged.totalValue,
+        dailyPnl: merged.dailyPnl,
+        totalPnl: merged.totalPnl,
+        updatedAt: merged.updatedAt,
+      })
+      .where(sql`${portfolio.id} = ${current.id} and ${portfolio.userId} = ${userId}`)
+      .returning()
+      .get();
+  }
+
+  async getEquityCurve(userId?: number): Promise<{ timestamp: string; value: number }[]> {
+    await this.init();
+    const rows = userId != null
+      ? this.db
+          .select({
+            timestamp: equityCurve.timestamp,
+            value: equityCurve.value,
+          })
+          .from(equityCurve)
+          .where(eq(equityCurve.userId, userId))
+          .orderBy(desc(equityCurve.id))
+          .limit(EQUITY_LIMIT)
+          .all()
+      : this.db
+          .select({
+            timestamp: equityCurve.timestamp,
+            value: equityCurve.value,
+          })
+          .from(equityCurve)
+          .orderBy(desc(equityCurve.id))
+          .limit(EQUITY_LIMIT)
+          .all();
+    return rows.reverse();
+  }
+
+  async addEquityPoint(point: { timestamp: string; value: number }, userId = 1): Promise<void> {
+    await this.init();
+    this.db.insert(equityCurve).values({
+      userId,
+      timestamp: point.timestamp,
+      value: point.value,
+    }).run();
+  }
+
+  async getAlpacaCredentials(): Promise<AlpacaCredentialsRow | undefined> {
+    await this.init();
+    return this.db.select().from(alpacaCredentials).where(eq(alpacaCredentials.id, 1)).get();
+  }
+
+  async saveAlpacaCredentials(creds: { apiKeyId: string; apiSecretKey: string }): Promise<void> {
+    await this.init();
+    const now = new Date().toISOString();
+    const apiKeyId = creds.apiKeyId.trim();
+    const apiSecretKey = creds.apiSecretKey.trim();
+    this.db
+      .insert(alpacaCredentials)
+      .values({ id: 1, apiKeyId, apiSecretKey, updatedAt: now })
+      .onConflictDoUpdate({
+        target: alpacaCredentials.id,
+        set: { apiKeyId, apiSecretKey, updatedAt: now },
+      })
+      .run();
+  }
+
+  async clearAlpacaCredentials(): Promise<void> {
+    await this.init();
+    this.db.delete(alpacaCredentials).where(eq(alpacaCredentials.id, 1)).run();
+  }
+
+  // ============================================================
+  // NEWS SENTIMENT METHODS
+  // ============================================================
+
+  async getLatestSentiment(symbol: string, userId = 1): Promise<NewsSentiment | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(newsSentiment)
+      .where(sql`${newsSentiment.symbol} = ${symbol} and ${newsSentiment.userId} = ${userId}`)
+      .orderBy(desc(newsSentiment.timestamp))
+      .limit(1)
+      .get();
+  }
+
+  async saveSentiment(sentiment: InsertNewsSentiment, userId = 1): Promise<NewsSentiment> {
+    await this.init();
+    return this.db
+      .insert(newsSentiment)
+      .values({
+        userId,
+        symbol: sentiment.symbol,
+        score: sentiment.score,
+        confidence: sentiment.confidence,
+        articleCount: sentiment.articleCount,
+        direction: sentiment.direction ?? null,
+        reasoning: sentiment.reasoning ?? null,
+        catalysts: sentiment.catalysts ?? null,
+        timeHorizon: sentiment.timeHorizon ?? null,
+        modelUsed: sentiment.modelUsed ?? null,
+        timestamp: sentiment.timestamp,
+      })
+      .returning()
+      .get();
+  }
+
+  async getSentimentHistory(
+    symbol: string,
+    limit: number = 100,
+    userId = 1,
+  ): Promise<NewsSentiment[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(newsSentiment)
+      .where(sql`${newsSentiment.symbol} = ${symbol} and ${newsSentiment.userId} = ${userId}`)
+      .orderBy(desc(newsSentiment.timestamp))
+      .limit(limit)
+      .all();
+  }
+
+  async upsertReconciliationStatus(userId: number, entry: InsertReconciliationLog): Promise<void> {
+    await this.init();
+    this.db
+      .insert(reconciliationLog)
+      .values({
+        userId,
+        checkedAt: entry.checkedAt,
+        brokerPositionCount: entry.brokerPositionCount,
+        dbPositionCount: entry.dbPositionCount,
+        divergenceCount: entry.divergenceCount,
+        divergenceDetails: entry.divergenceDetails ?? null,
+        status: entry.status,
+        resolvedCount: entry.resolvedCount ?? 0,
+        errorMessage: entry.errorMessage ?? null,
+      })
+      .run();
+  }
+
+  async getLatestReconciliation(userId: number): Promise<ReconciliationLogRow | null> {
+    await this.init();
+    return (
+      this.db
+        .select()
+        .from(reconciliationLog)
+        .where(eq(reconciliationLog.userId, userId))
+        .orderBy(desc(reconciliationLog.checkedAt), desc(reconciliationLog.id))
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
+  async getReconciliationHistory(userId: number, limit: number): Promise<ReconciliationLogRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(reconciliationLog)
+      .where(eq(reconciliationLog.userId, userId))
+      .orderBy(desc(reconciliationLog.checkedAt), desc(reconciliationLog.id))
+      .limit(Math.max(1, limit))
+      .all();
+  }
+
+  // ============================================================
+  // EXTERNAL API KEYS METHODS
+  // ============================================================
+
+  async getExternalApiKeys(): Promise<ExternalApiKeysRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(externalApiKeys)
+      .where(eq(externalApiKeys.id, 1))
+      .get();
+  }
+
+  async saveExternalApiKeys(keys: {
+    finnhubApiKey?: string;
+  }): Promise<void> {
+    await this.init();
+    const now = new Date().toISOString();
+    const existing = await this.getExternalApiKeys();
+
+    if (existing) {
+      this.db
+        .update(externalApiKeys)
+        .set({
+          finnhubApiKey: keys.finnhubApiKey ?? existing.finnhubApiKey,
+          updatedAt: now,
+        })
+        .where(eq(externalApiKeys.id, 1))
+        .run();
+    } else {
+      this.db
+        .insert(externalApiKeys)
+        .values({
+          id: 1,
+          finnhubApiKey: keys.finnhubApiKey ?? null,
+          updatedAt: now,
+        })
+        .run();
+    }
+
+    const mlRuntimeRows = this.db.select().from(mlRuntimeConfig).where(eq(mlRuntimeConfig.id, 1)).all();
+    if (mlRuntimeRows.length === 0) {
+      this.db.insert(mlRuntimeConfig).values({
+        id: 1,
+        liveModel: "heuristic-v1",
+        shadowModel: "logistic-v1",
+        shadowModeEnabled: 1,
+        promotedAt: null,
+        updatedAt: now,
+      }).run();
+    }
+  }
+
+  async clearExternalApiKeys(): Promise<void> {
+    await this.init();
+    this.db.delete(externalApiKeys).where(eq(externalApiKeys.id, 1)).run();
+  }
+
+  async getLatestMlModel(userId = 1): Promise<MlModelRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(mlModels)
+      .where(eq(mlModels.userId, userId))
+      .orderBy(desc(mlModels.trainedAt), desc(mlModels.id))
+      .limit(1)
+      .get();
+  }
+
+  async getMlModel(version: string, userId = 1): Promise<MlModelRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(mlModels)
+      .where(sql`${mlModels.version} = ${version} and ${mlModels.userId} = ${userId}`)
+      .orderBy(desc(mlModels.trainedAt), desc(mlModels.id))
+      .limit(1)
+      .get();
+  }
+
+  async saveMlModel(model: InsertMlModel, userId = 1): Promise<MlModelRow> {
+    await this.init();
+    return this.db
+      .insert(mlModels)
+      .values({
+        userId,
+        version: model.version,
+        modelType: model.modelType,
+        featureNamesJson: model.featureNamesJson,
+        droppedFeatureNamesJson: model.droppedFeatureNamesJson,
+        coefficientsJson: model.coefficientsJson,
+        intercept: model.intercept,
+        normalizationJson: model.normalizationJson,
+        trainSampleCount: model.trainSampleCount,
+        holdoutSampleCount: model.holdoutSampleCount,
+        trainAuc: model.trainAuc ?? null,
+        holdoutAuc: model.holdoutAuc ?? null,
+        trainBrier: model.trainBrier ?? null,
+        holdoutBrier: model.holdoutBrier ?? null,
+        metadataJson: model.metadataJson ?? null,
+        reportJson: model.reportJson ?? null,
+        trainedAt: model.trainedAt,
+      })
+      .returning()
+      .get();
+  }
+
+  async getLatestSignalMlModel(userId = 1): Promise<SignalMlModelRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(signalMlModels)
+      .where(eq(signalMlModels.userId, userId))
+      .orderBy(desc(signalMlModels.trainedAt), desc(signalMlModels.id))
+      .limit(1)
+      .get();
+  }
+
+  async getSignalMlModel(version: string, userId = 1): Promise<SignalMlModelRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(signalMlModels)
+      .where(sql`${signalMlModels.version} = ${version} and ${signalMlModels.userId} = ${userId}`)
+      .orderBy(desc(signalMlModels.trainedAt), desc(signalMlModels.id))
+      .limit(1)
+      .get();
+  }
+
+  async saveSignalMlModel(model: InsertSignalMlModel, userId = 1): Promise<SignalMlModelRow> {
+    await this.init();
+    return this.db
+      .insert(signalMlModels)
+      .values({
+        userId,
+        version: model.version,
+        modelType: model.modelType,
+        featureNamesJson: model.featureNamesJson,
+        droppedFeatureNamesJson: model.droppedFeatureNamesJson,
+        coefficientsJson: model.coefficientsJson,
+        intercept: model.intercept,
+        normalizationJson: model.normalizationJson,
+        trainSampleCount: model.trainSampleCount,
+        holdoutSampleCount: model.holdoutSampleCount,
+        trainAuc: model.trainAuc ?? null,
+        holdoutAuc: model.holdoutAuc ?? null,
+        trainBrier: model.trainBrier ?? null,
+        holdoutBrier: model.holdoutBrier ?? null,
+        metadataJson: model.metadataJson ?? null,
+        reportJson: model.reportJson ?? null,
+        trainedAt: model.trainedAt,
+      })
+      .returning()
+      .get();
+  }
+
+  async getMlSummaryCache(userId: number): Promise<Pick<MlSummaryCacheRow, "payload" | "computedAt"> | null> {
+    await this.init();
+    const row = this.sqlite
+      .prepare(
+        `
+        select payload, computed_at as computedAt
+        from ml_summary_cache
+        where user_id = @userId
+        limit 1
+        `,
+      )
+      .get({ userId }) as Pick<MlSummaryCacheRow, "payload" | "computedAt"> | undefined;
+    return row ?? null;
+  }
+
+  async setMlSummaryCache(userId: number, payload: string): Promise<void> {
+    await this.init();
+    const computedAt = new Date().toISOString();
+    this.sqlite
+      .prepare(
+        `
+        insert into ml_summary_cache (user_id, payload, computed_at)
+        values (@userId, @payload, @computedAt)
+        on conflict(user_id) do update set
+          payload = excluded.payload,
+          computed_at = excluded.computed_at
+        `,
+      )
+      .run({ userId, payload, computedAt });
+  }
+
+  async getExternalDataCache(
+    userId: number,
+    kind: string,
+    provider: string,
+    subjectKey: string,
+  ): Promise<ExternalDataCacheRow | null> {
+    await this.init();
+    const row = this.sqlite
+      .prepare(
+        `
+        select
+          id,
+          user_id as userId,
+          kind,
+          provider,
+          subject_key as subjectKey,
+          payload_json as payloadJson,
+          fetched_at as fetchedAt,
+          expires_at as expiresAt,
+          source_version as sourceVersion,
+          error_message as errorMessage
+        from external_data_cache
+        where user_id = @userId
+          and kind = @kind
+          and provider = @provider
+          and subject_key = @subjectKey
+        limit 1
+        `,
+      )
+      .get({ userId, kind, provider, subjectKey }) as ExternalDataCacheRow | undefined;
+    return row ?? null;
+  }
+
+  async setExternalDataCache(
+    entry: InsertExternalDataCache & { userId: number },
+  ): Promise<ExternalDataCacheRow> {
+    await this.init();
+    this.sqlite
+      .prepare(
+        `
+        insert into external_data_cache (
+          user_id,
+          kind,
+          provider,
+          subject_key,
+          payload_json,
+          fetched_at,
+          expires_at,
+          source_version,
+          error_message
+        ) values (
+          @userId,
+          @kind,
+          @provider,
+          @subjectKey,
+          @payloadJson,
+          @fetchedAt,
+          @expiresAt,
+          @sourceVersion,
+          @errorMessage
+        )
+        on conflict(user_id, kind, provider, subject_key) do update set
+          payload_json = excluded.payload_json,
+          fetched_at = excluded.fetched_at,
+          expires_at = excluded.expires_at,
+          source_version = excluded.source_version,
+          error_message = excluded.error_message
+        `,
+      )
+      .run({
+        userId: entry.userId,
+        kind: entry.kind,
+        provider: entry.provider,
+        subjectKey: entry.subjectKey,
+        payloadJson: entry.payloadJson,
+        fetchedAt: entry.fetchedAt,
+        expiresAt: entry.expiresAt,
+        sourceVersion: entry.sourceVersion ?? null,
+        errorMessage: entry.errorMessage ?? null,
+      });
+
+    const row = await this.getExternalDataCache(
+      entry.userId,
+      entry.kind,
+      entry.provider,
+      entry.subjectKey,
+    );
+    if (!row) throw new Error("Failed to upsert external data cache");
+    return row;
+  }
+
+  async pruneExpiredExternalDataCache(nowIso: string): Promise<number> {
+    await this.init();
+    const result = this.sqlite
+      .prepare(`delete from external_data_cache where expires_at < @nowIso`)
+      .run({ nowIso });
+    return Number(result.changes ?? 0);
+  }
+
+  async getHistoricalBars(
+    userId: number,
+    symbol: string,
+    timeframe: string,
+    startIso: string,
+    endIso: string,
+  ): Promise<HistoricalBarCacheRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(historicalBarCache)
+      .where(
+        sql`${historicalBarCache.userId} = ${userId}
+          and ${historicalBarCache.symbol} = ${symbol}
+          and ${historicalBarCache.timeframe} = ${timeframe}
+          and ${historicalBarCache.timestamp} >= ${startIso}
+          and ${historicalBarCache.timestamp} <= ${endIso}`,
+      )
+      .orderBy(asc(historicalBarCache.timestamp))
+      .all();
+  }
+
+  async upsertHistoricalBars(
+    userId: number,
+    rows: Array<InsertHistoricalBarCache>,
+  ): Promise<number> {
+    await this.init();
+    if (rows.length === 0) return 0;
+
+    const statement = this.sqlite.prepare(`
+      insert into historical_bar_cache (
+        user_id,
+        symbol,
+        asset_type,
+        timeframe,
+        timestamp,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        fetched_at
+      ) values (
+        @userId,
+        @symbol,
+        @assetType,
+        @timeframe,
+        @timestamp,
+        @open,
+        @high,
+        @low,
+        @close,
+        @volume,
+        @fetchedAt
+      )
+      on conflict(user_id, symbol, timeframe, timestamp) do update set
+        asset_type = excluded.asset_type,
+        open = excluded.open,
+        high = excluded.high,
+        low = excluded.low,
+        close = excluded.close,
+        volume = excluded.volume,
+        fetched_at = excluded.fetched_at
+    `);
+
+    const run = this.sqlite.transaction((entries: Array<InsertHistoricalBarCache>) => {
+      for (const row of entries) {
+        statement.run({
+          userId,
+          symbol: row.symbol,
+          assetType: row.assetType ?? "stock",
+          timeframe: row.timeframe,
+          timestamp: row.timestamp,
+          open: row.open,
+          high: row.high,
+          low: row.low,
+          close: row.close,
+          volume: row.volume,
+          fetchedAt: row.fetchedAt,
+        });
+      }
+    });
+    run(rows);
+    return rows.length;
+  }
+
+  async createBacktestRun(run: InsertBacktestRun, userId = 1): Promise<BacktestRunRow> {
+    await this.init();
+    return this.db
+      .insert(backtestRuns)
+      .values({
+        userId,
+        kind: run.kind,
+        status: run.status,
+        configJson: run.configJson,
+        resultJson: run.resultJson ?? null,
+        summaryJson: run.summaryJson ?? null,
+        progressJson: run.progressJson ?? null,
+        errorMessage: run.errorMessage ?? null,
+        createdAt: run.createdAt,
+        startedAt: run.startedAt ?? null,
+        completedAt: run.completedAt ?? null,
+        trainingGeneratedAt: run.trainingGeneratedAt ?? null,
+      })
+      .returning()
+      .get();
+  }
+
+  async updateBacktestRun(
+    id: number,
+    updates: Partial<BacktestRunRow>,
+    userId = 1,
+  ): Promise<BacktestRunRow | undefined> {
+    await this.init();
+    const existing = await this.getBacktestRun(id, userId);
+    if (!existing) return undefined;
+    const { id: _rowId, ...data } = { ...existing, ...updates };
+    return this.db
+      .update(backtestRuns)
+      .set(data)
+      .where(sql`${backtestRuns.id} = ${id} and ${backtestRuns.userId} = ${userId}`)
+      .returning()
+      .get();
+  }
+
+  async getBacktestRun(id: number, userId = 1): Promise<BacktestRunRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(backtestRuns)
+      .where(sql`${backtestRuns.id} = ${id} and ${backtestRuns.userId} = ${userId}`)
+      .limit(1)
+      .get();
+  }
+
+  async getLatestBacktestRun(kind: BacktestRunKind, userId = 1): Promise<BacktestRunRow | undefined> {
+    await this.init();
+    return this.db
+      .select()
+      .from(backtestRuns)
+      .where(sql`${backtestRuns.userId} = ${userId} and ${backtestRuns.kind} = ${kind}`)
+      .orderBy(desc(backtestRuns.createdAt), desc(backtestRuns.id))
+      .limit(1)
+      .get();
+  }
+
+  async listBacktestRuns(
+    userId: number,
+    options?: { kind?: BacktestRunKind; limit?: number },
+  ): Promise<BacktestRunRow[]> {
+    await this.init();
+    const safeLimit = Math.max(1, options?.limit ?? 50);
+    if (options?.kind) {
+      return this.db
+        .select()
+        .from(backtestRuns)
+        .where(sql`${backtestRuns.userId} = ${userId} and ${backtestRuns.kind} = ${options.kind}`)
+        .orderBy(desc(backtestRuns.createdAt), desc(backtestRuns.id))
+        .limit(safeLimit)
+        .all();
+    }
+    return this.db
+      .select()
+      .from(backtestRuns)
+      .where(eq(backtestRuns.userId, userId))
+      .orderBy(desc(backtestRuns.createdAt), desc(backtestRuns.id))
+      .limit(safeLimit)
+      .all();
+  }
+
+  async saveBacktestProgress(
+    runId: number,
+    progress: BacktestRunProgress,
+    userId = 1,
+  ): Promise<void> {
+    await this.init();
+    this.sqlite
+      .prepare(`
+        update backtest_runs
+        set progress_json = @progressJson
+        where id = @runId and user_id = @userId
+      `)
+      .run({
+        runId,
+        userId,
+        progressJson: JSON.stringify(progress),
+      });
+  }
+
+  async createBacktestTrainingExamples(
+    rows: Array<InsertBacktestTrainingExample>,
+    userId = 1,
+  ): Promise<number> {
+    await this.init();
+    if (rows.length === 0) return 0;
+    const run = this.sqlite.transaction((entries: Array<InsertBacktestTrainingExample>) => {
+      for (const row of entries) {
+        this.db.insert(backtestTrainingExamples).values({
+          userId,
+          runId: row.runId,
+          source: row.source ?? "backtest",
+          quality: row.quality ?? "medium",
+          symbol: row.symbol,
+          strategy: row.strategy,
+          side: row.side,
+          outcome: row.outcome,
+          entryTime: row.entryTime,
+          exitTime: row.exitTime,
+          entryPrice: row.entryPrice,
+          exitPrice: row.exitPrice,
+          pnl: row.pnl,
+          holdBars: row.holdBars,
+          regime: row.regime,
+          mlProbability: row.mlProbability ?? null,
+          mlFeaturesJson: row.mlFeaturesJson,
+          createdAt: row.createdAt,
+        }).run();
+      }
+    });
+    run(rows);
+    return rows.length;
+  }
+
+  async getBacktestTrainingExamples(
+    userId: number,
+    options?: { runId?: number; limit?: number },
+  ): Promise<BacktestTrainingExampleRow[]> {
+    await this.init();
+    const safeLimit = Math.max(1, options?.limit ?? 5000);
+    if (options?.runId != null) {
+      return this.db
+        .select()
+        .from(backtestTrainingExamples)
+        .where(
+          sql`${backtestTrainingExamples.userId} = ${userId}
+            and ${backtestTrainingExamples.runId} = ${options.runId}`,
+        )
+        .orderBy(asc(backtestTrainingExamples.entryTime), asc(backtestTrainingExamples.id))
+        .limit(safeLimit)
+        .all();
+    }
+    return this.db
+      .select()
+      .from(backtestTrainingExamples)
+      .where(eq(backtestTrainingExamples.userId, userId))
+      .orderBy(asc(backtestTrainingExamples.entryTime), asc(backtestTrainingExamples.id))
+      .limit(safeLimit)
+      .all();
+  }
+
+  async getRecentShadowEvaluations(limit = 250, userId = 1): Promise<ShadowEvaluationRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(shadowEvaluations)
+      .where(eq(shadowEvaluations.userId, userId))
+      .orderBy(desc(shadowEvaluations.id))
+      .limit(limit)
+      .all();
+  }
+
+  async getResolvedShadowEvaluations(limit = 200, userId = 1): Promise<ShadowEvaluationRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(shadowEvaluations)
+      .where(sql`${shadowEvaluations.userId} = ${userId} and ${shadowEvaluations.tradeId} is not null and ${shadowEvaluations.outcome} is not null and ${shadowEvaluations.resolvedAt} is not null`)
+      .orderBy(desc(shadowEvaluations.id))
+      .limit(limit)
+      .all();
+  }
+
+  async createShadowEvaluation(evaluation: InsertShadowEvaluation, userId = 1): Promise<ShadowEvaluationRow> {
+    await this.init();
+    return this.db
+      .insert(shadowEvaluations)
+      .values({
+        userId,
+        tradeId: evaluation.tradeId ?? null,
+        symbol: evaluation.symbol,
+        strategy: evaluation.strategy,
+        direction: evaluation.direction,
+        strength: evaluation.strength,
+        liveModel: evaluation.liveModel,
+        liveProbability: evaluation.liveProbability,
+        liveDecision: evaluation.liveDecision,
+        heuristicProbability: evaluation.heuristicProbability,
+        heuristicDecision: evaluation.heuristicDecision,
+        logisticProbability: evaluation.logisticProbability ?? null,
+        logisticDecision: evaluation.logisticDecision ?? null,
+        agreedOnDecision: evaluation.agreedOnDecision ?? 0,
+        outcome: evaluation.outcome ?? null,
+        pnl: evaluation.pnl ?? null,
+        entryTime: evaluation.entryTime,
+        resolvedAt: evaluation.resolvedAt ?? null,
+      })
+      .returning()
+      .get();
+  }
+
+  async updateShadowEvaluation(
+    id: number,
+    updates: Partial<ShadowEvaluationRow>,
+    userId = 1,
+  ): Promise<ShadowEvaluationRow | undefined> {
+    await this.init();
+    const existing = this.db
+      .select()
+      .from(shadowEvaluations)
+      .where(sql`${shadowEvaluations.id} = ${id} and ${shadowEvaluations.userId} = ${userId}`)
+      .limit(1)
+      .get();
+    if (!existing) return undefined;
+    const merged = { ...existing, ...updates };
+    const { id: _rowId, ...data } = merged;
+    return this.db
+      .update(shadowEvaluations)
+      .set(data)
+      .where(sql`${shadowEvaluations.id} = ${id} and ${shadowEvaluations.userId} = ${userId}`)
+      .returning()
+      .get();
+  }
+
+  async resolveShadowEvaluationsForTrade(
+    tradeId: number,
+    resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
+    userId = 1,
+  ): Promise<number> {
+    await this.init();
+    const result = this.db
+      .update(shadowEvaluations)
+      .set({
+        outcome: resolution.outcome,
+        pnl: resolution.pnl,
+        resolvedAt: resolution.resolvedAt,
+      })
+      .where(sql`${shadowEvaluations.tradeId} = ${tradeId} and ${shadowEvaluations.userId} = ${userId}`)
+      .run();
+    return result.changes ?? 0;
+  }
+
+  async getMlRuntimeConfig(userId = 1): Promise<MlRuntimeConfigRow> {
+    await this.init();
+    const row = this.db
+      .select()
+      .from(mlRuntimeConfig)
+      .where(eq(mlRuntimeConfig.userId, userId))
+      .limit(1)
+      .get();
+    if (row) return row;
+    const now = new Date().toISOString();
+    return this.db
+      .insert(mlRuntimeConfig)
+      .values({
+        userId,
+        liveModel: "heuristic-v1",
+        shadowModel: "logistic-v1",
+        shadowModeEnabled: 1,
+        promotedAt: null,
+        updatedAt: now,
+      })
+      .returning()
+      .get();
+  }
+
+  async saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>, userId = 1): Promise<MlRuntimeConfigRow> {
+    await this.init();
+    const current = await this.getMlRuntimeConfig(userId);
+    const merged = {
+      ...current,
+      ...config,
+      userId,
+      updatedAt: config.updatedAt ?? new Date().toISOString(),
+    };
+    return this.db
+      .update(mlRuntimeConfig)
+      .set({
+        liveModel: merged.liveModel,
+        shadowModel: merged.shadowModel,
+        shadowModeEnabled: merged.shadowModeEnabled,
+        promotedAt: merged.promotedAt,
+        updatedAt: merged.updatedAt,
+      })
+      .where(eq(mlRuntimeConfig.userId, userId))
+      .returning()
+      .get() ?? current;
+  }
+
+  async getUserTuningConfig(userId = 1): Promise<UserTuningConfigRow | null> {
+    await this.init();
+    return (
+      this.db
+        .select()
+        .from(userTuningConfig)
+        .where(eq(userTuningConfig.userId, userId))
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
+  async saveUserTuningConfig(settingsJson: string, userId = 1): Promise<UserTuningConfigRow> {
+    await this.init();
+    const now = new Date().toISOString();
+    return this.db
+      .insert(userTuningConfig)
+      .values({
+        userId,
+        settingsJson,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: userTuningConfig.userId,
+        set: {
+          settingsJson,
+          updatedAt: now,
+        },
+      })
+      .returning()
+      .get();
+  }
+
+  async clearUserTuningConfig(userId = 1): Promise<void> {
+    await this.init();
+    this.db.delete(userTuningConfig).where(eq(userTuningConfig.userId, userId)).run();
+  }
+
+  async getCircuitBreakerState(date: string, userId = 1): Promise<CircuitBreakerStateRow | null> {
+    await this.init();
+    return (
+      this.db
+        .select()
+        .from(circuitBreakerState)
+        .where(sql`${circuitBreakerState.date} = ${date} and ${circuitBreakerState.userId} = ${userId}`)
+        .orderBy(desc(circuitBreakerState.updatedAt), desc(circuitBreakerState.id))
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
+  async upsertCircuitBreakerState(
+    state: Partial<InsertCircuitBreakerState> & { date: string },
+    userId = 1,
+  ): Promise<CircuitBreakerStateRow> {
+    await this.init();
+    const existing = await this.getCircuitBreakerState(state.date, userId);
+    if (existing) {
+      const merged = {
+        ...existing,
+        ...state,
+        updatedAt: state.updatedAt ?? new Date().toISOString(),
+      };
+      const { id, ...data } = merged;
+      return this.db
+        .update(circuitBreakerState)
+        .set(data)
+        .where(sql`${circuitBreakerState.id} = ${id} and ${circuitBreakerState.userId} = ${userId}`)
+        .returning()
+        .get();
+    }
+
+    return this.db
+      .insert(circuitBreakerState)
+      .values({
+        userId,
+        date: state.date,
+        status: state.status ?? "active",
+        tripReason: state.tripReason ?? null,
+        tripTime: state.tripTime ?? null,
+        resumeTime: state.resumeTime ?? null,
+        lastResetTime: state.lastResetTime ?? null,
+        dailyStartEquity: state.dailyStartEquity ?? null,
+        currentEquity: state.currentEquity ?? null,
+        dailyLossPct: state.dailyLossPct ?? null,
+        consecutiveLosses: state.consecutiveLosses ?? 0,
+        tradesBlockedToday: state.tradesBlockedToday ?? 0,
+        manualResetsToday: state.manualResetsToday ?? 0,
+        updatedAt: state.updatedAt ?? new Date().toISOString(),
+      })
+      .returning()
+      .get();
+  }
+
+  async checkpointWal(): Promise<void> {
+    await this.init();
+    this.sqlite.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+  }
+
+  async incrementCircuitBreakerBlockedTrades(date: string, userId = 1): Promise<CircuitBreakerStateRow> {
+    await this.init();
+    const existing = await this.getCircuitBreakerState(date, userId);
+    return this.upsertCircuitBreakerState({
+      date,
+      status: existing?.status ?? "active",
+      tradesBlockedToday: (existing?.tradesBlockedToday ?? 0) + 1,
+    }, userId);
+  }
+
+  async markDeferredLiquidation(symbol: string, reason: string, userId = 1): Promise<DeferredLiquidationRow> {
+    await this.init();
+    const now = new Date().toISOString();
+    const existing = this.db
+      .select()
+      .from(deferredLiquidations)
+      .where(sql`${deferredLiquidations.symbol} = ${symbol} and ${deferredLiquidations.userId} = ${userId}`)
+      .limit(1)
+      .get();
+    if (existing) {
+      return this.db
+        .update(deferredLiquidations)
+        .set({
+          reason,
+          updatedAt: now,
+        })
+        .where(sql`${deferredLiquidations.id} = ${existing.id} and ${deferredLiquidations.userId} = ${userId}`)
+        .returning()
+        .get();
+    }
+
+    return this.db
+      .insert(deferredLiquidations)
+      .values({
+        userId,
+        symbol,
+        reason,
+        requestedAt: now,
+        updatedAt: now,
+      })
+      .returning()
+      .get();
+  }
+
+  async getDeferredLiquidations(userId = 1): Promise<DeferredLiquidationRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(deferredLiquidations)
+      .where(eq(deferredLiquidations.userId, userId))
+      .orderBy(asc(deferredLiquidations.requestedAt), asc(deferredLiquidations.id))
+      .all();
+  }
+
+  async clearDeferredLiquidation(symbol: string, userId = 1): Promise<void> {
+    await this.init();
+    this.db.delete(deferredLiquidations).where(sql`${deferredLiquidations.symbol} = ${symbol} and ${deferredLiquidations.userId} = ${userId}`).run();
+  }
+
+  async logWeightRecommendationAction(
+    entry: InsertWeightRecommendationLog,
+    userId = 1,
+  ): Promise<WeightRecommendationLogRow> {
+    await this.init();
+    return this.db
+      .insert(weightRecommendationLog)
+      .values({
+        userId,
+        generatedAt: entry.generatedAt,
+        strategy: entry.strategy,
+        regime: entry.regime,
+        previousWeight: entry.previousWeight,
+        recommendedWeight: entry.recommendedWeight,
+        action: entry.action,
+        actionAt: entry.actionAt ?? null,
+        confidence: entry.confidence,
+        sampleSize: entry.sampleSize,
+        winRateInRegime: entry.winRateInRegime,
+      })
+      .returning()
+      .get();
+  }
+
+  async getWeightRecommendationLogSince(sinceIso: string, userId = 1): Promise<WeightRecommendationLogRow[]> {
+    await this.init();
+    const rows = this.db
+      .select()
+      .from(weightRecommendationLog)
+      .where(eq(weightRecommendationLog.userId, userId))
+      .orderBy(desc(weightRecommendationLog.actionAt), desc(weightRecommendationLog.generatedAt), desc(weightRecommendationLog.id))
+      .all();
+    const sinceMs = new Date(sinceIso).getTime();
+    return rows.filter((row) => {
+      const rowMs = new Date(row.actionAt ?? row.generatedAt).getTime();
+      return Number.isFinite(rowMs) && rowMs >= sinceMs;
+    });
+  }
+}

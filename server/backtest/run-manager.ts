@@ -1,0 +1,227 @@
+import { storage } from "../storage";
+import { runBacktest } from "./signal-replayer";
+import { runWalkForward } from "./walk-forward";
+import type {
+  BacktestConfig,
+  BacktestRunKind,
+  BacktestRunProgress,
+  BacktestRunStatus,
+  WalkForwardConfig,
+} from "./types";
+
+interface ActiveBacktestJob {
+  runId: number;
+  userId: number;
+  kind: BacktestRunKind;
+  status: BacktestRunStatus;
+  progress: BacktestRunProgress;
+  startedAt: string;
+  completedAt: string | null;
+  errorMessage: string | null;
+}
+
+const activeJobs = new Map<string, ActiveBacktestJob>();
+
+function key(userId: number, kind: BacktestRunKind): string {
+  return `${userId}:${kind}`;
+}
+
+function buildInitialProgress(message: string): BacktestRunProgress {
+  return {
+    phase: "fetching_history",
+    currentSymbol: null,
+    currentDate: null,
+    symbolsProcessed: 0,
+    totalSymbols: 0,
+    tradesGenerated: 0,
+    progressPct: 0,
+    message,
+  };
+}
+
+function buildSummaryJson(kind: BacktestRunKind, result: any): string {
+  if (kind === "backtest") {
+    return JSON.stringify({
+      kind,
+      generatedAt: result.generatedAt,
+      summary: result.summary,
+      tradeCount: result.trades?.length ?? 0,
+      notes: result.notes ?? [],
+    });
+  }
+  return JSON.stringify({
+    kind,
+    generatedAt: result.generatedAt,
+    consistency: result.consistency,
+    aggregateSummary: result.aggregateTestResult?.summary ?? null,
+    foldCount: result.folds?.length ?? 0,
+    notes: result.notes ?? [],
+  });
+}
+
+export function getBacktestJobStatus(userId: number, kind?: BacktestRunKind): ActiveBacktestJob | null {
+  if (kind) {
+    return activeJobs.get(key(userId, kind)) ?? null;
+  }
+  return activeJobs.get(key(userId, "backtest")) ?? activeJobs.get(key(userId, "walk_forward")) ?? null;
+}
+
+async function launchJob(
+  userId: number,
+  kind: BacktestRunKind,
+  config: unknown,
+  runner: (progress: (progress: BacktestRunProgress) => Promise<void>) => Promise<any>,
+): Promise<{ runId: number }> {
+  const activeKey = key(userId, kind);
+  const existing = activeJobs.get(activeKey);
+  if (existing && (existing.status === "queued" || existing.status === "running")) {
+    throw new Error(`A ${kind} run is already active.`);
+  }
+
+  const createdAt = new Date().toISOString();
+  const progress = buildInitialProgress(kind === "backtest" ? "Queued backtest run" : "Queued walk-forward run");
+  const run = await storage.createBacktestRun({
+    kind,
+    status: "queued",
+    configJson: JSON.stringify(config),
+    progressJson: JSON.stringify(progress),
+    createdAt,
+  }, userId);
+
+  activeJobs.set(activeKey, {
+    runId: run.id,
+    userId,
+    kind,
+    status: "queued",
+    progress,
+    startedAt: createdAt,
+    completedAt: null,
+    errorMessage: null,
+  });
+
+  void (async () => {
+    try {
+      const startedAt = new Date().toISOString();
+      activeJobs.set(activeKey, {
+        runId: run.id,
+        userId,
+        kind,
+        status: "running",
+        progress,
+        startedAt,
+        completedAt: null,
+        errorMessage: null,
+      });
+      await storage.updateBacktestRun(
+        run.id,
+        {
+          status: "running",
+          startedAt,
+        },
+        userId,
+      );
+
+      const result = await runner(async (nextProgress) => {
+        activeJobs.set(activeKey, {
+          runId: run.id,
+          userId,
+          kind,
+          status: nextProgress.phase === "failed" ? "failed" : "running",
+          progress: nextProgress,
+          startedAt,
+          completedAt: null,
+          errorMessage: null,
+        });
+        await storage.saveBacktestProgress(run.id, nextProgress, userId);
+      });
+
+      const completedAt = new Date().toISOString();
+      await storage.updateBacktestRun(
+        run.id,
+        {
+          status: "completed",
+          resultJson: JSON.stringify(result),
+          summaryJson: buildSummaryJson(kind, result),
+          completedAt,
+          progressJson: JSON.stringify({
+            ...progress,
+            phase: "completed",
+            progressPct: 100,
+            message: `${kind} completed`,
+          }),
+        },
+        userId,
+      );
+      activeJobs.set(activeKey, {
+        runId: run.id,
+        userId,
+        kind,
+        status: "completed",
+        progress: {
+          ...progress,
+          phase: "completed",
+          progressPct: 100,
+          message: `${kind} completed`,
+        },
+        startedAt,
+        completedAt,
+        errorMessage: null,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const completedAt = new Date().toISOString();
+      await storage.updateBacktestRun(
+        run.id,
+        {
+          status: "failed",
+          errorMessage: message,
+          completedAt,
+          progressJson: JSON.stringify({
+            ...progress,
+            phase: "failed",
+            progressPct: 100,
+            message,
+          }),
+        },
+        userId,
+      );
+      activeJobs.set(activeKey, {
+        runId: run.id,
+        userId,
+        kind,
+        status: "failed",
+        progress: {
+          ...progress,
+          phase: "failed",
+          progressPct: 100,
+          message,
+        },
+        startedAt: createdAt,
+        completedAt,
+        errorMessage: message,
+      });
+    }
+  })();
+
+  return { runId: run.id };
+}
+
+export async function startBacktestRun(
+  userId: number,
+  config: BacktestConfig,
+): Promise<{ runId: number }> {
+  return launchJob(userId, "backtest", config, async (progress) => runBacktest(config, userId, progress));
+}
+
+export async function startWalkForwardRun(
+  userId: number,
+  config: BacktestConfig,
+  walkForwardConfig: WalkForwardConfig,
+): Promise<{ runId: number }> {
+  return launchJob(
+    userId,
+    "walk_forward",
+    { backtestConfig: config, walkForwardConfig },
+    async (progress) => runWalkForward(config, walkForwardConfig, userId, progress),
+  );
+}

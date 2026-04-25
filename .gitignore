@@ -1,0 +1,26 @@
+node_modules
+.env
+logs
+dist
+
+# SQLite — local only. Do not commit: holds app state and may include Alpaca keys (Admin tab).
+*.db
+*.db-wal
+*.db-shm
+data/*
+!data/.gitkeep
+
+.DS_Store
+server/public
+vite.config.ts.*
+*.tar.gz
+
+# Claude development notes (private)
+CLAUDE.md
+CLAUDE*.md
+.claude/
+
+# Local Codex/external workspaces and restart logs
+.codex-origin-main/
+.external/
+restart-watch.log

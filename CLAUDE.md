@@ -1,0 +1,948 @@
+# TradeBot AI - Claude Development Notes
+
+## Overview
+TradeBot AI is an authenticated paper-trading workspace built with React, Express, SQLite, and TypeScript. It supports stocks, crypto, and options-aware workflows on Alpaca, with per-user sessions, per-user broker credentials, per-user tuning, risk controls, analytics, and a multi-user live runtime designed for a small controlled deployment.
+
+Primary product direction:
+- keep the trading workspace fast and operator-friendly
+- improve signal quality through sentiment, regime, and ML overlays
+- protect the account with circuit breakers, reconciliation, and safer runtime behavior
+
+## Current Architecture
+
+### Backend
+- Express 5 + TypeScript  
+- Drizzle ORM + better-sqlite3
+- SQLite persistence
+- Alpaca REST + WebSocket integration
+- Trading engine in `server/trading-engine.ts`
+- Engine bootstrap/orchestration in `server/engine-manager.ts`
+- One engine worker process per active user via `server/engine-worker.ts`
+
+### Frontend
+- React 18
+- TanStack Query
+- Wouter
+- Tailwind + shadcn/ui
+- Recharts for analytics
+
+### Auth and User Model
+- Login is username/password only
+- Sessions are server-side and stored in SQLite
+- Cookie name: `tradebot_session`
+- Core auth routes:
+  - `POST /api/auth/login`
+  - `POST /api/auth/logout`
+  - `GET /api/auth/me`
+- Most `/api/*` routes are now protected by `requireAuth`
+- User management is CLI-driven only; there is no public signup flow
+- User Alpaca credentials are stored on the user row and resolved server-side
+- Active users auto-start their own engine workers on boot
+
+Important runtime note:
+- user data, broker/admin routes, and most trading state are user-scoped
+- live trading now runs concurrently through one worker process per active user
+- major trading/runtime tuning is loaded per user before that worker boots the engine
+- this is meant for a small controlled deployment, not a large horizontally scaled SaaS architecture
+
+## Key Files
+
+```text
+server/
+  index.ts                 Express boot + startup sequencing
+  routes.ts                API routes, auth, admin actions
+  trading-engine.ts        Signal generation, execution, reconciliation
+  engine-manager.ts        User engine process manager
+  engine-worker.ts         Per-user live trading worker bootstrap
+  alpaca-client.ts         Alpaca REST helpers and credential resolution
+  alpaca-market-stream.ts  Market data streaming
+  storage.ts               Storage init + memory implementation
+  db-storage.ts            SQLite implementation
+  auth/auth.ts             Password hashing, session cookie, requireAuth
+  tuning-config.ts         Per-user tuning schema/defaults/validation
+  default-watchlists.ts    Shared default stock/crypto universes
+  canada/                  TSX/TSXV daily data, Canadian signals, CAD paper ledger
+  backtest/                Historical replay, walk-forward, automation runner
+  ml/model-training.ts     ML training and feature backfill
+client/src/
+  App.tsx                  Auth gate + route shell
+  pages/login.tsx          Login screen
+  pages/dashboard.tsx      Main operator dashboard + Admin tuning UI
+  pages/analytics.tsx      Performance analytics workspace
+  pages/backtest.tsx       Historical replay, walk-forward, live-readiness UI
+  lib/auth.tsx             Frontend auth bootstrap/context
+shared/
+  schema.ts                Drizzle schema and shared types
+  indicators/tradingview-hybrid.ts
+                           Native QQE MOD + SSL Hybrid calculations shared by server/UI
+```
+
+### Default Trading Universe
+- `server/default-watchlists.ts` contains the shared default symbols used when a user has no saved Admin tuning watchlist
+- the stock defaults include a Canada-focused sleeve of Alpaca-supported US-listed Canadian names/ADRs/ETFs
+- examples: `EWC`, `RY`, `TD`, `BNS`, `BMO`, `SHOP`, `ENB`, `TRP`, `CNQ`, `SU`, `CNI`, `CP`, `WCN`, `NTR`, `TECK`, `AEM`, `FNV`, `BCE`, `GIB`, `CLS`, `DOOO`
+- native TSX symbols such as `HPS.A` are intentionally not in the executable Alpaca universe because Alpaca equity data/trading is US stocks/ETFs/ADRs
+- native TSX/TSXV symbols now live in the separate Canada paper lane, not in Alpaca execution
+- the Canada paper lane writes `assetType=ca_stock` signals and tracks CAD paper trades in `canada_paper_trades`
+
+### Canada Paper Lane
+- files:
+  - `server/canada/canada-config.ts`
+  - `server/canada/canada-market-data.ts`
+  - `server/canada/canada-indicators.ts`
+  - `server/canada/canada-paper-trading.ts`
+- routes:
+  - `GET /api/canada/summary`
+  - `POST /api/canada/run`
+- table:
+  - `canada_paper_trades`
+- this lane is intentionally paper-only and must not route through Alpaca
+- it fetches daily TSX/TSXV bars from either Alpha Vantage or FMP using free API keys
+- it mirrors Canada candidates into the normal `signals` table with `assetType=ca_stock`
+- Canadian P&L is CAD-only and must not be mixed into Alpaca USD account/circuit-breaker math
+- default provider mapping:
+  - Alpha Vantage TSX: `SHOP` -> `SHOP.TRT`
+  - Alpha Vantage TSXV: `TSXV:XYZ` -> `XYZ.TRV`
+  - FMP TSX: `SHOP` -> `SHOP.TO`
+  - class shares replace dot with dash, e.g. `HPS.A` -> `HPS-A.TRT`
+- if a provider uses a different code, use `CANADA_SYMBOL_OVERRIDES`
+
+## Development Patterns
+
+### Schema Changes
+1. Update `shared/schema.ts`
+2. Run `npm run db:push`
+3. Update `server/storage-types.ts`
+4. Implement changes in both `server/db-storage.ts` and `server/storage.ts`
+
+### Auth-Aware Route Changes
+1. Assume protected API routes need `req.userId`
+2. Never return secrets to the frontend
+3. Keep `/api/auth/*` responses minimal and safe
+4. If a route touches user data, storage calls should be scoped by user
+
+### Per-User Tuning Changes
+1. Add new tuning fields in `server/tuning-config.ts`
+2. Persist them through `shared/schema.ts` and storage interfaces
+3. Expose them through `/api/admin/tuning-config`
+4. Remember that tuning is applied inside `server/engine-worker.ts` before importing `trading-engine.ts`
+5. If a tuning change affects runtime behavior, restart only that user's worker
+6. Daily trade floor tuning is also per-user; it can temporarily loosen entry/exploration gates until the Toronto-day target count is reached
+
+### Trading Runtime Changes
+1. Be careful with broker/DB reconciliation
+2. Do not mark trades closed on order acceptance alone
+3. Re-check broker state before sync-closing positions
+4. Avoid duplicate close submissions and repeated broker-error spam
+5. If you change engine boot behavior, think in terms of per-user workers rather than a single global loop
+
+### Environment Variables
+- Add new vars to `.env.example`
+- Use safe defaults for dev/paper trading
+- Do not commit `.env`
+- Prefer documenting whether a variable affects:
+  - execution
+  - reconciliation
+  - market data
+  - ML/runtime tuning
+
+## User Management
+
+CLI scripts:
+- `npx tsx server/scripts/create-user.ts`
+- `npx tsx server/scripts/list-users.ts`
+- `npx tsx server/scripts/deactivate-user.ts <username>`
+
+Notes:
+- `create-user.ts` supports interactive prompts or positional args
+- first user creation is required before anyone can log in
+- user rows store Alpaca key/secret
+- active users currently auto-start their live engine workers on server boot
+- there is still some legacy Alpaca credential compatibility code in runtime paths, so keep that in mind before removing old credential storage behavior
+
+## Current Trading/Runtime Notes
+
+### Reconciliation and Recovery
+- startup sync now detects untracked broker positions
+- recovered broker positions can be reattached to bot tracking instead of always showing as external
+- stale dashboard positions should be cleaned when broker state confirms the position is gone
+- after-hours option flattening is still sensitive to Alpaca market-hours rules
+
+### Runtime Safety Additions
+- startup warm-up before new entries
+- restart entry block window
+- circuit breaker persistence
+- per-user tuning bootstrap before engine startup
+- per-user daily trade floor with temporary entry/exploration relaxation until the user reaches the day's target count
+- duplicate-close suppression
+- options close-intent handling
+- fill-confirmed pending-close lifecycle for bot exits
+- minimum hold guard before normal auto-close
+- same-contract daily cap and underlying cooldown after close
+- recovery-close grace window before reconciliation can re-import a just-closed symbol
+- options strategy cutoff hour
+- 0DTE option-entry guard
+- stock stream symbol cap to avoid Alpaca websocket limit errors
+
+### Current Runtime Characteristics
+- concurrent live trading now runs through one worker process per active user
+- major trading knobs are per-user and saved through the Admin tuning UI
+- the Admin tuning surface includes a daily trade floor so a user can target a minimum daily trade count without permanently loosening the whole engine
+- tuning is still env-backed at the worker-process boundary, so some infra-style settings remain process/global rather than user-specific
+- engine worker startup now seeds any missing tuning keys into the saved user row so
+  newer controls are auditable instead of silently falling back to hardcoded defaults
+- primary regime state is now persisted to SQLite so a worker restart can recover the
+  last valid non-insufficient regime instead of immediately falling back to blind
+  heuristic behavior
+- this runtime is appropriate for a small controlled deployment on a single host, not for large-scale or HA multi-tenant operations
+
+## Analytics Page
+- Route: `/analytics`
+- Uses:
+  - `/api/analytics/performance/summary`
+  - `/api/analytics/performance/daily`
+  - `/api/analytics/performance/winrate`
+  - `/api/analytics/performance/strategies`
+  - `/api/analytics/performance/trades`
+- Current direction:
+  - denser terminal-style layout
+  - compact summary strip
+  - more inspection-oriented trade log
+  - recovered/external/bot-tracked source labeling on positions
+  - daily-report style review tooling layered on top of per-user analytics data
+
+## Observability Pass (April 9, 2026)
+
+### ML Readiness Fix
+- dashboard ML readiness now uses direct DB aggregate counts via `getMLReadinessStats()`
+  instead of the recent-500 trade slice
+- true count: 939 feature-rich trades as of April 9, 2026
+
+### Signal Health Widget
+- `GET /api/signals/health` returns aggregate counts for last 5 min / 60 min / today
+- no row fetching; this is built from aggregate count queries for performance
+- Dashboard Signals tab now shows a live Signal Health widget polling every 15 seconds
+- widget shows signals/min, filter rate, top blockers, last signal timestamp, and flow state
+
+### Signal Label Quality
+- `GET /api/ml/signal-label-stats` surfaces clear vs neutral label distribution
+- neutral band and label horizon are now per-user tunables in `server/tuning-config.ts`
+- label quality is surfaced in the ML Readiness section of the dashboard
+- added a 5-minute fallback horizon: if the 15-minute outcome is neutral, check 5-minute
+- current live user tuning after this pass is `signalNeutralBand=0.001` and `signalLabelHorizonMinutes=15`
+- current clear-label rate is still low, so signal labeling remains a live improvement area
+
+### Finnhub 429 Reduction
+- sentiment TTL increased to 20 minutes
+- refresh now batches 5 symbols with 2s delay between batches
+- sentiment refresh prioritizes symbols with recent candidate signals plus stale entries
+- new env knobs:
+  - `SENTIMENT_TTL_MINUTES`
+  - `SENTIMENT_BATCH_SIZE`
+  - `SENTIMENT_BATCH_DELAY_MS`
+
+### New .env.example Keys
+- `SIGNAL_NEUTRAL_BAND`
+- `SIGNAL_LABEL_HORIZON_MINUTES`
+- `SENTIMENT_TTL_MINUTES`
+- `SENTIMENT_BATCH_SIZE`
+- `SENTIMENT_BATCH_DELAY_MS`
+
+## Dashboard Performance + Market Status Fixes (April 10, 2026)
+
+### Market Status Source of Truth
+- the dashboard top-bar market badge now reads from `GET /api/health`, not the heavier
+  `/api/dashboard` payload
+- `/api/health` now returns `marketStatus`, `isMarketOpen`, `nextOpen`, and `nextClose`
+- if the market-clock lookup is missing or stale, the UI now shows `unknown` instead of
+  falsely showing `closed`
+
+### Dashboard Performance Hardening
+- SQLite performance indexes are now created automatically at startup for:
+  - trades
+  - signals
+  - shadow evaluations
+  - equity curve
+  - reconciliation log
+  - news sentiment
+- dashboard cache TTL increased to 60 seconds
+- dashboard payload trimmed to lighter recent slices:
+  - 500 recent signals
+  - 250 recent shadow evaluations
+  - 150 resolved shadow evaluations
+- frontend polling eased:
+  - `/api/dashboard` every 30 seconds
+  - `/api/trades` every 30 seconds
+  - `/api/health` every 15 seconds
+- post-restart live verification showed dashboard latency improving from the old
+  9-12 second range to about 2.6 seconds on a warm authenticated fetch
+
+## Runtime Quality + Observability Follow-Up (April 15-16, 2026)
+
+### Dashboard Decomposition
+- the old monolithic dashboard path was split into smaller slices:
+  - `GET /api/dashboard/core`
+  - `GET /api/dashboard/positions`
+  - `GET /api/dashboard/signals`
+  - `GET /api/dashboard/ml`
+  - `GET /api/dashboard/analytics`
+- the frontend now polls these independently so the operator UI no longer blocks on
+  one giant dashboard payload
+- `/api/dashboard/ml` now has a dedicated 60-second per-user cache and returns a
+  `cached` flag in the response payload
+- ML-route cache is explicitly busted after ML training / signal-outcome backfill actions
+
+### QQE / SSL Shadow Fix
+- native QQE MOD + SSL Hybrid shadow calculations are still shadow-only, but the
+  starvation bug is fixed
+- the indicator refresh now uses range-based Alpaca history per timeframe instead of
+  the older multi-symbol limit fetch that starved many symbols
+- fresh signal and trade snapshots should now carry non-zero `qqe*`, `ssl*`, and `tv*`
+  fields after restart
+
+### Signal Labeling Update
+- signal labeling is now strategy-aware instead of forcing one primary horizon for all setups
+- current per-strategy defaults:
+  - momentum: `5m`
+  - mean reversion: `30m`
+  - sentiment: `60m`
+  - options: `15m`
+- the generic `SIGNAL_LABEL_HORIZON_MINUTES` setting still exists as the shared fallback,
+  but newer tuning now stores the strategy-specific overrides too
+
+### Reconciliation Recovery Dedup
+- reconciliation recovery no longer blindly imports any untracked broker position
+- before importing a recovered position, the engine now checks:
+  - whether the same symbol was closed locally in the last `RECOVERY_CLOSE_GRACE_SECONDS`
+  - whether a pending close order already exists for that symbol
+- this is meant to stop the duplicate “Recovered broker position from reconciliation...”
+  trade rows that previously appeared seconds after a legitimate local close
+
+### Regime Persistence + Re-Fix
+- regime state is now persisted in the new `regime_state` table
+- after each successful seed / intraday refresh, the worker saves the current primary regime
+- if startup seeding still yields insufficient data, the worker now loads the last
+  persisted regime as a fallback
+- intraday regime refresh now merges range-fetched daily bars into the existing
+  seeded history instead of depending only on snapshot-style daily bars
+- temporary rate-limited regime debug logs were added so we can spot future regressions
+
+### Frontend / Runtime Note
+- when the dev server or worker restarts mid-session, the frontend can briefly look like
+  signal flow dropped to zero until the worker reconnects and the next polling cycle lands
+- if that happens, check:
+  - latest `/api/signals/health`
+  - latest signal timestamp
+  - engine-manager logs for worker restarts
+
+## Regime Initialization + Option Safety Guards (April 10, 2026)
+
+### Regime Seed Root Cause
+- the all-day `Regime: Insufficient data` pattern was caused by startup seeding in
+  `server/trading-engine.ts` using the plain `getStockBars(..., "1Day", 50)` /
+  `getCryptoBars(..., "1Day", 50)` path
+- in live runtime this returned only 1 daily bar per symbol, while
+  `classifyMarketRegime()` in `server/regime/market-regime.ts` needs at least
+  `REGIME_LOOKBACK_DAYS + 5` bars to initialize a valid regime
+- startup seeding now uses explicit range-based daily bars instead:
+  - `alpaca.getStockBarsRange(...)`
+  - `alpaca.getCryptoBarsRange(...)`
+- the seed window is now widened enough to satisfy the current regime lookback and
+  startup logs now print seeded stock/crypto bar counts plus the primary SPY regime
+
+### New Live Guards
+- same-contract daily cap:
+  - `CONTRACT_DAILY_MAX` added to per-user tuning and `.env.example`
+  - enforced in `executeTrade()` after the exact order symbol / OCC contract is known
+  - blocks repeated trades on the same contract or symbol within one Toronto day
+- mean-reversion options uncertainty block:
+  - `BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN` added to per-user tuning and `.env.example`
+  - blocks mean-reversion signals that would route into listed options when regime is
+    `uncertain` or `Insufficient data`
+  - implemented before ML scoring so the risky path is removed early
+
+## Options Anti-Churn Patch (April 14, 2026)
+
+### Close Lifecycle Hardening
+- trades are no longer marked closed just because a close order was submitted
+- `trades` now stores:
+  - `pendingCloseOrderId`
+  - `pendingCloseSince`
+- close flow now:
+  - submit close order
+  - store pending-close metadata
+  - wait for Alpaca fill confirmation
+  - only then finalize exit price / P&L
+- pending close orders are polled during runtime so canceled/expired closes can be cleared
+
+### New Anti-Loop Guards
+- `MIN_HOLD_BEFORE_CLOSE_SECONDS`
+  - prevents sub-minute normal auto-closes
+- `UNDERLYING_COOLDOWN_MINUTES`
+  - blocks re-entry on the same underlying after a close
+- `CONTRACT_DAILY_MAX`
+  - exact symbol / OCC contract daily cap enforced through storage-backed checks
+- `OPTIONS_CUTOFF_HOUR`
+  - dedicated `options` strategy is blocked after the configured Toronto / ET hour
+
+### Tuning Bootstrap
+- `server/engine-worker.ts` now calls `ensureTuningKeysExist(...)` before applying env
+  overrides and booting the engine
+- this seeds missing saved tuning keys so the DB row matches the runtime feature set
+- options should stay disabled until the anti-churn safeguards have been observed in a
+  live session without flat-close churn
+
+## TradingView Indicator Shadowing (April 15, 2026)
+
+### Native QQE + SSL Port
+- `shared/indicators/tradingview-hybrid.ts` now contains a native TypeScript port of:
+  - QQE MOD
+  - SSL Hybrid
+- calculations are shared between server runtime and frontend chart verification so
+  TradingView comparisons use one code path
+
+### Runtime Integration
+- engine now refreshes per-symbol TradingView-style indicator snapshots from Alpaca bars:
+  - `TV_QQE_TIMEFRAME` default `15Min`
+  - `TV_SSL_TIMEFRAME` default `1Hour`
+- snapshots are cached and attached to live signal reasons / ML feature snapshots
+- current behavior is intentionally shadow-only:
+  - indicator context is visible
+  - indicator features are persisted
+  - indicator values are available for ML training
+  - they do not gate execution yet
+
+### UI / Replay Visibility
+- Charts page now overlays SSL-style lines and shows QQE/SSL badges + summary text
+- Analytics feature snapshots prioritize the TradingView-derived fields so replay review
+  can inspect QQE/SSL context without digging through generic JSON
+
+### New .env.example Keys
+- `TV_INDICATORS_ENABLED`
+- `TV_QQE_TIMEFRAME`
+- `TV_SSL_TIMEFRAME`
+- `TV_INDICATOR_BAR_LIMIT`
+- `TV_INDICATOR_REFRESH_MS`
+
+### Restart Verification
+- clean restart showed:
+  - `[REGIME] Seeded daily bars for 61 stocks and 7 crypto symbols (stocks min/max=56/56, crypto min/max=80/80).`
+  - `[REGIME] Primary regime after seed: SPY -> Sideways Trend | Normal vol (ADX 34.9, ATR% 1.50%, confidence 100%)`
+- this confirms the prior all-day uncertain pattern was a seed-history failure, not a
+  regime-threshold calibration issue
+- intraday regime refresh is now also scheduled every 15 minutes via
+  `REGIME_REFRESH_MINUTES`, so the engine does not stay pinned to the opening seed for
+  the whole session
+
+## Restart / Dashboard Cache / Breaker Floor Updates (April 20, 2026)
+
+### Repo Folder Caveat
+- two sibling repos currently exist on the desktop:
+  - `C:\Users\pooja\OneDrive\Desktop\trading-bot`
+  - `C:\Users\pooja\OneDrive\Desktop\tradebot-india`
+- `npm run db:push` uses the current working directory and that repo's relative
+  `data/trading-agent.db`
+- if Drizzle says `No changes detected`, confirm the terminal is in the repo that
+  actually received the schema/code changes
+
+### Restart / Crash Observability
+- `server/index.ts` now logs main-process lifecycle events:
+  - uncaught exception
+  - unhandled rejection
+  - SIGTERM
+  - SIGINT
+  - process exit code
+- `server/engine-worker.ts` imports `file-logger` and logs worker fatal errors,
+  shutdown signals, and exit code
+- `/api/health` now exposes process uptime, restart metadata, and memory usage
+  (`heapUsed`, `heapTotal`, `rss`)
+- dashboard reconciliation/health popover shows process uptime and memory, so OOM
+  risk is visible before a mystery restart
+
+### Dashboard ML / Signal Health Cache
+- ML dashboard summary was moved into `server/dashboard-ml-summary.ts`
+- new SQLite cache tables:
+  - `ml_summary_cache`
+  - `signal_health_cache`
+- engine workers refresh:
+  - signal health every 15 seconds
+  - ML dashboard summary every 60 seconds
+- `/api/dashboard/ml` and `/api/signals/health` now read from DB cache first
+  instead of recomputing heavy aggregate queries on every frontend poll
+- `npx drizzle-kit push --verbose` applied the schema; storage init recreates
+  runtime performance indexes that Drizzle may drop during push
+
+### Signal Retention Wiring
+- signal pruning is wired but disabled by default:
+  - `SIGNAL_RETENTION_DAYS=30`
+  - `SIGNAL_RETENTION_ENABLED=false`
+- do not enable pruning casually during debugging; first verify historical signal
+  needs and backups
+
+### Reconciliation Recovery Leak Follow-Up
+- recovery-close grace default increased to `RECOVERY_CLOSE_GRACE_SECONDS=600`
+- recovery import now checks:
+  - exact-symbol recent close
+  - underlying recent close
+  - exact-symbol pending close
+  - underlying pending close
+- recovery decisions now log `[SYNC SKIP]` and `[SYNC IMPORT]` lines so remaining
+  leaks are easier to trace
+
+### Circuit Breaker Dollar Floor
+- circuit breaker no longer trips on small losing streaks such as `$30-$100`
+- automatic daily-loss trips now require the configured dollar floor:
+  - `CIRCUIT_BREAKER_DAILY_LOSS_AMOUNT=2000`
+- consecutive-loss trips also require a meaningful realized daily loss:
+  - `CIRCUIT_BREAKER_CONSECUTIVE_LOSS_MIN_DAILY_LOSS=2000`
+- percentage loss still displays and is tracked, but with the dollar floor enabled
+  it cannot trip the breaker until the floor is reached
+- manual trip remains immediate and still bypasses the dollar floor
+- these fields are exposed in the Admin tuning UI and dashboard circuit breaker card
+- no DB push is required for breaker-floor changes; restart the app/engine for the
+  new runtime config to take effect
+
+## Oracle Fresh Deployment Pack (April 21, 2026)
+
+### Scope
+- Oracle deployment is for the `trading-bot` repo only
+- this is a fresh Oracle Cloud Free Tier setup, not a SQLite/data migration
+- local `.env`, `data/`, and runtime DB files should not be copied to the VM unless explicitly requested
+
+### Added Deployment Assets
+- full runbook: `docs/oracle-free-tier-deployment.md`
+- bootstrap script: `deploy/oracle/bootstrap-ubuntu.sh`
+- app deploy/update script: `deploy/oracle/deploy-app.sh`
+- production env starter: `deploy/oracle/app.env.example`
+- nginx reverse-proxy template: `deploy/oracle/nginx-tradebot.conf.template`
+- SQLite backup script: `deploy/oracle/backup-sqlite.sh`
+
+### Runtime Defaults For Oracle
+- PM2 app name is now `trading-bot`
+- PM2 runs `server/index.ts` through local `tsx` in `NODE_ENV=production`
+- app binds to `HOST=127.0.0.1` and `PORT=5000`; nginx is the public entry point
+- PM2 restart hardening includes `max_restarts`, `min_uptime`, `restart_delay`,
+  `exp_backoff_restart_delay`, merged logs, and `max_memory_restart=1200M`
+- initial Oracle env template keeps `OPTIONS_TRADING=false` and leaves
+  `OPTIONS_MASTER_ENABLE` empty for safer first-session validation
+
+### Deploy Flow
+- bootstrap VM as root with `sudo bash deploy/oracle/bootstrap-ubuntu.sh`
+- deploy as the `tradebot` user with:
+  `REPO_URL=<repo> BRANCH=main bash deploy/oracle/deploy-app.sh`
+- first deploy creates `/opt/tradebot/app/.env` and exits so secrets can be filled
+- rerun deploy after filling `.env`, then create the first user with
+  `npx tsx server/scripts/create-user.ts`
+- run `pm2 startup systemd -u tradebot --hp /home/tradebot` and copy the exact
+  sudo command PM2 prints
+- configure nginx from the template and use certbot for HTTPS
+
+### Oracle Safety Notes
+- do not expose port `5000` in Oracle ingress; only expose `22`, `80`, and `443`
+- do not run PM2 as root
+- do not use `npm ci --omit=dev`; runtime currently needs `tsx`
+- `npm run db:push` showing `No changes detected` is normal when the schema and
+  target SQLite file already match
+- production login cookies require HTTPS because auth cookies are marked `Secure`
+
+### Oracle CloudShell Status - Paused Overnight
+- Oracle region in use: `ca-toronto-1` / Canada Southeast (Toronto)
+- root compartment / tenancy OCID discovered from Cloud Shell:
+  `ocid1.tenancy.oc1..aaaaaaaa3l6bay5myltc7qmnutkvlgcobdqrbbeocgsoell7vh7v3hobxmaa`
+- availability domain:
+  `jMeD:CA-TORONTO-1-AD-1`
+- Cloud Shell auth uses instance-principal / OBO user; `~/.oci/config` does not
+  exist, so scripts should use `$OCI_TENANCY`
+- VCN/network resources were successfully created from Cloud Shell:
+  - VCN display name: `trading-bot-vcn`
+  - VCN OCID: `ocid1.vcn.oc1.ca-toronto-1.amaaaaaacp7ujsaakpjjkdcdtqnbbulcm6ap36h5xfrwk5lmut6sggwjkl5a`
+  - public subnet display name: `trading-bot-public-subnet`
+  - subnet OCID: `ocid1.subnet.oc1.ca-toronto-1.aaaaaaaa7ml2ktjq24aifh6ni7m3uxdhz4nlqv7hsq5tyl5foujh5et3mewq`
+  - internet gateway, route table, and security list for ports `22`, `80`, `443`
+    were also created
+- Cloud Shell is in FIPS mode, so Ed25519 keys fail with:
+  `ED25519 keys are not allowed in FIPS mode`
+- RSA key was generated successfully:
+  - private key: `~/.ssh/trading-bot-oracle`
+  - public key: `~/.ssh/trading-bot-oracle.pub`
+- attempted A1 launches:
+  - `VM.Standard.A1.Flex`, `1 OCPU`, `6 GB RAM`: failed with
+    `Out of host capacity`
+  - `VM.Standard.A1.Flex`, `1 OCPU`, `3 GB RAM`: failed with the same capacity
+    error
+- no `trading-bot` VM was successfully created as of the pause
+- user plans to retry tomorrow morning; do not recreate VCN/subnet unless missing
+- AMD fallback was checked:
+  - `VM.Standard.E2.1.Micro`
+  - `1 OCPU`, `1 GB RAM`
+  - available in the shape list, but not recommended except as a temporary
+    validation host because the app/build is memory heavy
+
+### Oracle Resume Commands
+- first check if an aborted attempt created an instance:
+
+```bash
+oci compute instance list \
+  --compartment-id "$OCI_TENANCY" \
+  --display-name "trading-bot" \
+  --query 'data[*].{name:"display-name",id:id,state:"lifecycle-state",time:"time-created"}' \
+  --output table
+```
+
+- if no instance exists, retry the saved Cloud Shell script:
+
+```bash
+bash retry-trading-bot-vm.sh
+```
+
+- to retry smaller A1 if desired:
+
+```bash
+cp retry-trading-bot-vm.sh retry-trading-bot-vm-small.sh
+sed -i 's/MEMORY_GB="6"/MEMORY_GB="3"/' retry-trading-bot-vm-small.sh
+bash retry-trading-bot-vm-small.sh
+```
+
+- if A1 capacity appears and the VM is created, continue with SSH:
+
+```bash
+ssh -i ~/.ssh/trading-bot-oracle ubuntu@<PUBLIC_IP>
+```
+
+- then bootstrap/deploy:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git
+git clone https://github.com/dholamanthan/trading-bot.git /tmp/trading-bot
+cd /tmp/trading-bot
+sudo bash deploy/oracle/bootstrap-ubuntu.sh
+sudo su - tradebot
+REPO_URL=https://github.com/dholamanthan/trading-bot.git BRANCH=main bash /tmp/trading-bot/deploy/oracle/deploy-app.sh
+```
+
+## AI Finance Guide Implementation Pass (April 21, 2026)
+
+### Scope
+- implemented the highest-value, low-risk ideas from `AI Finance Guide V2_1.pdf`
+- did not add LLM-directed trading or change strategy decision logic
+- new data is advisory/contextual and feeds observability + ML features
+
+### External Data Cache
+- added `external_data_cache` table in `shared/schema.ts`
+- storage methods added in both `db-storage.ts` and `storage.ts`:
+  - `getExternalDataCache`
+  - `setExternalDataCache`
+  - `pruneExpiredExternalDataCache`
+- cache is keyed by `userId + kind + provider + subjectKey`
+- expired external cache rows are pruned during the existing startup/EOD prune path
+- `npm run db:push` applied the new table/indexes successfully
+
+### Market Intelligence Sidecar
+- new files under `server/data/`:
+  - `external-data-cache.ts`
+  - `macro-regime.ts`
+  - `crypto-regime.ts`
+  - `market-intelligence.ts`
+  - `market-intelligence-types.ts`
+- FRED macro snapshot tracks:
+  - 10Y yield
+  - 2Y yield
+  - 10Y-2Y spread
+  - Fed funds
+  - CPI YoY
+  - unemployment
+- CoinGecko crypto snapshot tracks:
+  - total crypto market cap
+  - 24h market-cap change
+  - BTC / ETH dominance
+  - volume-to-market-cap
+- new authenticated route:
+  - `GET /api/market-intelligence`
+- `/api/dashboard/core` now includes `marketIntelligence`
+- engine refreshes market intelligence at startup, then every 15 minutes while market is open
+  and hourly outside market hours
+- missing `FRED_API_KEY` degrades safely to an unavailable macro snapshot; CoinGecko can run
+  without an API key but supports `COINGECKO_API_KEY`
+
+### ML Feature Additions
+- live ML feature vectors now include:
+  - `macroAvailable`
+  - `macroRiskScore`
+  - `macroRiskOff`
+  - `yieldCurveSpread`
+  - `ratesLevel`
+  - `inflationPressure`
+  - `unemploymentPressure`
+  - `cryptoAvailable`
+  - `cryptoRiskScore`
+  - `cryptoRiskOff`
+  - `btcDominance`
+  - `cryptoMarketMomentum`
+  - `cryptoLiquidity`
+- these fields were added to feature engineering, logistic model training feature keys,
+  telemetry feature labels, and signal-opportunity feature snapshots
+- default fallback values are neutral, so model training remains stable when external
+  providers are unavailable
+- availability flags tell the model whether macro/crypto sidecar values are real provider
+  observations or neutral fallbacks; this reduces the risk of mixing old legacy snapshots
+  with new sidecar-enriched snapshots as if they had equal data coverage
+
+### FinBERT Sentiment Provider
+- sentiment provider stack now supports:
+  - `SENTIMENT_PROVIDER=auto`
+  - `SENTIMENT_PROVIDER=finbert`
+  - `SENTIMENT_PROVIDER=claude`
+  - `SENTIMENT_PROVIDER=keyword`
+- FinBERT uses Hugging Face Inference API with `ProsusAI/finbert` by default
+- FinBERT article digests are cached in `external_data_cache`
+- FinBERT cache subject keys include a hash of `FINBERT_MODEL_ID`, so changing models
+  cannot keep serving an old persisted score for the same article digest
+- the in-memory sentiment cache is now provider-aware and includes the active
+  provider/model namespace so switching `SENTIMENT_PROVIDER`, Hugging Face, or Claude
+  availability does not keep serving stale keyword/old-provider scores
+- queued background sentiment refreshes call `getSymbolSentiment(..., { forceRefresh: true })`
+  so the route cache can refresh even when the short in-memory symbol cache is warm
+- if FinBERT fails and Claude succeeds, the Claude result keeps a fallback note in
+  `fallbackReason` and persisted reasoning, making degraded-provider sessions visible
+- fallback order in `auto` mode:
+  - FinBERT if `HUGGINGFACE_API_KEY` / `HF_TOKEN` exists
+  - Claude if `ANTHROPIC_API_KEY` exists
+  - keyword scoring
+- dashboard sentiment types and stored sentiment mapping now preserve `finbert`
+  and `ensemble` model labels
+
+### New .env.example Keys
+- `SENTIMENT_PROVIDER`
+- `HUGGINGFACE_API_KEY`
+- `FINBERT_MODEL_ID`
+- `FINBERT_TIMEOUT_MS`
+- `FINBERT_MAX_ARTICLES`
+- `FINBERT_CACHE_TTL_MINUTES`
+- `FRED_API_KEY`
+- `FRED_TIMEOUT_MS`
+- `MACRO_REGIME_CACHE_TTL_MINUTES`
+- `COINGECKO_API_KEY`
+- `COINGECKO_TIMEOUT_MS`
+- `CRYPTO_REGIME_CACHE_TTL_MINUTES`
+
+### Verification
+- `npm run check` passed
+- `npm run db:push` applied schema changes
+- `npm run build` passed
+- market-intelligence smoke test passed:
+  - macro unavailable because `FRED_API_KEY` is not configured
+  - crypto regime fetched successfully from CoinGecko and cached
+
+## Canada Paper Lane (April 22, 2026)
+
+### What Changed
+- added a native TSX/TSXV paper-only lane so names like `HPS.A` can generate signals
+  without being forced into the Alpaca executable universe
+- added `canada_paper_trades` for an internal CAD paper ledger
+- added provider adapters for:
+  - Alpha Vantage daily global equity bars
+  - Financial Modeling Prep stable EOD bars
+- added Canadian strategy signals:
+  - `canada_momentum`
+  - `canada_mean_reversion`
+  - `canada_breakout`
+- Canadian signals are written to the existing `signals` table with `assetType=ca_stock`
+- added engine-worker scheduling plus manual dashboard/API triggering
+- added dashboard Market-tab Canada panel showing provider state, CAD equity/P&L,
+  watchlist rows, open paper trades, and warnings
+
+### Safety Rules
+- this lane must remain paper-only until a real Canadian broker integration is explicitly
+  designed and reviewed
+- do not mix CAD Canada paper P&L into Alpaca account equity or circuit-breaker math
+- keep provider scans slow and capped because free API tiers are limited
+- use `CANADA_SYMBOL_OVERRIDES` when a provider uses a non-obvious class-share code
+
+### New Env Keys
+- `CANADA_SIGNALS_ENABLED`
+- `CANADA_PAPER_TRADING_ENABLED`
+- `CANADA_MARKET_DATA_PROVIDER`
+- `ALPHA_VANTAGE_API_KEY`
+- `FMP_API_KEY`
+- `CANADA_WATCHLIST`
+- `CANADA_MAX_SYMBOLS_PER_RUN`
+- `CANADA_REFRESH_MINUTES`
+- `CANADA_PROVIDER_DELAY_MS`
+- `CANADA_DATA_TTL_HOURS`
+- `CANADA_PAPER_CASH_CAD`
+- `CANADA_MAX_OPEN_TRADES`
+- `CANADA_TRADE_RISK_FRACTION`
+- `CANADA_MIN_SIGNAL_STRENGTH`
+- `CANADA_STOP_LOSS_PCT`
+- `CANADA_TAKE_PROFIT_PCT`
+- `CANADA_MAX_HOLD_DAYS`
+- `CANADA_SYMBOL_OVERRIDES`
+
+### Verification
+- `npm run check` passed
+- `npm run db:push` applied `canada_paper_trades`
+- disabled-lane smoke test passed with `CANADA_SIGNALS_ENABLED=false`
+- synthetic indicator/signal smoke test produced bullish Canada momentum for synthetic
+  rising bars
+
+## Runtime Quality Pass (April 22, 2026)
+
+### What Changed
+- added `TRADE_MIN_EXPECTED_VALUE_PCT` as a post-ML expected-value gate so entries must
+  clear reward/risk math instead of relying on raw probability alone
+- added separate momentum ML floors:
+  - `MOMENTUM_MIN_ML_PROBABILITY`
+  - `CRYPTO_MOMENTUM_MIN_ML_PROBABILITY`
+- stock entries now have a configurable Toronto-time cutoff via:
+  - `STOCK_ENTRY_CUTOFF_HOUR`
+  - `STOCK_ENTRY_CUTOFF_MINUTE`
+- after the stock cutoff, signals are still persisted as filtered rows so the dashboard
+  explains why stock entries stopped instead of making signal flow look broken
+- Alpaca stock REST snapshots now refresh in rotating batches via
+  `ALPACA_STOCK_REST_BATCH_SIZE`
+- QQE/SSL stock indicator history now refreshes in rotating batches via
+  `TV_INDICATOR_STOCK_BATCH_SIZE`, while preserving previous snapshots for symbols not
+  in the current batch
+- default `ALPACA_BAR_FETCH_RPS` lowered from `5` to `2` to reduce 429 pressure
+- reconciliation recovery now blocks same-day symbol/underlying imports by default via
+  `RECOVERY_IMPORT_ALLOW_SAME_DAY_SYMBOL=false`
+- crypto liquidation now floors close quantities to 8 decimals and uses the broker
+  quantity when available, reducing insufficient-balance close errors from rounded crypto
+  quantities
+- Admin tuning UI exposes the new entry-quality, momentum, cutoff, and recovery controls
+
+### Why
+- April 22 showed profitable trade frequency but weak expectancy: wins were smaller than
+  losses, so low-edge entries needed an explicit EV gate
+- crypto was overrepresented because stock refreshes and late-day stock blocking were not
+  visible enough; filtered stock rows now make that state observable
+- Alpaca 429 bursts and rising heap usage pointed to too much full-watchlist refresh work
+  as the symbol universe grew
+- recovered broker positions still leaked after the grace window, so same-day recovery
+  imports now default to off unless explicitly enabled for manual recovery work
+
+### New Env Keys
+- `TRADE_MIN_EXPECTED_VALUE_PCT`
+- `MOMENTUM_MIN_ML_PROBABILITY`
+- `CRYPTO_MOMENTUM_MIN_ML_PROBABILITY`
+- `STOCK_ENTRY_CUTOFF_HOUR`
+- `STOCK_ENTRY_CUTOFF_MINUTE`
+- `RECOVERY_IMPORT_ALLOW_SAME_DAY_SYMBOL`
+- `TV_INDICATOR_STOCK_BATCH_SIZE`
+- `ALPACA_STOCK_REST_BATCH_SIZE`
+
+### Verification
+- `npm run check` passed
+- `npm run build` passed
+- no schema change; `npm run db:push` is not required for this pass
+
+## Backtesting Automation Pass (April 25, 2026)
+
+### What Changed
+- added a Backtest page at `#/backtest` with configurable historical replay,
+  walk-forward validation, training-example generation, live-readiness gates, and
+  automatic pipeline status
+- added server backtest modules under `server/backtest/`:
+  - `historical-fetcher.ts`
+  - `signal-replayer.ts`
+  - `walk-forward.ts`
+  - `training-generator.ts`
+  - `readiness-evaluator.ts`
+  - `run-manager.ts`
+  - `auto-runner.ts`
+- added SQLite tables:
+  - `historical_bar_cache`
+  - `backtest_runs`
+  - `backtest_training_examples`
+- added authenticated API routes:
+  - `POST /api/backtest/run`
+  - `GET /api/backtest/status`
+  - `GET /api/backtest/results`
+  - `POST /api/backtest/walk-forward`
+  - `GET /api/backtest/walk-forward/results`
+  - `POST /api/backtest/generate-training-data`
+  - `GET /api/backtest/history`
+  - `GET /api/backtest/readiness`
+  - `GET /api/backtest/auto/status`
+  - `POST /api/backtest/auto/start`
+- added `npm run dev:backtest` for the LAN backtest workspace:
+  - binds `HOST=0.0.0.0`
+  - uses `PORT=5001`
+  - skips live engine boot with `TRADEBOT_SKIP_ENGINE_BOOT=1`
+  - sets `VITE_DEFAULT_ROUTE=/backtest`
+  - starts the automatic backtest pipeline when market is closed
+- `server/index.ts` logs LAN URLs when bound to `0.0.0.0`
+- `client/src/main.tsx` supports `VITE_DEFAULT_ROUTE`
+- `README.md` documents the backtest dev command
+
+### LAN Debug Note
+- the original `5001` issue was not a frontend redirect bug
+- port `5001` was owned by a Node process launched from `Desktop/tradebot-india`
+- stopping that process and starting this repo with `npm run dev:backtest` fixed LAN access
+- active LAN URL during the pass was `http://10.0.0.177:5001/#/backtest`
+
+### Replayer Performance Notes
+- initial 32-symbol replay exposed a CPU hot path: the replayer repeatedly filtered full
+  intraday bar arrays for every bar
+- `signal-replayer.ts` now pre-indexes replay context by day and timestamp
+- the replayer yields to the event loop during heavy replay so the LAN UI stays reachable
+- interrupted queued/running backtest rows are marked failed on the next automation startup
+  instead of remaining stuck as running after a server restart
+
+### April 25 Results
+- automatic backtest run `#7` completed for 32 symbols from `2025-10-26` to `2026-04-24`
+- run `#7` generated `16,260` simulated trades
+- run `#7` summary:
+  - win rate: `45.12%`
+  - net P&L: `-$414.73`
+  - profit factor: `0.8417`
+  - expectancy: about `-$0.0255` per trade
+- training generation from run `#7` inserted `377` examples
+- walk-forward run `#8` completed:
+  - positive folds: `0/7`
+  - average test expectancy: `-$0.0308`
+  - worst fold P&L: `-$35.83`
+  - best fold P&L: `-$1.28`
+- a later manual/API-triggered auto run `#9` was started from the Backtest page after
+  run `#8` completed; this was not an automation loop
+
+### Current Interpretation
+- the current strategy bundle is not ready for live-size promotion
+- the broad replay and walk-forward both show negative expectancy
+- sentiment and regime slices are useful diagnostics, but no fold was positive enough
+  to justify loosening live gates
+- next work should focus on reducing trade count and improving selectivity, not increasing
+  frequency
+
+### Recommended Next Steps
+1. Inspect run `#7` by strategy, regime, and month to identify which combinations should be disabled or penalized.
+2. Re-run backtests with stricter entry thresholds and higher cost assumptions:
+   - higher `slippagePct`
+   - higher `minBarDollarVolume`
+   - stricter ML probability threshold
+   - narrower strategy list, especially excluding weak slices
+3. Use walk-forward run `#8` as the baseline. A candidate config should show multiple positive folds before any live gate is relaxed.
+4. Keep live engine boot skipped in `dev:backtest`; use it for historical work only.
+5. Do not mix synthetic backtest P&L into live Alpaca account or circuit-breaker math.
+
+## Testing Commands
+
+```bash
+npm run check
+npm run build
+npm run db:push
+npm run dev
+npm run dev:backtest
+node -e "const Database=require('better-sqlite3'); const db=new Database('data/trading-agent.db',{readonly:true}); console.log(db.prepare('select id, kind, status, completed_at from backtest_runs order by id desc limit 5').all())"
+```
+
+There is no dedicated automated test suite yet, so `check` and `build` are the main validation commands.
+
+## Coding Guidelines
+1. Never log passwords, Alpaca secrets, or session tokens.
+2. Keep route responses safe for authenticated users only.
+3. Update both storage implementations when interfaces change.
+4. Preserve Toronto-time semantics for day-based analytics and reporting.
+5. Keep trading-engine changes cautious around broker reconciliation and close lifecycle logic.
+6. Prefer additive runtime safeguards over silent behavior changes.
