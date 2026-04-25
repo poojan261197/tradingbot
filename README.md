@@ -90,6 +90,8 @@ The preferred credential path is now per-user Alpaca keys stored on the authenti
 
 For the LAN backtest workspace, run `npm run dev:backtest`. It binds the app to `0.0.0.0:5001`, opens the client at `#/backtest`, skips live engine boot, and starts the automatic backtest pipeline when the market is closed.
 
+Backtest automation defaults to a selective replay profile: momentum and mean-reversion are enabled, high-volatility and bearish regimes are skipped, entries require bullish/normal regimes, global ML probability defaults to `0.75`, strategy overrides default to `momentum:0.75,mean_reversion:0.75`, and minimum signal strength defaults to `0.50`. Completed runs with an identical config are reused on restart by default. Override with `BACKTEST_AUTO_STRATEGIES`, `BACKTEST_AUTO_ML_THRESHOLD`, `BACKTEST_AUTO_STRATEGY_ML_THRESHOLDS`, `BACKTEST_AUTO_MIN_SIGNAL_STRENGTH`, `BACKTEST_AUTO_ALLOWED_REGIME_TYPES`, `BACKTEST_AUTO_ALLOWED_REGIME_TRENDS`, `BACKTEST_AUTO_ALLOWED_REGIME_VOLATILITIES`, `BACKTEST_AUTO_EXCLUDE_HIGH_VOLATILITY_REGIMES`, `BACKTEST_AUTO_EXCLUDE_BEARISH_REGIMES`, and `BACKTEST_AUTO_REUSE_COMPLETED`.
+
 ---
 
 ## Oracle Cloud Deployment

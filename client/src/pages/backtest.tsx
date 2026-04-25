@@ -195,6 +195,8 @@ export default function BacktestPage() {
   const [startDate, setStartDate] = useState("2026-01-01");
   const [endDate, setEndDate] = useState("2026-04-24");
   const [slippagePct, setSlippagePct] = useState("0.001");
+  const [mlThreshold, setMlThreshold] = useState("0.75");
+  const [minSignalStrength, setMinSignalStrength] = useState("0.5");
   const [commissionPerTrade, setCommissionPerTrade] = useState("0");
   const [initialCapital, setInitialCapital] = useState("100000");
   const [maxOpenTrades, setMaxOpenTrades] = useState("3");
@@ -206,6 +208,9 @@ export default function BacktestPage() {
   const [minAverageDailyDollarVolume, setMinAverageDailyDollarVolume] = useState("5000000");
   const [maxParticipationPct, setMaxParticipationPct] = useState("0.02");
   const [volumeSlippageFactor, setVolumeSlippageFactor] = useState("0.002");
+  const [excludeHighVolatilityRegimes, setExcludeHighVolatilityRegimes] = useState(true);
+  const [excludeBearishRegimes, setExcludeBearishRegimes] = useState(true);
+  const [requireBullishNormalRegime, setRequireBullishNormalRegime] = useState(true);
   const [strategies, setStrategies] = useState<Record<StrategyKey, boolean>>({
     momentum: true,
     mean_reversion: false,
@@ -286,6 +291,8 @@ export default function BacktestPage() {
     startDate,
     endDate,
     strategies: STRATEGY_OPTIONS.filter((strategy) => strategies[strategy]),
+    mlThreshold: Number(mlThreshold),
+    minSignalStrength: Number(minSignalStrength),
     slippagePct: Number(slippagePct),
     commissionPerTrade: Number(commissionPerTrade),
     initialCapital: Number(initialCapital),
@@ -298,6 +305,10 @@ export default function BacktestPage() {
     minAverageDailyDollarVolume: Number(minAverageDailyDollarVolume),
     maxParticipationPct: Number(maxParticipationPct),
     volumeSlippageFactor: Number(volumeSlippageFactor),
+    excludeHighVolatilityRegimes,
+    excludeBearishRegimes,
+    allowedRegimeTrends: requireBullishNormalRegime ? ["bullish"] : undefined,
+    allowedRegimeVolatilities: requireBullishNormalRegime ? ["normal"] : undefined,
   });
 
   const runBacktest = useMutation({
@@ -483,8 +494,43 @@ export default function BacktestPage() {
                   <Input id="slippagePct" value={slippagePct} onChange={(event) => setSlippagePct(event.target.value)} />
                 </div>
                 <div className="space-y-2">
+                  <Label htmlFor="mlThreshold">ML Threshold</Label>
+                  <Input id="mlThreshold" value={mlThreshold} onChange={(event) => setMlThreshold(event.target.value)} />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="minSignalStrength">Min Signal</Label>
+                  <Input id="minSignalStrength" value={minSignalStrength} onChange={(event) => setMinSignalStrength(event.target.value)} />
+                </div>
+              </div>
+
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="space-y-2">
                   <Label htmlFor="commissionPerTrade">Commission</Label>
                   <Input id="commissionPerTrade" value={commissionPerTrade} onChange={(event) => setCommissionPerTrade(event.target.value)} />
+                </div>
+                <div className="flex items-center justify-between gap-3 rounded-md border border-border/60 px-3 py-2">
+                  <Label htmlFor="excludeHighVolatilityRegimes">Skip High Volatility</Label>
+                  <Checkbox
+                    id="excludeHighVolatilityRegimes"
+                    checked={excludeHighVolatilityRegimes}
+                    onCheckedChange={(checked) => setExcludeHighVolatilityRegimes(checked === true)}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3 rounded-md border border-border/60 px-3 py-2 md:col-span-2">
+                  <Label htmlFor="excludeBearishRegimes">Skip Bearish Regimes</Label>
+                  <Checkbox
+                    id="excludeBearishRegimes"
+                    checked={excludeBearishRegimes}
+                    onCheckedChange={(checked) => setExcludeBearishRegimes(checked === true)}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3 rounded-md border border-border/60 px-3 py-2 md:col-span-2">
+                  <Label htmlFor="requireBullishNormalRegime">Bullish Normal Only</Label>
+                  <Checkbox
+                    id="requireBullishNormalRegime"
+                    checked={requireBullishNormalRegime}
+                    onCheckedChange={(checked) => setRequireBullishNormalRegime(checked === true)}
+                  />
                 </div>
               </div>
 

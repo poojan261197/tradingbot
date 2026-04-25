@@ -11,6 +11,9 @@ import { buildFeatureVector } from "../ml/feature-engineering";
 import { predictSignalProbability, predictSignalProbabilityFromModel } from "../ml/predictor";
 import type {
   BacktestConfig,
+  BacktestRegimeTrend,
+  BacktestRegimeType,
+  BacktestRegimeVolatility,
   BacktestResult,
   BacktestRunProgress,
   BacktestStrategy,
@@ -85,6 +88,14 @@ type RealismConfig = Required<Pick<
 >>;
 
 type NormalizedBacktestConfig = BacktestConfig & RealismConfig;
+type NormalizedReplayConfig = NormalizedBacktestConfig & {
+  minSignalStrength: number;
+  excludeHighVolatilityRegimes: boolean;
+  excludeBearishRegimes: boolean;
+  allowedRegimeTypes: BacktestRegimeType[];
+  allowedRegimeTrends: BacktestRegimeTrend[];
+  allowedRegimeVolatilities: BacktestRegimeVolatility[];
+};
 
 const MARKET_OPEN_MINUTES = 9 * 60 + 30;
 const MARKET_CLOSE_MINUTES = 16 * 60;
@@ -98,11 +109,29 @@ const marketTimeFormatter = new Intl.DateTimeFormat("en-US", {
   hourCycle: "h23",
 });
 
-function normalizeConfig(config: BacktestConfig): NormalizedBacktestConfig {
+const REGIME_TYPES = new Set<BacktestRegimeType>(["trending", "ranging", "uncertain"]);
+const REGIME_TRENDS = new Set<BacktestRegimeTrend>(["bullish", "bearish", "sideways"]);
+const REGIME_VOLATILITIES = new Set<BacktestRegimeVolatility>(["high", "normal", "low"]);
+
+function normalizeAllowedValues<T extends string>(values: T[] | undefined, valid: Set<T>): T[] {
+  return Array.from(new Set((values ?? []).filter((value): value is T => valid.has(value))));
+}
+
+function normalizeConfig(config: BacktestConfig): NormalizedReplayConfig {
+  const strategyMlThresholds = Object.fromEntries(
+    Object.entries(config.strategyMlThresholds ?? {}).map(([strategy, threshold]) => [
+      strategy,
+      clamp(Number(threshold), 0, 1),
+    ]),
+  ) as Partial<Record<BacktestStrategy, number>>;
+
   return {
     ...config,
     symbols: Array.from(new Set(config.symbols.map((symbol) => symbol.trim()).filter(Boolean))),
     strategies: Array.from(new Set(config.strategies)),
+    mlThreshold: config.mlThreshold == null ? undefined : clamp(config.mlThreshold, 0, 1),
+    strategyMlThresholds,
+    minSignalStrength: clamp(config.minSignalStrength ?? 0.25, 0, 1),
     slippagePct: clamp(config.slippagePct, 0, 0.1),
     commissionPerTrade: Math.max(0, config.commissionPerTrade),
     initialCapital: Math.max(1000, config.initialCapital),
@@ -115,6 +144,11 @@ function normalizeConfig(config: BacktestConfig): NormalizedBacktestConfig {
     minAverageDailyDollarVolume: Math.max(0, config.minAverageDailyDollarVolume ?? 5_000_000),
     maxParticipationPct: clamp(config.maxParticipationPct ?? 0.02, 0.0001, 1),
     volumeSlippageFactor: clamp(config.volumeSlippageFactor ?? 0.002, 0, 0.1),
+    excludeHighVolatilityRegimes: config.excludeHighVolatilityRegimes ?? false,
+    excludeBearishRegimes: config.excludeBearishRegimes ?? false,
+    allowedRegimeTypes: normalizeAllowedValues(config.allowedRegimeTypes, REGIME_TYPES),
+    allowedRegimeTrends: normalizeAllowedValues(config.allowedRegimeTrends, REGIME_TRENDS),
+    allowedRegimeVolatilities: normalizeAllowedValues(config.allowedRegimeVolatilities, REGIME_VOLATILITIES),
   };
 }
 
@@ -325,6 +359,23 @@ function buildRegimeLabel(regime: ReturnType<typeof classifyMarketRegime> | null
   return `${regime.regime}:${regime.trend}:${regime.volatility}`;
 }
 
+function isRegimeAllowed(
+  regime: ReturnType<typeof classifyMarketRegime> | null,
+  config: NormalizedReplayConfig,
+): boolean {
+  if (!regime) return true;
+  if (config.excludeHighVolatilityRegimes && regime.volatility === "high") return false;
+  if (config.excludeBearishRegimes && regime.trend === "bearish") return false;
+  if (config.allowedRegimeTypes.length > 0 && !config.allowedRegimeTypes.includes(regime.regime)) return false;
+  if (config.allowedRegimeTrends.length > 0 && !config.allowedRegimeTrends.includes(regime.trend)) return false;
+  if (config.allowedRegimeVolatilities.length > 0 && !config.allowedRegimeVolatilities.includes(regime.volatility)) return false;
+  return true;
+}
+
+function resolveMlThreshold(config: NormalizedReplayConfig, strategy: BacktestStrategy, fallback: number): number {
+  return clamp(config.strategyMlThresholds?.[strategy] ?? config.mlThreshold ?? fallback, 0, 1);
+}
+
 function finalizeTrade(
   position: OpenPosition,
   exitTimestamp: string,
@@ -525,7 +576,7 @@ export async function runBacktest(
     options && "modelOverride" in options
       ? options.modelOverride
       : await storage.getLatestMlModel(userId);
-  const mlThreshold = clamp(options?.mlThreshold ?? 0.55, 0, 1);
+  const baseMlThreshold = clamp(options?.mlThreshold ?? normalized.mlThreshold ?? 0.55, 0, 1);
   const datasets = new Map<string, HistoricalDataset>();
   for (let index = 0; index < normalized.symbols.length; index++) {
     const symbol = normalized.symbols[index]!;
@@ -561,6 +612,13 @@ export async function runBacktest(
     "Liquidity checks use bar dollar volume, average daily dollar volume, max participation rate, and volume-aware slippage.",
     "Options strategy reuses the underlying symbol signal path and is treated as an underlying-price proxy in this first backtest version.",
     "Synthetic training examples remain isolated from live trade analytics in dedicated backtest tables.",
+    `Entry ML threshold: ${baseMlThreshold.toFixed(2)}${Object.keys(normalized.strategyMlThresholds ?? {}).length > 0 ? " with strategy overrides" : ""}.`,
+    `Minimum signal strength: ${normalized.minSignalStrength.toFixed(2)}.`,
+    normalized.excludeHighVolatilityRegimes ? "High-volatility regimes are excluded from new entries." : "High-volatility regimes are allowed.",
+    normalized.excludeBearishRegimes ? "Bearish-trend regimes are excluded from new entries." : "Bearish-trend regimes are allowed.",
+    normalized.allowedRegimeTypes.length > 0 ? `Allowed regime types: ${normalized.allowedRegimeTypes.join(", ")}.` : "All regime types are allowed.",
+    normalized.allowedRegimeTrends.length > 0 ? `Allowed regime trends: ${normalized.allowedRegimeTrends.join(", ")}.` : "All regime trends are allowed.",
+    normalized.allowedRegimeVolatilities.length > 0 ? `Allowed regime volatilities: ${normalized.allowedRegimeVolatilities.join(", ")}.` : "All regime volatilities are allowed.",
     options?.modelLabel ? `Replay model: ${options.modelLabel}.` : "Replay model: latest configured ML model when available.",
   ];
 
@@ -688,9 +746,13 @@ export async function runBacktest(
             ? classifyMarketRegime(symbol, regimeBars, bar.t)
             : null;
 
+          if (!isRegimeAllowed(marketRegime, normalized)) {
+            continue;
+          }
+
           for (const strategy of normalized.strategies) {
             const signal = buildStrategySignalForPriceData(strategy, priceData);
-            if (!signal || signal.direction === "neutral" || signal.strength < 0.25) {
+            if (!signal || signal.direction === "neutral" || signal.strength < normalized.minSignalStrength) {
               continue;
             }
 
@@ -719,6 +781,7 @@ export async function runBacktest(
               explorationTrade: false,
             });
             const mlProbability = maybeResolveMlProbability(latestModel, features);
+            const mlThreshold = resolveMlThreshold(normalized, strategy, baseMlThreshold);
             if (mlProbability < mlThreshold) continue;
 
             const quantity = resolveQuantity(priceData.price, normalized);

@@ -926,6 +926,69 @@ REPO_URL=https://github.com/dholamanthan/trading-bot.git BRANCH=main bash /tmp/t
 4. Keep live engine boot skipped in `dev:backtest`; use it for historical work only.
 5. Do not mix synthetic backtest P&L into live Alpaca account or circuit-breaker math.
 
+### Selective Optimization Pass (April 25, 2026)
+- added first-class replay filters:
+  - `mlThreshold`
+  - `strategyMlThresholds`
+  - `minSignalStrength`
+  - `excludeHighVolatilityRegimes`
+  - `excludeBearishRegimes`
+  - `allowedRegimeTypes`
+  - `allowedRegimeTrends`
+  - `allowedRegimeVolatilities`
+- the Backtest page now exposes global ML threshold, minimum signal strength,
+  high-volatility skip, bearish skip, and a bullish/normal regime toggle
+- auto backtest defaults now use the selective profile:
+  - strategies: `momentum`, `mean_reversion`
+  - `mlThreshold`: `0.75`
+  - `strategyMlThresholds`: `momentum:0.75,mean_reversion:0.75`
+  - `minSignalStrength`: `0.50`
+  - allowed trends: `bullish`
+  - allowed volatilities: `normal`
+  - high-volatility and bearish regimes excluded
+- auto runner now reuses a completed identical backtest/walk-forward run on restart
+  unless `BACKTEST_AUTO_REUSE_COMPLETED=0` or a forced run is requested
+- fixed an env parsing bug where missing numeric env vars became `0` because
+  `Number("") === 0`; missing values now correctly fall back to defaults
+
+### Selective Run Results
+- run `#12` proved the first stricter profile was still too loose:
+  - `313` trades
+  - net P&L `-$12,347.14`
+  - profit factor `0.5837`
+- run `#14` is the current best in-sample candidate:
+  - `60` trades
+  - win rate `45.00%`
+  - net P&L `+$1,184.38`
+  - expectancy `+$19.74`
+  - profit factor `1.2562`
+  - max drawdown `1.61%`
+  - momentum slice: `18` trades, `+$2,292.85`, profit factor `4.3192`
+  - mean-reversion slice: `42` trades, `-$1,108.47`, profit factor `0.7181`
+- run `#16` showed that switching naively to momentum-only is not safer:
+  - `55` trades
+  - net P&L `-$426.08`
+  - profit factor `0.9042`
+  - likely because removing mean-reversion freed position slots and admitted extra
+    weak momentum trades
+- walk-forward run `#18` completed for the run `#14` config:
+  - aggregate out-of-sample trades: `31`
+  - aggregate net P&L: `+$441.22`
+  - aggregate profit factor: `1.4749`
+  - aggregate expectancy: `+$14.23`
+  - max drawdown: `0.38%`
+  - positive folds: `2/7`
+  - folds `1` through `5` produced zero out-of-sample trades; folds `6` and `7`
+    produced all out-of-sample trades
+
+### Updated Interpretation
+- the selective profile is a real improvement over the broad baseline, but it is
+  not ready for live gate relaxation because only `2/7` walk-forward folds traded
+  profitably and the sample size is still small
+- keep the profile as a research candidate, not a live-trading promotion
+- next work should improve walk-forward visibility, expand history/symbol coverage,
+  and tune the mean-reversion/ranging filters instead of adding raw trade frequency
+
 ## Testing Commands
 
 ```bash

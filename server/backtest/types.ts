@@ -1,4 +1,7 @@
 export type BacktestStrategy = "momentum" | "mean_reversion" | "sentiment" | "options";
+export type BacktestRegimeType = "trending" | "ranging" | "uncertain";
+export type BacktestRegimeTrend = "bullish" | "bearish" | "sideways";
+export type BacktestRegimeVolatility = "high" | "normal" | "low";
 export type BacktestRunKind = "backtest" | "walk_forward";
 export type BacktestRunStatus = "queued" | "running" | "completed" | "failed";
 export type BacktestTradeSide = "long" | "short";
@@ -29,6 +32,9 @@ export interface BacktestConfig {
   startDate: string;
   endDate: string;
   strategies: BacktestStrategy[];
+  mlThreshold?: number;
+  strategyMlThresholds?: Partial<Record<BacktestStrategy, number>>;
+  minSignalStrength?: number;
   slippagePct: number;
   commissionPerTrade: number;
   initialCapital: number;
@@ -41,6 +47,11 @@ export interface BacktestConfig {
   minAverageDailyDollarVolume?: number;
   maxParticipationPct?: number;
   volumeSlippageFactor?: number;
+  excludeHighVolatilityRegimes?: boolean;
+  excludeBearishRegimes?: boolean;
+  allowedRegimeTypes?: BacktestRegimeType[];
+  allowedRegimeTrends?: BacktestRegimeTrend[];
+  allowedRegimeVolatilities?: BacktestRegimeVolatility[];
 }
 
 export interface WalkForwardFoldModelSummary {

@@ -159,6 +159,14 @@ const backtestConfigSchema = z.object({
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   strategies: z.array(z.enum(["momentum", "mean_reversion", "sentiment", "options"])).min(1),
+  mlThreshold: z.number().min(0).max(1).optional(),
+  strategyMlThresholds: z.object({
+    momentum: z.number().min(0).max(1).optional(),
+    mean_reversion: z.number().min(0).max(1).optional(),
+    sentiment: z.number().min(0).max(1).optional(),
+    options: z.number().min(0).max(1).optional(),
+  }).optional(),
+  minSignalStrength: z.number().min(0).max(1).optional(),
   slippagePct: z.number().min(0).max(0.1),
   commissionPerTrade: z.number().min(0).max(1000),
   initialCapital: z.number().min(1000).max(10_000_000),
@@ -171,6 +179,11 @@ const backtestConfigSchema = z.object({
   minAverageDailyDollarVolume: z.number().min(0).max(100_000_000_000).optional(),
   maxParticipationPct: z.number().min(0.0001).max(1).optional(),
   volumeSlippageFactor: z.number().min(0).max(0.1).optional(),
+  excludeHighVolatilityRegimes: z.boolean().optional(),
+  excludeBearishRegimes: z.boolean().optional(),
+  allowedRegimeTypes: z.array(z.enum(["trending", "ranging", "uncertain"])).optional(),
+  allowedRegimeTrends: z.array(z.enum(["bullish", "bearish", "sideways"])).optional(),
+  allowedRegimeVolatilities: z.array(z.enum(["high", "normal", "low"])).optional(),
 });
 
 const walkForwardConfigSchema = z.object({

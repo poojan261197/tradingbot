@@ -1,4 +1,5 @@
 import { torontoCalendarYmd } from "@shared/toronto-time";
+import type { BacktestRunRow } from "@shared/schema";
 import * as alpaca from "../alpaca-client";
 import { getWatchlistConfig } from "../trading-engine";
 import { storage } from "../storage";
@@ -10,6 +11,9 @@ import {
 import { generateTrainingDataFromRun } from "./training-generator";
 import type {
   BacktestConfig,
+  BacktestRegimeTrend,
+  BacktestRegimeType,
+  BacktestRegimeVolatility,
   BacktestRunKind,
   BacktestRunProgress,
   BacktestStrategy,
@@ -51,6 +55,9 @@ const VALID_STRATEGIES = new Set<BacktestStrategy>([
   "sentiment",
   "options",
 ]);
+const VALID_REGIME_TYPES = new Set<BacktestRegimeType>(["trending", "ranging", "uncertain"]);
+const VALID_REGIME_TRENDS = new Set<BacktestRegimeTrend>(["bullish", "bearish", "sideways"]);
+const VALID_REGIME_VOLATILITIES = new Set<BacktestRegimeVolatility>(["high", "normal", "low"]);
 
 let bootAutomationStarted = false;
 let repeatTimer: NodeJS.Timeout | null = null;
@@ -90,7 +97,9 @@ function envInt(key: string, fallback: number, bounds?: { min?: number; max?: nu
 }
 
 function envNumber(key: string, fallback: number, bounds?: { min?: number; max?: number }): number {
-  const parsed = Number(process.env[key] ?? "");
+  const raw = process.env[key];
+  if (raw == null || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
   if (!Number.isFinite(parsed)) return fallback;
   let value = parsed;
   if (bounds?.min != null) value = Math.max(bounds.min, value);
@@ -103,6 +112,13 @@ function envList(key: string): string[] {
     .split(",")
     .map((value) => value.trim())
     .filter(Boolean);
+}
+
+function envFilteredList<T extends string>(key: string, valid: Set<T>, fallback: T[]): T[] {
+  const parsed = envList(key)
+    .map((value) => value.toLowerCase())
+    .filter((value): value is T => valid.has(value as T));
+  return parsed.length > 0 ? Array.from(new Set(parsed)) : fallback;
 }
 
 function normalizeSymbol(symbol: string): string {
@@ -124,7 +140,27 @@ function resolveStrategies(): BacktestStrategy[] {
     .filter((value): value is BacktestStrategy => VALID_STRATEGIES.has(value as BacktestStrategy));
   return parsed.length > 0
     ? Array.from(new Set(parsed))
-    : ["momentum", "mean_reversion", "sentiment", "options"];
+    : ["momentum", "mean_reversion"];
+}
+
+function envStrategyMlThresholds(): Partial<Record<BacktestStrategy, number>> {
+  const defaults: Partial<Record<BacktestStrategy, number>> = {
+    momentum: 0.75,
+    mean_reversion: 0.75,
+  };
+  const raw = process.env.BACKTEST_AUTO_STRATEGY_ML_THRESHOLDS?.trim();
+  if (!raw) return defaults;
+
+  const parsed: Partial<Record<BacktestStrategy, number>> = {};
+  for (const part of raw.split(",")) {
+    const [rawStrategy, rawThreshold] = part.split(":");
+    const strategy = rawStrategy?.trim().toLowerCase() as BacktestStrategy;
+    if (!VALID_STRATEGIES.has(strategy)) continue;
+    const threshold = Number(rawThreshold);
+    if (!Number.isFinite(threshold)) continue;
+    parsed[strategy] = Math.min(1, Math.max(0, threshold));
+  }
+  return Object.keys(parsed).length > 0 ? parsed : defaults;
 }
 
 function addDaysYmd(ymd: string, days: number): string {
@@ -197,6 +233,9 @@ function buildAutoBacktestConfig(): BacktestConfig {
     startDate,
     endDate,
     strategies: resolveStrategies(),
+    mlThreshold: envNumber("BACKTEST_AUTO_ML_THRESHOLD", 0.75, { min: 0, max: 1 }),
+    strategyMlThresholds: envStrategyMlThresholds(),
+    minSignalStrength: envNumber("BACKTEST_AUTO_MIN_SIGNAL_STRENGTH", 0.5, { min: 0, max: 1 }),
     slippagePct: envNumber("BACKTEST_AUTO_SLIPPAGE_PCT", 0.001, { min: 0, max: 0.1 }),
     commissionPerTrade: envNumber("BACKTEST_AUTO_COMMISSION_PER_TRADE", 0, { min: 0, max: 1000 }),
     initialCapital: envNumber("BACKTEST_AUTO_INITIAL_CAPITAL", 100_000, { min: 1000, max: 10_000_000 }),
@@ -209,6 +248,11 @@ function buildAutoBacktestConfig(): BacktestConfig {
     minAverageDailyDollarVolume: envNumber("BACKTEST_AUTO_MIN_AVG_DAILY_DOLLAR_VOLUME", 5_000_000, { min: 0 }),
     maxParticipationPct: envNumber("BACKTEST_AUTO_MAX_PARTICIPATION_PCT", 0.02, { min: 0.0001, max: 1 }),
     volumeSlippageFactor: envNumber("BACKTEST_AUTO_VOLUME_SLIPPAGE_FACTOR", 0.002, { min: 0, max: 0.1 }),
+    excludeHighVolatilityRegimes: envFlag("BACKTEST_AUTO_EXCLUDE_HIGH_VOLATILITY_REGIMES", true),
+    excludeBearishRegimes: envFlag("BACKTEST_AUTO_EXCLUDE_BEARISH_REGIMES", true),
+    allowedRegimeTypes: envFilteredList("BACKTEST_AUTO_ALLOWED_REGIME_TYPES", VALID_REGIME_TYPES, []),
+    allowedRegimeTrends: envFilteredList("BACKTEST_AUTO_ALLOWED_REGIME_TRENDS", VALID_REGIME_TRENDS, ["bullish"]),
+    allowedRegimeVolatilities: envFilteredList("BACKTEST_AUTO_ALLOWED_REGIME_VOLATILITIES", VALID_REGIME_VOLATILITIES, ["normal"]),
   };
 }
 
@@ -253,6 +297,41 @@ function setState(patch: Partial<AutoBacktestState>): AutoBacktestState {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function parseStoredConfig(run: BacktestRunRow): unknown | null {
+  try {
+    return JSON.parse(run.configJson);
+  } catch {
+    return null;
+  }
+}
+
+async function findReusableCompletedRun(
+  userId: number,
+  kind: BacktestRunKind,
+  config: unknown,
+): Promise<BacktestRunRow | null> {
+  const expected = stableStringify(config);
+  const runs = await storage.listBacktestRuns(userId, { kind, limit: 100 });
+  return runs.find((run) => {
+    if (run.status !== "completed") return false;
+    const storedConfig = parseStoredConfig(run);
+    return storedConfig != null && stableStringify(storedConfig) === expected;
+  }) ?? null;
 }
 
 async function marketClosedGate(userId: number): Promise<{ allowed: boolean; message: string }> {
@@ -328,6 +407,7 @@ async function runAutomationPipeline(
   config: BacktestConfig,
   walkForwardConfig: WalkForwardConfig,
   log: LogFn,
+  options?: { reuseCompleted?: boolean },
 ): Promise<void> {
   try {
     setState({
@@ -339,14 +419,26 @@ async function runAutomationPipeline(
       "backtest-auto",
     );
 
-    const backtest = await startBacktestRun(userId, config);
+    const reusableBacktest = options?.reuseCompleted
+      ? await findReusableCompletedRun(userId, "backtest", config)
+      : null;
+    const backtest = reusableBacktest
+      ? { runId: reusableBacktest.id }
+      : await startBacktestRun(userId, config);
     setState({
       backtestRunId: backtest.runId,
-      message: `Backtest run ${backtest.runId} queued.`,
+      message: reusableBacktest
+        ? `Reusing completed backtest run ${backtest.runId}.`
+        : `Backtest run ${backtest.runId} queued.`,
     });
-    await waitForJob(userId, "backtest", backtest.runId, log);
+    if (reusableBacktest) {
+      log(`Reusing completed backtest run ${backtest.runId} for identical auto config.`, "backtest-auto");
+    } else {
+      await waitForJob(userId, "backtest", backtest.runId, log);
+    }
 
-    if (envFlag("BACKTEST_AUTO_GENERATE_TRAINING", true)) {
+    const backtestRun = await storage.getBacktestRun(backtest.runId, userId);
+    if (envFlag("BACKTEST_AUTO_GENERATE_TRAINING", true) && !backtestRun?.trainingGeneratedAt) {
       setState({
         currentStep: "training",
         message: `Generating training examples from backtest run ${backtest.runId}.`,
@@ -369,12 +461,24 @@ async function runAutomationPipeline(
         progress: null,
         message: "Starting walk-forward validation.",
       });
-      const walkForward = await startWalkForwardRun(userId, config, walkForwardConfig);
+      const walkForwardConfigPayload = { backtestConfig: config, walkForwardConfig };
+      const reusableWalkForward = options?.reuseCompleted
+        ? await findReusableCompletedRun(userId, "walk_forward", walkForwardConfigPayload)
+        : null;
+      const walkForward = reusableWalkForward
+        ? { runId: reusableWalkForward.id }
+        : await startWalkForwardRun(userId, config, walkForwardConfig);
       setState({
         walkForwardRunId: walkForward.runId,
-        message: `Walk-forward run ${walkForward.runId} queued.`,
+        message: reusableWalkForward
+          ? `Reusing completed walk-forward run ${walkForward.runId}.`
+          : `Walk-forward run ${walkForward.runId} queued.`,
       });
-      await waitForJob(userId, "walk_forward", walkForward.runId, log);
+      if (reusableWalkForward) {
+        log(`Reusing completed walk-forward run ${walkForward.runId} for identical auto config.`, "backtest-auto");
+      } else {
+        await waitForJob(userId, "walk_forward", walkForward.runId, log);
+      }
     }
 
     setState({
@@ -476,7 +580,9 @@ export async function queueBacktestAutomation(options?: {
     training: null,
   });
 
-  void runAutomationPipeline(userId, config, walkForwardConfig, log);
+  void runAutomationPipeline(userId, config, walkForwardConfig, log, {
+    reuseCompleted: envFlag("BACKTEST_AUTO_REUSE_COMPLETED", true) && options?.force !== true,
+  });
   return cloneState();
 }
 
