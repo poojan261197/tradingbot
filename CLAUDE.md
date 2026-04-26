@@ -1000,6 +1000,28 @@ REPO_URL=https://github.com/dholamanthan/trading-bot.git BRANCH=main bash /tmp/t
 - this is still research-only; larger coverage should be used to test whether the
   selective profile generalizes before live gates are relaxed
 
+### Broad Run Results
+- broad backtest run `#19` completed for `80` symbols from `2025-04-24` to
+  `2026-04-24`
+- run `#19` summary:
+  - `520` trades
+  - win rate `34.23%`
+  - net P&L `-$20,130.92`
+  - expectancy `-$38.71`
+  - profit factor `0.5622`
+  - max drawdown `20.70%`
+- interpretation:
+  - the 32-symbol/short-window positive result did not generalize
+  - the expanded universe dragged badly; the core 32-symbol subset was still
+    negative, but much less bad than the broader additions
+  - best in-sample symbols in run `#19` included `AMZN`, `NOW`, `JPM`, `META`,
+    `UNH`, `QQQ`, `ADBE`, `GOOGL`, and `CAT`
+  - do not promote this selective profile live without further pruning and
+    out-of-sample confirmation
+- walk-forward run `#20` was started with the new 80-symbol / 365-day /
+  `120/30/30` configuration and should be checked before choosing the next
+  candidate universe
+
 ## Testing Commands
 
 ```bash
