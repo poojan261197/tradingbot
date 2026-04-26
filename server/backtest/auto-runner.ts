@@ -214,7 +214,7 @@ function resolveAutoSymbols(): string[] {
 
   const watchlist = getWatchlistConfig();
   const includeCrypto = envFlag("BACKTEST_AUTO_INCLUDE_CRYPTO", true);
-  const maxSymbols = envInt("BACKTEST_AUTO_MAX_SYMBOLS", 32, { min: 1, max: 100 });
+  const maxSymbols = envInt("BACKTEST_AUTO_MAX_SYMBOLS", 80, { min: 1, max: 120 });
   return uniqueSymbols([
     ...watchlist.stocks,
     ...(includeCrypto ? watchlist.crypto : []),
@@ -225,7 +225,7 @@ function buildAutoBacktestConfig(): BacktestConfig {
   const endDate = process.env.BACKTEST_AUTO_END_DATE?.trim() || resolveDefaultEndDate();
   const startDate =
     process.env.BACKTEST_AUTO_START_DATE?.trim() ||
-    addDaysYmd(endDate, -envInt("BACKTEST_AUTO_LOOKBACK_DAYS", 180, { min: 20, max: 1500 }));
+    addDaysYmd(endDate, -envInt("BACKTEST_AUTO_LOOKBACK_DAYS", 365, { min: 20, max: 1500 }));
   const symbols = resolveAutoSymbols();
 
   return {
@@ -260,9 +260,9 @@ function buildAutoWalkForwardConfig(config: BacktestConfig): WalkForwardConfig {
   return {
     totalStartDate: config.startDate,
     totalEndDate: config.endDate,
-    trainWindowDays: envInt("BACKTEST_AUTO_WALK_FORWARD_TRAIN_DAYS", 60, { min: 10, max: 1000 }),
-    testWindowDays: envInt("BACKTEST_AUTO_WALK_FORWARD_TEST_DAYS", 20, { min: 5, max: 365 }),
-    stepDays: envInt("BACKTEST_AUTO_WALK_FORWARD_STEP_DAYS", 20, { min: 1, max: 365 }),
+    trainWindowDays: envInt("BACKTEST_AUTO_WALK_FORWARD_TRAIN_DAYS", 120, { min: 10, max: 1000 }),
+    testWindowDays: envInt("BACKTEST_AUTO_WALK_FORWARD_TEST_DAYS", 30, { min: 5, max: 365 }),
+    stepDays: envInt("BACKTEST_AUTO_WALK_FORWARD_STEP_DAYS", 30, { min: 1, max: 365 }),
   };
 }
 

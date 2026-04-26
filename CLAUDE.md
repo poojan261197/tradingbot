@@ -989,6 +989,17 @@ REPO_URL=https://github.com/dholamanthan/trading-bot.git BRANCH=main bash /tmp/t
 - next work should improve walk-forward visibility, expand history/symbol coverage,
   and tune the mean-reversion/ranging filters instead of adding raw trade frequency
 
+### Broad Data Pass (April 25, 2026)
+- default auto backtest coverage was expanded from `32` symbols / `180` calendar
+  days to `80` symbols / `365` calendar days
+- default walk-forward windows were expanded from `60/20/20` to `120/30/30`
+  train/test/step days for more realistic fold samples
+- walk-forward progress now maps inner train/test replay progress into the parent
+  run, so the UI should show fold counts and real progress instead of staying near
+  `5%` for long folds
+- this is still research-only; larger coverage should be used to test whether the
+  selective profile generalizes before live gates are relaxed
+
 ## Testing Commands
 
 ```bash

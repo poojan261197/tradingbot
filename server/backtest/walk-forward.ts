@@ -10,6 +10,14 @@ import type {
 
 type ProgressHandler = (progress: BacktestRunProgress) => void | Promise<void>;
 
+interface FoldWindow {
+  foldNumber: number;
+  trainStart: string;
+  trainEnd: string;
+  testStart: string;
+  testEnd: string;
+}
+
 function addDays(ymd: string, days: number): string {
   const date = new Date(`${ymd}T00:00:00.000Z`);
   date.setUTCDate(date.getUTCDate() + days);
@@ -32,13 +40,8 @@ function computeStdDev(values: number[]): number {
   return Math.sqrt(Math.max(variance, 0));
 }
 
-export async function runWalkForward(
-  backtestConfig: BacktestConfig,
-  walkForwardConfig: WalkForwardConfig,
-  userId: number,
-  progress?: ProgressHandler,
-): Promise<WalkForwardReport> {
-  const folds: WalkForwardFold[] = [];
+function buildFoldWindows(walkForwardConfig: WalkForwardConfig): FoldWindow[] {
+  const windows: FoldWindow[] = [];
   let cursor = walkForwardConfig.totalStartDate;
   let foldNumber = 1;
 
@@ -56,15 +59,62 @@ export async function runWalkForward(
     );
     if (testStart > testEnd) break;
 
+    windows.push({
+      foldNumber,
+      trainStart,
+      trainEnd,
+      testStart,
+      testEnd,
+    });
+    foldNumber += 1;
+    cursor = addDays(cursor, walkForwardConfig.stepDays);
+  }
+
+  return windows;
+}
+
+export async function runWalkForward(
+  backtestConfig: BacktestConfig,
+  walkForwardConfig: WalkForwardConfig,
+  userId: number,
+  progress?: ProgressHandler,
+): Promise<WalkForwardReport> {
+  const folds: WalkForwardFold[] = [];
+  const foldWindows = buildFoldWindows(walkForwardConfig);
+  const totalFolds = foldWindows.length;
+
+  for (const window of foldWindows) {
+    const { foldNumber, trainStart, trainEnd, testStart, testEnd } = window;
+    const completedFoldPct = totalFolds > 0 ? ((foldNumber - 1) / totalFolds) * 100 : 0;
+    const foldPct = totalFolds > 0 ? 100 / totalFolds : 0;
+    const completedTestTrades = () => folds.reduce((sum, fold) => sum + fold.testTrades.length, 0);
+    const mapInnerProgress = (
+      stage: "train" | "test",
+      stageStart: number,
+      stageSpan: number,
+      stageWindow: string,
+    ) => async (inner: BacktestRunProgress) => {
+      await progress?.({
+        ...inner,
+        phase: inner.phase === "failed" ? "failed" : "replaying",
+        currentDate: inner.currentDate ?? stageWindow,
+        symbolsProcessed: foldNumber - 1,
+        totalSymbols: totalFolds,
+        tradesGenerated: completedTestTrades() + (stage === "test" ? inner.tradesGenerated : 0),
+        progressPct: round(completedFoldPct + foldPct * (stageStart + stageSpan * (inner.progressPct / 100)), 2),
+        message: `Fold ${foldNumber}/${totalFolds} ${stage}: ${inner.message ?? "running"}`,
+      });
+    };
+
     await progress?.({
       phase: "replaying",
       currentSymbol: null,
       currentDate: `${trainStart}..${testEnd}`,
       symbolsProcessed: foldNumber - 1,
-      totalSymbols: 0,
-      tradesGenerated: folds.reduce((sum, fold) => sum + fold.testTrades.length, 0),
-      progressPct: 5,
-      message: `Running walk-forward fold ${foldNumber}`,
+      totalSymbols: totalFolds,
+      tradesGenerated: completedTestTrades(),
+      progressPct: round(completedFoldPct, 2),
+      message: `Fold ${foldNumber}/${totalFolds}: training ${trainStart}..${trainEnd}`,
     });
 
     const trainResult = await runBacktest(
@@ -74,7 +124,7 @@ export async function runWalkForward(
         endDate: trainEnd,
       },
       userId,
-      undefined,
+      mapInnerProgress("train", 0, 0.45, `${trainStart}..${trainEnd}`),
       {
         modelOverride: null,
         modelLabel: `walk-forward fold ${foldNumber} heuristic training bootstrap`,
@@ -105,7 +155,7 @@ export async function runWalkForward(
         endDate: testEnd,
       },
       userId,
-      undefined,
+      mapInnerProgress("test", 0.45, 0.55, `${testStart}..${testEnd}`),
       {
         modelOverride: foldTraining.model,
         modelLabel:
@@ -137,8 +187,16 @@ export async function runWalkForward(
       },
     });
 
-    foldNumber += 1;
-    cursor = addDays(cursor, walkForwardConfig.stepDays);
+    await progress?.({
+      phase: "replaying",
+      currentSymbol: null,
+      currentDate: `${testStart}..${testEnd}`,
+      symbolsProcessed: foldNumber,
+      totalSymbols: totalFolds,
+      tradesGenerated: completedTestTrades(),
+      progressPct: round((foldNumber / totalFolds) * 100, 2),
+      message: `Fold ${foldNumber}/${totalFolds} complete`,
+    });
   }
 
   const allTestTrades = folds.flatMap((fold) => fold.testTrades);
@@ -171,7 +229,7 @@ export async function runWalkForward(
     currentSymbol: null,
     currentDate: walkForwardConfig.totalEndDate,
     symbolsProcessed: folds.length,
-    totalSymbols: folds.length,
+    totalSymbols: totalFolds,
     tradesGenerated: allTestTrades.length,
     progressPct: 100,
     message: `Walk-forward complete across ${folds.length} folds`,
