@@ -8,7 +8,11 @@ import {
 } from "../trading-engine";
 import { classifyMarketRegime, type RegimeBar } from "../regime/market-regime";
 import { buildFeatureVector } from "../ml/feature-engineering";
-import { predictSignalProbability, predictSignalProbabilityFromModel } from "../ml/predictor";
+import {
+  predictSignalProbability,
+  predictSignalProbabilityFromModel,
+  type MlPrediction,
+} from "../ml/predictor";
 import type {
   BacktestConfig,
   BacktestRegimeTrend,
@@ -85,9 +89,22 @@ type RealismConfig = Required<Pick<
   | "minAverageDailyDollarVolume"
   | "maxParticipationPct"
   | "volumeSlippageFactor"
->>;
+>> & {
+  stockEntryCutoffHourEt: number | undefined;
+  stockEntryCutoffMinuteEt: number;
+};
 
-type NormalizedBacktestConfig = BacktestConfig & RealismConfig;
+type NormalizedBacktestConfig = Omit<
+  BacktestConfig,
+  | "marketHoursOnly"
+  | "avoidOpenCloseMinutes"
+  | "minBarDollarVolume"
+  | "minAverageDailyDollarVolume"
+  | "maxParticipationPct"
+  | "volumeSlippageFactor"
+  | "stockEntryCutoffHourEt"
+  | "stockEntryCutoffMinuteEt"
+> & RealismConfig;
 type NormalizedReplayConfig = NormalizedBacktestConfig & {
   minSignalStrength: number;
   excludeHighVolatilityRegimes: boolean;
@@ -140,6 +157,10 @@ function normalizeConfig(config: BacktestConfig): NormalizedReplayConfig {
     takeProfitPct: clamp(config.takeProfitPct, 0.001, 1),
     marketHoursOnly: config.marketHoursOnly ?? true,
     avoidOpenCloseMinutes: clamp(Math.floor(config.avoidOpenCloseMinutes ?? 5), 0, 120),
+    stockEntryCutoffHourEt: Number.isFinite(config.stockEntryCutoffHourEt)
+      ? clamp(Math.floor(config.stockEntryCutoffHourEt as number), 0, 23)
+      : undefined,
+    stockEntryCutoffMinuteEt: clamp(Math.floor(config.stockEntryCutoffMinuteEt ?? 0), 0, 59),
     minBarDollarVolume: Math.max(0, config.minBarDollarVolume ?? 100_000),
     minAverageDailyDollarVolume: Math.max(0, config.minAverageDailyDollarVolume ?? 5_000_000),
     maxParticipationPct: clamp(config.maxParticipationPct ?? 0.02, 0.0001, 1),
@@ -237,10 +258,13 @@ function isEntryEligibleBar(assetType: "stock" | "crypto", bar: HistoricalBar, c
   if (assetType === "crypto" || !config.marketHoursOnly) return true;
   const clock = getMarketClock(bar.t);
   if (!clock) return false;
-  return (
+  const withinOpenCloseBuffer =
     clock.minutes >= MARKET_OPEN_MINUTES + config.avoidOpenCloseMinutes &&
-    clock.minutes <= MARKET_CLOSE_MINUTES - config.avoidOpenCloseMinutes
-  );
+    clock.minutes <= MARKET_CLOSE_MINUTES - config.avoidOpenCloseMinutes;
+  if (!withinOpenCloseBuffer) return false;
+  if (config.stockEntryCutoffHourEt == null) return true;
+  const cutoffMinutes = config.stockEntryCutoffHourEt * 60 + config.stockEntryCutoffMinuteEt;
+  return clock.minutes < cutoffMinutes;
 }
 
 function averageDailyDollarVolume(dailyBars: HistoricalBar[], lookback = 20): number {
@@ -549,14 +573,13 @@ function computeSharpeRatio(returns: number[]): number {
   return round((mean / stdDev) * Math.sqrt(returns.length), 4);
 }
 
-function maybeResolveMlProbability(
+function maybeResolveMlPrediction(
   latestModel: MlModelRow | null | undefined,
   features: ReturnType<typeof buildFeatureVector>,
-): number {
-  const modelPrediction = latestModel
+): MlPrediction {
+  return latestModel
     ? predictSignalProbabilityFromModel(features, latestModel) ?? predictSignalProbability(features)
     : predictSignalProbability(features);
-  return modelPrediction.probability;
 }
 
 export async function runBacktest(
@@ -576,6 +599,7 @@ export async function runBacktest(
     options && "modelOverride" in options
       ? options.modelOverride
       : await storage.getLatestMlModel(userId);
+  const usingModelOverride = !!(options && "modelOverride" in options && options.modelOverride);
   const baseMlThreshold = clamp(options?.mlThreshold ?? normalized.mlThreshold ?? 0.55, 0, 1);
   const datasets = new Map<string, HistoricalDataset>();
   for (let index = 0; index < normalized.symbols.length; index++) {
@@ -780,9 +804,11 @@ export async function runBacktest(
               marketRegime,
               explorationTrade: false,
             });
-            const mlProbability = maybeResolveMlProbability(latestModel, features);
-            const mlThreshold = resolveMlThreshold(normalized, strategy, baseMlThreshold);
-            if (mlProbability < mlThreshold) continue;
+            const mlPrediction = maybeResolveMlPrediction(latestModel, features);
+            const mlThreshold = usingModelOverride && options?.mlThreshold == null
+              ? clamp(mlPrediction.threshold, 0, 1)
+              : resolveMlThreshold(normalized, strategy, baseMlThreshold);
+            if (mlPrediction.probability < mlThreshold) continue;
 
             const quantity = resolveQuantity(priceData.price, normalized);
             if (quantity < 1) continue;
@@ -806,7 +832,7 @@ export async function runBacktest(
               signalTimestamp: bar.t,
               signalDay: currentDay,
               regime: buildRegimeLabel(marketRegime),
-              mlProbability,
+              mlProbability: mlPrediction.probability,
               mlFeatures: Object.fromEntries(
                 Object.entries(features).filter(([, value]) => typeof value === "number"),
               ) as Record<string, number>,

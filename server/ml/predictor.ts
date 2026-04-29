@@ -91,12 +91,13 @@ export function predictSignalProbabilityFromModel(
     }
 
     const probability = sigmoid(score);
+    const threshold = resolveModelDecisionThreshold(model);
     const confidence = clamp(0.5 + Math.abs(probability - 0.5) * 1.5, 0, 1);
-    const decision: "allow" | "block" = probability >= ML_PREDICTION_THRESHOLD ? "allow" : "block";
+    const decision: "allow" | "block" = probability >= threshold ? "allow" : "block";
     return {
       probability: round(probability, 4),
       confidence: round(confidence, 4),
-      threshold: ML_PREDICTION_THRESHOLD,
+      threshold: round(threshold, 4),
       decision,
       score: round(score, 4),
       summary:
@@ -108,6 +109,19 @@ export function predictSignalProbabilityFromModel(
   } catch {
     return null;
   }
+}
+
+function resolveModelDecisionThreshold(model: MlModelRow): number {
+  try {
+    const metadata = model.metadataJson ? JSON.parse(model.metadataJson) as { decisionThreshold?: unknown } : null;
+    const threshold = Number(metadata?.decisionThreshold);
+    if (Number.isFinite(threshold) && threshold > 0 && threshold < 1) {
+      return clamp(threshold, 0.05, 0.99);
+    }
+  } catch {
+    // Ignore metadata parse failures and fall back to the default threshold.
+  }
+  return ML_PREDICTION_THRESHOLD;
 }
 
 function sigmoid(value: number): number {

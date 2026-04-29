@@ -1042,3 +1042,108 @@ There is no dedicated automated test suite yet, so `check` and `build` are the m
 4. Preserve Toronto-time semantics for day-based analytics and reporting.
 5. Keep trading-engine changes cautious around broker reconciliation and close lifecycle logic.
 6. Prefer additive runtime safeguards over silent behavior changes.
+
+## Backtest Reliability + Validation Follow-Up (April 28-29, 2026)
+
+### Reliability Fixes
+- SQLite backtest persistence was hitting `database is locked` during longer runs
+- `server/db-storage.ts` now:
+  - opens SQLite with a `busy_timeout`
+  - sets WAL busy timeout explicitly
+  - retries backtest-run writes, progress saves, training-example inserts, and WAL checkpoints on `SQLITE_BUSY`
+- interrupted queued/running backtest rows are now reconciled on boot instead of lingering as `running`
+  - `server/index.ts` calls boot-time backtest reconciliation
+  - `server/backtest/auto-runner.ts` exposes reconciliation helpers
+
+### Operator / UX Fixes
+- login no longer collapses every failure into `Invalid credentials`
+  - `client/src/pages/login.tsx` now surfaces the actual error message when available
+- backtest automation can now be canceled cleanly:
+  - `server/backtest/run-manager.ts` tracks cancellation state per active job
+  - `server/backtest/auto-runner.ts` exposes stop logic
+  - `POST /api/backtest/auto/stop` was added in `server/routes.ts`
+- manual backtest/walk-forward symbol cap increased from `50` to `100`
+
+### Walk-Forward ML Fix
+- old walk-forward run `#29` produced `0` out-of-sample trades because fold-specific
+  logistic models were still being judged against the broad replay threshold instead of
+  the threshold implied by the fold model itself
+- fixes:
+  - fold training now stores a learned `decisionThreshold`
+  - `server/ml/predictor.ts` reads `decisionThreshold` from model metadata
+  - `server/backtest/signal-replayer.ts` respects the model threshold when a fold model
+    is being used
+  - `server/backtest/walk-forward.ts` only applies a fold model to the test window when
+    that fold is both `trained` and `deploymentReady`; otherwise it falls back to the
+    heuristic model
+- result:
+  - walk-forward run `#30` completed with `675` out-of-sample trades, proving the
+    zero-trade bug was fixed
+
+### Crypto Reconciliation Fix
+- broker symbols like `ETHUSD` and `LTCUSD` were not reliably classified as crypto in
+  all runtime paths because some logic only looked for `/` in the symbol
+- `server/trading-engine.ts` now:
+  - classifies tracked crypto trades by trade type / broker asset class
+  - detects crypto dust positions
+  - reconciles dust-sized crypto trades closed instead of repeatedly trying to liquidate
+  - excludes crypto from the stock-only end-of-day flatten path
+- practical result:
+  - open dust rows were cleaned from the DB
+  - repeated invalid/pointless close attempts on microscopic broker residue stopped
+
+### Validation Results
+- run `#30`:
+  - full-universe walk-forward after the ML fix
+  - `675` trades
+  - net P&L `-$31,830.35`
+  - positive folds `1/9`
+- run `#31`:
+  - first tuned pass, momentum-only, 12-symbol curated universe
+  - `28` trades
+  - net P&L `-$1,240.68`
+  - max drawdown `2.26%`
+  - much safer, but folds were mostly under-trained because the universe was too narrow
+- run `#32`:
+  - second tuned pass, momentum-only, 22-symbol medium universe
+  - `181` trades
+  - net P&L `-$10,899.49`
+  - positive folds `2/9`
+  - fold models trained again, but the strategy still failed validation
+
+### Entry/Exit Observation From Run `#32`
+- the loss shape was dominated by stock trades that survived until `end_of_day`
+- late-day entries were a major drag:
+  - earlier entries were modestly positive
+  - entries from mid/late afternoon ET degraded sharply
+- most trades did not reach the old `3%` take-profit, which was too wide for this
+  intraday profile
+
+### Current Tuning Direction
+- a new backtest-only stock entry cutoff was added:
+  - `stockEntryCutoffHourEt`
+  - `stockEntryCutoffMinuteEt`
+- backtest automation now supports:
+  - `BACKTEST_AUTO_STOCK_ENTRY_CUTOFF_HOUR_ET`
+  - `BACKTEST_AUTO_STOCK_ENTRY_CUTOFF_MINUTE_ET`
+- current research preset in local `.env` is:
+  - 22-symbol medium universe
+  - `momentum` only
+  - `mlThreshold=0.80`
+  - `minSignalStrength=0.60`
+  - bullish + trending + normal-vol only
+  - `maxOpenTrades=3`
+  - stock cutoff `15:30 ET`
+  - stop loss `1.25%`
+  - take profit `1.0%`
+- walk-forward run `#33` was started on April 29, 2026 with that profile and should be
+  checked before making further strategy changes
+
+### Current Interpretation
+- infrastructure and validation plumbing are in much better shape than they were on
+  April 28
+- the remaining problem is strategy quality, not the backtest framework
+- future work should focus on:
+  1. whether the late-day cutoff improves walk-forward expectancy
+  2. whether tighter intraday exits reduce end-of-day bleed
+  3. only then, whether symbol pruning or regime filters need another pass

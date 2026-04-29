@@ -43,6 +43,8 @@ export interface BacktestConfig {
   takeProfitPct: number;
   marketHoursOnly?: boolean;
   avoidOpenCloseMinutes?: number;
+  stockEntryCutoffHourEt?: number;
+  stockEntryCutoffMinuteEt?: number;
   minBarDollarVolume?: number;
   minAverageDailyDollarVolume?: number;
   maxParticipationPct?: number;

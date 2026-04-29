@@ -9,7 +9,7 @@ import { serveStatic } from "./static";
 import { createServer } from "http";
 import { networkInterfaces } from "os";
 import { startAllActiveUserEnginesOnBoot } from "./engine-manager";
-import { startBacktestAutomationIfEnabled } from "./backtest/auto-runner";
+import { reconcileInterruptedBacktestRunsOnBoot, startBacktestAutomationIfEnabled } from "./backtest/auto-runner";
 
 const app = express();
 const httpServer = createServer(app);
@@ -169,6 +169,14 @@ app.use((req, res, next) => {
       for (const url of getLanUrls(port)) {
         log(`LAN access: ${url}`);
       }
+    }
+    try {
+      await reconcileInterruptedBacktestRunsOnBoot(log);
+    } catch (error) {
+      log(
+        `Backtest run reconciliation failed: ${error instanceof Error ? error.message : String(error)}`,
+        "backtest-auto",
+      );
     }
     startBacktestAutomationIfEnabled(log);
     if (process.env.TRADEBOT_SKIP_ENGINE_BOOT === "1") {

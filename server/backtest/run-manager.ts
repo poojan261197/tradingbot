@@ -18,6 +18,8 @@ interface ActiveBacktestJob {
   startedAt: string;
   completedAt: string | null;
   errorMessage: string | null;
+  cancelRequested?: boolean;
+  cancelReason?: string | null;
 }
 
 const activeJobs = new Map<string, ActiveBacktestJob>();
@@ -37,6 +39,11 @@ function buildInitialProgress(message: string): BacktestRunProgress {
     progressPct: 0,
     message,
   };
+}
+
+function getCancellationError(job: ActiveBacktestJob): Error | null {
+  if (!job.cancelRequested) return null;
+  return new Error(job.cancelReason ?? `${job.kind} run ${job.runId} canceled.`);
 }
 
 function buildSummaryJson(kind: BacktestRunKind, result: any): string {
@@ -64,6 +71,27 @@ export function getBacktestJobStatus(userId: number, kind?: BacktestRunKind): Ac
     return activeJobs.get(key(userId, kind)) ?? null;
   }
   return activeJobs.get(key(userId, "backtest")) ?? activeJobs.get(key(userId, "walk_forward")) ?? null;
+}
+
+export function cancelBacktestRun(
+  userId: number,
+  kind?: BacktestRunKind,
+  reason?: string,
+): ActiveBacktestJob | null {
+  const target = kind
+    ? activeJobs.get(key(userId, kind)) ?? null
+    : getBacktestJobStatus(userId);
+  if (!target || (target.status !== "queued" && target.status !== "running")) {
+    return null;
+  }
+
+  const next: ActiveBacktestJob = {
+    ...target,
+    cancelRequested: true,
+    cancelReason: reason ?? `${target.kind} run canceled by operator.`,
+  };
+  activeJobs.set(key(target.userId, target.kind), next);
+  return next;
 }
 
 async function launchJob(
@@ -97,6 +125,8 @@ async function launchJob(
     startedAt: createdAt,
     completedAt: null,
     errorMessage: null,
+    cancelRequested: false,
+    cancelReason: null,
   });
 
   void (async () => {
@@ -111,6 +141,8 @@ async function launchJob(
         startedAt,
         completedAt: null,
         errorMessage: null,
+        cancelRequested: false,
+        cancelReason: null,
       });
       await storage.updateBacktestRun(
         run.id,
@@ -121,7 +153,18 @@ async function launchJob(
         userId,
       );
 
+      const startedJob = activeJobs.get(activeKey);
+      if (startedJob) {
+        const cancellationError = getCancellationError(startedJob);
+        if (cancellationError) throw cancellationError;
+      }
+
       const result = await runner(async (nextProgress) => {
+        const currentJob = activeJobs.get(activeKey);
+        if (currentJob) {
+          const cancellationError = getCancellationError(currentJob);
+          if (cancellationError) throw cancellationError;
+        }
         activeJobs.set(activeKey, {
           runId: run.id,
           userId,
@@ -131,9 +174,17 @@ async function launchJob(
           startedAt,
           completedAt: null,
           errorMessage: null,
+          cancelRequested: currentJob?.cancelRequested ?? false,
+          cancelReason: currentJob?.cancelReason ?? null,
         });
         await storage.saveBacktestProgress(run.id, nextProgress, userId);
       });
+
+      const completedJob = activeJobs.get(activeKey);
+      if (completedJob) {
+        const cancellationError = getCancellationError(completedJob);
+        if (cancellationError) throw cancellationError;
+      }
 
       const completedAt = new Date().toISOString();
       await storage.updateBacktestRun(
@@ -166,6 +217,8 @@ async function launchJob(
         startedAt,
         completedAt,
         errorMessage: null,
+        cancelRequested: false,
+        cancelReason: null,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -199,6 +252,8 @@ async function launchJob(
         startedAt: createdAt,
         completedAt,
         errorMessage: message,
+        cancelRequested: false,
+        cancelReason: null,
       });
     }
   })();

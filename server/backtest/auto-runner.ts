@@ -4,6 +4,7 @@ import * as alpaca from "../alpaca-client";
 import { getWatchlistConfig } from "../trading-engine";
 import { storage } from "../storage";
 import {
+  cancelBacktestRun,
   getBacktestJobStatus,
   startBacktestRun,
   startWalkForwardRun,
@@ -244,6 +245,12 @@ function buildAutoBacktestConfig(): BacktestConfig {
     takeProfitPct: envNumber("BACKTEST_AUTO_TAKE_PROFIT_PCT", 0.03, { min: 0.001, max: 1 }),
     marketHoursOnly: envFlag("BACKTEST_AUTO_MARKET_HOURS_ONLY", true),
     avoidOpenCloseMinutes: envInt("BACKTEST_AUTO_AVOID_OPEN_CLOSE_MINUTES", 5, { min: 0, max: 120 }),
+    stockEntryCutoffHourEt: process.env.BACKTEST_AUTO_STOCK_ENTRY_CUTOFF_HOUR_ET?.trim()
+      ? envInt("BACKTEST_AUTO_STOCK_ENTRY_CUTOFF_HOUR_ET", 15, { min: 0, max: 23 })
+      : undefined,
+    stockEntryCutoffMinuteEt: process.env.BACKTEST_AUTO_STOCK_ENTRY_CUTOFF_MINUTE_ET?.trim()
+      ? envInt("BACKTEST_AUTO_STOCK_ENTRY_CUTOFF_MINUTE_ET", 30, { min: 0, max: 59 })
+      : undefined,
     minBarDollarVolume: envNumber("BACKTEST_AUTO_MIN_BAR_DOLLAR_VOLUME", 100_000, { min: 0 }),
     minAverageDailyDollarVolume: envNumber("BACKTEST_AUTO_MIN_AVG_DAILY_DOLLAR_VOLUME", 5_000_000, { min: 0 }),
     maxParticipationPct: envNumber("BACKTEST_AUTO_MAX_PARTICIPATION_PCT", 0.02, { min: 0.0001, max: 1 }),
@@ -524,8 +531,56 @@ async function markInterruptedStoredRuns(userId: number, log: LogFn): Promise<vo
   }
 }
 
+export async function reconcileInterruptedBacktestRunsOnBoot(log: LogFn): Promise<void> {
+  const users = await storage.getAllUsers();
+  if (users.length === 0) {
+    await markInterruptedStoredRuns(1, log);
+    return;
+  }
+  for (const user of users) {
+    await markInterruptedStoredRuns(user.id, log);
+  }
+}
+
 export function getBacktestAutomationStatus(): AutoBacktestState {
   return cloneState();
+}
+
+export function stopBacktestAutomation(userId?: number): AutoBacktestState {
+  const targetUserId = userId ?? state.userId ?? envInt("BACKTEST_AUTO_USER_ID", 1, { min: 1 });
+  const canceledKinds: string[] = [];
+
+  const backtestJob = cancelBacktestRun(
+    targetUserId,
+    "backtest",
+    "Backtest run canceled by operator.",
+  );
+  if (backtestJob) {
+    canceledKinds.push(`backtest ${backtestJob.runId}`);
+  }
+
+  const walkForwardJob = cancelBacktestRun(
+    targetUserId,
+    "walk_forward",
+    "Walk-forward run canceled by operator.",
+  );
+  if (walkForwardJob) {
+    canceledKinds.push(`walk-forward ${walkForwardJob.runId}`);
+  }
+
+  if (canceledKinds.length === 0) {
+    return cloneState();
+  }
+
+  return setState({
+    enabled: true,
+    running: true,
+    status: "running",
+    currentStep: "stopping",
+    message: `Cancel requested for ${canceledKinds.join(" and ")}.`,
+    lastError: null,
+    userId: targetUserId,
+  });
 }
 
 export async function queueBacktestAutomation(options?: {

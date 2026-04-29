@@ -129,6 +129,7 @@ export interface MlTrainingReport {
   sampleSize: number;
   trainSampleCount: number;
   holdoutSampleCount: number;
+  decisionThreshold: number | null;
   heuristic: MlCalibrationReportModelSummary;
   candidate: MlCalibrationReportModelSummary | null;
   featureCoefficients: MlFeatureCoefficientSummary[];
@@ -180,6 +181,12 @@ export interface BacktestFoldTrainingResult {
   holdoutSampleCount: number;
   note?: string;
 }
+
+const DEFAULT_MODEL_DECISION_THRESHOLD = clamp(
+  Number(process.env.ML_PREDICTION_THRESHOLD ?? "0.65"),
+  0.5,
+  0.95,
+);
 
 const CALIBRATION_BUCKETS = [
   { label: "<55%", min: 0, max: 0.55 },
@@ -519,6 +526,7 @@ export function buildCalibrationReport(
       sampleSize: 0,
       trainSampleCount: 0,
       holdoutSampleCount: 0,
+      decisionThreshold: null,
       heuristic: {
         model: "heuristic-v1",
         auc: null,
@@ -548,6 +556,7 @@ export function buildCalibrationReport(
     sampleSize: dataset.samples.length,
     trainSampleCount: dataset.baseTrainSampleCount,
     holdoutSampleCount: dataset.holdoutSamples.length,
+    decisionThreshold: stored?.decisionThreshold ?? null,
     heuristic: {
       model: "heuristic-v1",
       auc: computeAuc(heuristicSamples),
@@ -598,6 +607,10 @@ export async function trainLogisticModel(userId: number, opts?: {
   const holdoutBrier = computeBrierScore(holdoutPredictions);
   const heuristicHoldoutAuc = computeAuc(heuristicHoldout);
   const heuristicHoldoutBrier = computeBrierScore(heuristicHoldout);
+  const decisionThreshold = selectDecisionThreshold(
+    holdoutPredictions,
+    DEFAULT_MODEL_DECISION_THRESHOLD,
+  );
   const deploymentReady =
     holdoutAuc != null &&
     heuristicHoldoutAuc != null &&
@@ -615,6 +628,7 @@ export async function trainLogisticModel(userId: number, opts?: {
     sampleSize: dataset.samples.length,
     trainSampleCount: dataset.baseTrainSampleCount,
     holdoutSampleCount: dataset.holdoutSamples.length,
+    decisionThreshold,
     heuristic: {
       model: "heuristic-v1",
       auc: heuristicHoldoutAuc,
@@ -656,6 +670,7 @@ export async function trainLogisticModel(userId: number, opts?: {
         ...artifact.metadata,
         heuristicHoldoutAuc,
         heuristicHoldoutBrier,
+        decisionThreshold,
         deploymentReady,
         backtestSampleCount,
       }),
@@ -720,6 +735,10 @@ export function trainBacktestFoldModel(
   const holdoutBrier = computeBrierScore(holdoutPredictions);
   const heuristicHoldoutAuc = computeAuc(heuristicHoldout);
   const heuristicHoldoutBrier = computeBrierScore(heuristicHoldout);
+  const decisionThreshold = selectDecisionThreshold(
+    holdoutPredictions,
+    DEFAULT_MODEL_DECISION_THRESHOLD,
+  );
   const deploymentReady =
     holdoutAuc != null &&
     heuristicHoldoutAuc != null &&
@@ -735,6 +754,7 @@ export function trainBacktestFoldModel(
     sampleSize: dataset.samples.length,
     trainSampleCount: dataset.baseTrainSampleCount,
     holdoutSampleCount: dataset.holdoutSamples.length,
+    decisionThreshold,
     heuristic: {
       model: "heuristic-v1",
       auc: heuristicHoldoutAuc,
@@ -775,6 +795,7 @@ export function trainBacktestFoldModel(
       foldNumber: params.foldNumber,
       heuristicHoldoutAuc,
       heuristicHoldoutBrier,
+      decisionThreshold,
       deploymentReady,
     }),
     reportJson: JSON.stringify(report),
@@ -1201,6 +1222,76 @@ function buildCalibrationBuckets(
       avgPnl: averageOf(bucketRows.map((row) => row.pnl)),
     };
   });
+}
+
+function selectDecisionThreshold(
+  predictions: Array<{ probability: number; actual: 0 | 1; pnl: number | null }>,
+  fallbackThreshold: number,
+): number {
+  if (predictions.length === 0) {
+    return round(fallbackThreshold, 4);
+  }
+
+  const candidates = Array.from(
+    new Set([
+      fallbackThreshold,
+      ...predictions.map((row) => round(row.probability, 4)),
+    ]),
+  )
+    .filter((threshold) => threshold > 0 && threshold < 1)
+    .sort((left, right) => left - right);
+
+  const positives = predictions.filter((row) => row.actual === 1).length;
+  const negatives = predictions.length - positives;
+  const minimumPredictedTrades = Math.max(1, Math.ceil(predictions.length * 0.05));
+
+  let bestThreshold = fallbackThreshold;
+  let bestBalancedAccuracy = Number.NEGATIVE_INFINITY;
+  let bestF1 = Number.NEGATIVE_INFINITY;
+  let bestDistance = Number.POSITIVE_INFINITY;
+
+  for (const threshold of candidates) {
+    let tp = 0;
+    let fp = 0;
+    let tn = 0;
+    let fn = 0;
+
+    for (const row of predictions) {
+      const predictedPositive = row.probability >= threshold;
+      if (predictedPositive && row.actual === 1) tp += 1;
+      else if (predictedPositive) fp += 1;
+      else if (row.actual === 1) fn += 1;
+      else tn += 1;
+    }
+
+    const predictedTrades = tp + fp;
+    if (predictedTrades < minimumPredictedTrades) continue;
+
+    const recall = positives > 0 ? tp / positives : 0;
+    const specificity = negatives > 0 ? tn / negatives : 0;
+    const precision = predictedTrades > 0 ? tp / predictedTrades : 0;
+    const balancedAccuracy = (recall + specificity) / 2;
+    const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+    const distance = Math.abs(threshold - fallbackThreshold);
+
+    const isBetter =
+      balancedAccuracy > bestBalancedAccuracy + 1e-9 ||
+      (Math.abs(balancedAccuracy - bestBalancedAccuracy) <= 1e-9 && f1 > bestF1 + 1e-9) ||
+      (
+        Math.abs(balancedAccuracy - bestBalancedAccuracy) <= 1e-9 &&
+        Math.abs(f1 - bestF1) <= 1e-9 &&
+        distance < bestDistance
+      );
+
+    if (isBetter) {
+      bestThreshold = threshold;
+      bestBalancedAccuracy = balancedAccuracy;
+      bestF1 = f1;
+      bestDistance = distance;
+    }
+  }
+
+  return round(bestThreshold, 4);
 }
 
 function buildCoefficientSummary(

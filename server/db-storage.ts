@@ -140,6 +140,8 @@ const EQUITY_LIMIT = Math.min(
   100_000,
   Math.max(1000, parseInt(process.env.EQUITY_CURVE_MAX_POINTS || "25000", 10)),
 );
+const SQLITE_BUSY_TIMEOUT_MS = 15_000;
+const SQLITE_BUSY_RETRY_DELAYS_MS = [250, 750, 1_500] as const;
 
 export class DbStorage implements IStorage {
   private sqlite: Database.Database;
@@ -151,14 +153,15 @@ export class DbStorage implements IStorage {
       ? filePath
       : path.join(process.cwd(), filePath);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
-    this.sqlite = new Database(abs);
+    this.sqlite = new Database(abs, { timeout: SQLITE_BUSY_TIMEOUT_MS });
+    this.sqlite.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
     this.sqlite.pragma("journal_mode = WAL");
     this.db = drizzle(this.sqlite);
   }
 
   async init(): Promise<void> {
     if (!this.initPromise) {
-      this.initPromise = Promise.resolve().then(() => {
+      this.initPromise = this.runWithBusyRetry("storage init", () => {
         this.ensurePerformanceIndexes();
         this.seedIfEmpty();
       });
@@ -168,6 +171,31 @@ export class DbStorage implements IStorage {
 
   close(): void {
     this.sqlite.close();
+  }
+
+  private isBusyError(error: unknown): boolean {
+    if (!(error instanceof Error)) return false;
+    const sqliteCode = (error as Error & { code?: string }).code;
+    return sqliteCode === "SQLITE_BUSY" || /database is locked/i.test(error.message);
+  }
+
+  private async runWithBusyRetry<T>(label: string, operation: () => T): Promise<T> {
+    let attempt = 0;
+    while (true) {
+      try {
+        return operation();
+      } catch (error) {
+        if (!this.isBusyError(error) || attempt >= SQLITE_BUSY_RETRY_DELAYS_MS.length) {
+          throw error;
+        }
+        const delayMs = SQLITE_BUSY_RETRY_DELAYS_MS[attempt];
+        console.warn(
+          `[storage] ${label} hit SQLITE_BUSY; retrying in ${delayMs}ms (${attempt + 1}/${SQLITE_BUSY_RETRY_DELAYS_MS.length})`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        attempt += 1;
+      }
+    }
   }
 
   private seedIfEmpty(): void {
@@ -2026,24 +2054,26 @@ export class DbStorage implements IStorage {
 
   async createBacktestRun(run: InsertBacktestRun, userId = 1): Promise<BacktestRunRow> {
     await this.init();
-    return this.db
-      .insert(backtestRuns)
-      .values({
-        userId,
-        kind: run.kind,
-        status: run.status,
-        configJson: run.configJson,
-        resultJson: run.resultJson ?? null,
-        summaryJson: run.summaryJson ?? null,
-        progressJson: run.progressJson ?? null,
-        errorMessage: run.errorMessage ?? null,
-        createdAt: run.createdAt,
-        startedAt: run.startedAt ?? null,
-        completedAt: run.completedAt ?? null,
-        trainingGeneratedAt: run.trainingGeneratedAt ?? null,
-      })
-      .returning()
-      .get();
+    return this.runWithBusyRetry("createBacktestRun", () =>
+      this.db
+        .insert(backtestRuns)
+        .values({
+          userId,
+          kind: run.kind,
+          status: run.status,
+          configJson: run.configJson,
+          resultJson: run.resultJson ?? null,
+          summaryJson: run.summaryJson ?? null,
+          progressJson: run.progressJson ?? null,
+          errorMessage: run.errorMessage ?? null,
+          createdAt: run.createdAt,
+          startedAt: run.startedAt ?? null,
+          completedAt: run.completedAt ?? null,
+          trainingGeneratedAt: run.trainingGeneratedAt ?? null,
+        })
+        .returning()
+        .get(),
+    );
   }
 
   async updateBacktestRun(
@@ -2055,12 +2085,14 @@ export class DbStorage implements IStorage {
     const existing = await this.getBacktestRun(id, userId);
     if (!existing) return undefined;
     const { id: _rowId, ...data } = { ...existing, ...updates };
-    return this.db
-      .update(backtestRuns)
-      .set(data)
-      .where(sql`${backtestRuns.id} = ${id} and ${backtestRuns.userId} = ${userId}`)
-      .returning()
-      .get();
+    return this.runWithBusyRetry("updateBacktestRun", () =>
+      this.db
+        .update(backtestRuns)
+        .set(data)
+        .where(sql`${backtestRuns.id} = ${id} and ${backtestRuns.userId} = ${userId}`)
+        .returning()
+        .get(),
+    );
   }
 
   async getBacktestRun(id: number, userId = 1): Promise<BacktestRunRow | undefined> {
@@ -2114,17 +2146,19 @@ export class DbStorage implements IStorage {
     userId = 1,
   ): Promise<void> {
     await this.init();
-    this.sqlite
-      .prepare(`
-        update backtest_runs
-        set progress_json = @progressJson
-        where id = @runId and user_id = @userId
-      `)
-      .run({
-        runId,
-        userId,
-        progressJson: JSON.stringify(progress),
-      });
+    await this.runWithBusyRetry("saveBacktestProgress", () => {
+      this.sqlite
+        .prepare(`
+          update backtest_runs
+          set progress_json = @progressJson
+          where id = @runId and user_id = @userId
+        `)
+        .run({
+          runId,
+          userId,
+          progressJson: JSON.stringify(progress),
+        });
+    });
   }
 
   async createBacktestTrainingExamples(
@@ -2157,7 +2191,7 @@ export class DbStorage implements IStorage {
         }).run();
       }
     });
-    run(rows);
+    await this.runWithBusyRetry("createBacktestTrainingExamples", () => run(rows));
     return rows.length;
   }
 
@@ -2422,7 +2456,9 @@ export class DbStorage implements IStorage {
 
   async checkpointWal(): Promise<void> {
     await this.init();
-    this.sqlite.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+    await this.runWithBusyRetry("checkpointWal", () => {
+      this.sqlite.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+    });
   }
 
   async incrementCircuitBreakerBlockedTrades(date: string, userId = 1): Promise<CircuitBreakerStateRow> {

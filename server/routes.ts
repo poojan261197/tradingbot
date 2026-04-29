@@ -98,7 +98,7 @@ import {
 import { evaluateLiveReadiness } from "./backtest/readiness-evaluator";
 import { startBacktestRun, startWalkForwardRun, getBacktestJobStatus } from "./backtest/run-manager";
 import { generateTrainingDataFromRun } from "./backtest/training-generator";
-import { getBacktestAutomationStatus, queueBacktestAutomation } from "./backtest/auto-runner";
+import { getBacktestAutomationStatus, queueBacktestAutomation, stopBacktestAutomation } from "./backtest/auto-runner";
 import type { BacktestRunKind } from "./backtest/types";
 
 const loginBodySchema = z.object({
@@ -155,7 +155,7 @@ const weightDismissBodySchema = z.object({
 });
 
 const backtestConfigSchema = z.object({
-  symbols: z.array(z.string().trim().min(1)).min(1).max(50),
+  symbols: z.array(z.string().trim().min(1)).min(1).max(100),
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   strategies: z.array(z.enum(["momentum", "mean_reversion", "sentiment", "options"])).min(1),
@@ -175,6 +175,8 @@ const backtestConfigSchema = z.object({
   takeProfitPct: z.number().min(0.001).max(1),
   marketHoursOnly: z.boolean().optional(),
   avoidOpenCloseMinutes: z.number().int().min(0).max(120).optional(),
+  stockEntryCutoffHourEt: z.number().int().min(0).max(23).optional(),
+  stockEntryCutoffMinuteEt: z.number().int().min(0).max(59).optional(),
   minBarDollarVolume: z.number().min(0).max(1_000_000_000).optional(),
   minAverageDailyDollarVolume: z.number().min(0).max(100_000_000_000).optional(),
   maxParticipationPct: z.number().min(0.0001).max(1).optional(),
@@ -2152,6 +2154,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     } catch (error) {
       res.status(500).json({
         error: "Failed to start automatic backtest pipeline",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/api/backtest/auto/stop", async (req, res) => {
+    try {
+      res.json(stopBacktestAutomation(getRequestUserId(req)));
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to stop automatic backtest pipeline",
         message: error instanceof Error ? error.message : String(error),
       });
     }

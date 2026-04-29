@@ -148,6 +148,10 @@ export async function runWalkForward(
         foldNumber,
       },
     );
+    const useFoldModel =
+      foldTraining.status === "trained" &&
+      foldTraining.model != null &&
+      (foldTraining.report?.deploymentReady ?? false);
     const testResult = await runBacktest(
       {
         ...backtestConfig,
@@ -157,9 +161,9 @@ export async function runWalkForward(
       userId,
       mapInnerProgress("test", 0.45, 0.55, `${testStart}..${testEnd}`),
       {
-        modelOverride: foldTraining.model,
+        modelOverride: useFoldModel ? foldTraining.model : null,
         modelLabel:
-          foldTraining.status === "trained"
+          useFoldModel
             ? `walk-forward fold ${foldNumber} trained logistic model`
             : `walk-forward fold ${foldNumber} heuristic fallback`,
       },
@@ -253,7 +257,7 @@ export async function runWalkForward(
       stdDevExpectancy: round(computeStdDev(foldExpectancies), 4),
     },
     notes: [
-      "Each fold bootstraps candidates from the train window, trains an in-memory logistic model when enough simulated labels exist, and evaluates the next test window with that fold-specific model.",
+      "Each fold bootstraps candidates from the train window, trains an in-memory logistic model when enough simulated labels exist, and promotes that fold model into the next test window only when its holdout diagnostics mark it deployment-ready.",
       "Fold models are never persisted or promoted; they exist only for historical validation.",
     ],
   };

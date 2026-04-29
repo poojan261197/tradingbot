@@ -337,6 +337,14 @@ const RECONCILIATION_QTY_TOLERANCE = parseEnvFloat("RECONCILIATION_QTY_TOLERANCE
   min: 0,
   max: 1,
 });
+const CRYPTO_DUST_MAX_QTY = parseEnvFloat("CRYPTO_DUST_MAX_QTY", 0.00000001, {
+  min: 0,
+  max: 0.01,
+});
+const CRYPTO_DUST_MAX_MARKET_VALUE_USD = parseEnvFloat("CRYPTO_DUST_MAX_MARKET_VALUE_USD", 0.01, {
+  min: 0,
+  max: 10,
+});
 const RECOVERY_CLOSE_GRACE_SECONDS = parseEnvInt("RECOVERY_CLOSE_GRACE_SECONDS", 600, {
   min: 0,
   max: 3600,
@@ -1294,6 +1302,30 @@ function resolveTradeTypeFromBrokerPosition(position: alpaca.AlpacaPosition): "o
   if (isOptionAsset(position.symbol, position.asset_class)) return "option";
   if (position.asset_class === "crypto") return "crypto";
   return "stock";
+}
+
+function isTrackedTradeCrypto(
+  trade: Pick<Trade, "symbol" | "type">,
+  brokerAssetClass?: string | null,
+): boolean {
+  return trade.type === "crypto" || brokerAssetClass === "crypto" || trade.symbol.includes("/");
+}
+
+function isCryptoDustPosition(position: alpaca.AlpacaPosition | null | undefined): boolean {
+  if (!position || position.asset_class !== "crypto") return false;
+  const qty = Math.abs(parseFloat(position.qty));
+  if (!(qty > 0)) return true;
+
+  const marketValue = Math.abs(parseFloat(position.market_value));
+  if (Number.isFinite(marketValue) && marketValue > 0) {
+    return marketValue <= CRYPTO_DUST_MAX_MARKET_VALUE_USD;
+  }
+
+  const currentPrice = Math.abs(parseFloat(position.current_price));
+  const estimatedMarketValue =
+    Number.isFinite(currentPrice) && currentPrice > 0 ? qty * currentPrice : 0;
+
+  return qty <= CRYPTO_DUST_MAX_QTY || estimatedMarketValue <= CRYPTO_DUST_MAX_MARKET_VALUE_USD;
 }
 
 function resolveRegimeGuardLabel(
@@ -2836,7 +2868,7 @@ async function liquidateBotTrade(
         );
       }
     }
-    const isCrypto = trade.symbol.includes("/");
+    const isCrypto = isTrackedTradeCrypto(trade, matchedPosition?.asset_class);
     const side =
       isCrypto
         ? "sell"
@@ -2854,6 +2886,13 @@ async function liquidateBotTrade(
         : trade.quantity;
     if (isCrypto) {
       closeQty = floorToDecimals(!Number.isNaN(brokerQty) && brokerQty > 0 ? brokerQty : closeQty, 8);
+    }
+
+    if (isCrypto && isCryptoDustPosition(matchedPosition)) {
+      return await markTradeClosedWithBrokerFillReconciliation(
+        trade,
+        `${reason}; crypto dust residual below tradable threshold`,
+      );
     }
 
     if (!(closeQty > 0)) {
@@ -3012,7 +3051,7 @@ async function flattenEndOfDayBotTrades(): Promise<void> {
   const positions = cachedAlpacaPositions;
   for (let i = 0; i < 50; i++) {
     const open = await storage.getOpenTrades(currentEngineUserId());
-    const trade = open.find((t) => !t.symbol.includes("/"));
+    const trade = open.find((t) => !isTrackedTradeCrypto(t));
     if (!trade) break;
     const ok = await liquidateBotTrade(trade, "End of day flatten", positions);
     if (!ok) break;
@@ -3056,6 +3095,7 @@ async function cancelRestingOrdersForSymbols(symbols: string[]): Promise<void> {
 async function flattenAllAlpacaPositions(reason = "Manual flatten"): Promise<void> {
   const positions = [...cachedAlpacaPositions];
   for (const pos of positions) {
+    if (pos.asset_class === "crypto") continue;
     const rawQty = parseFloat(pos.qty);
     const qty = Math.abs(rawQty);
     if (qty <= 0) continue;
@@ -3240,7 +3280,7 @@ async function endOfDayPass(): Promise<void> {
     Date.now() >= nextCloseMs - EOD_MINUTES_BEFORE_CLOSE * 60_000;
 
   const equityBotOpens = (await storage.getOpenTrades(currentEngineUserId())).filter(
-    (t) => !t.symbol.includes("/"),
+    (t) => !isTrackedTradeCrypto(t),
   );
   const postCloseCleanup = !clock.is_open && equityBotOpens.length > 0;
 
@@ -3559,9 +3599,19 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
     );
 
     for (const trade of openTrades) {
-      const atBroker = brokerPositions.some(
+      const matchingPosition = brokerPositions.find(
         (position) => normalizeBrokerSymbol(position.symbol) === normalizeBrokerSymbol(trade.symbol),
       );
+      if (isTrackedTradeCrypto(trade, matchingPosition?.asset_class) && isCryptoDustPosition(matchingPosition)) {
+        await markTradeClosedWithBrokerFillReconciliation(
+          trade,
+          "continuous sync; crypto dust residual below tradable threshold",
+        );
+        staleTradesClosed += 1;
+        console.warn(`[SYNC] Closed dust-sized crypto trade ${trade.symbol} during reconciliation`);
+        continue;
+      }
+      const atBroker = !!matchingPosition;
       if (atBroker) continue;
       if (trade.pendingCloseOrderId) {
         console.log(
@@ -3592,6 +3642,10 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
     }
 
     for (const position of brokerPositions) {
+      if (isCryptoDustPosition(position)) {
+        console.log(`[SYNC SKIP] ${position.symbol} - ignoring crypto dust residual at broker`);
+        continue;
+      }
       const normalizedSymbol = normalizeBrokerSymbol(position.symbol);
       const underlying = resolveUnderlyingSymbolKey(position.symbol);
       const tracked = trackedSymbols.has(normalizedSymbol);
