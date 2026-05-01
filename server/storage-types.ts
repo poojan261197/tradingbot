@@ -20,6 +20,8 @@ import type {
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
   InsertMlRuntimeConfig,
+  ModelPromotionRow,
+  InsertModelPromotion,
   CircuitBreakerStateRow,
   InsertCircuitBreakerState,
   DeferredLiquidationRow,
@@ -204,6 +206,8 @@ export interface IStorage {
 
   getMlRuntimeConfig(userId?: number): Promise<MlRuntimeConfigRow>;
   saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>, userId?: number): Promise<MlRuntimeConfigRow>;
+  createModelPromotion(promotion: InsertModelPromotion, userId?: number): Promise<ModelPromotionRow>;
+  getRecentModelPromotions(limit?: number, userId?: number): Promise<ModelPromotionRow[]>;
   getMlSummaryCache(userId: number): Promise<Pick<MlSummaryCacheRow, "payload" | "computedAt"> | null>;
   setMlSummaryCache(userId: number, payload: string): Promise<void>;
   getExternalDataCache(

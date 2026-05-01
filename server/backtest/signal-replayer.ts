@@ -7,7 +7,7 @@ import {
   buildStrategySignalForPriceData,
 } from "../trading-engine";
 import { classifyMarketRegime, type RegimeBar } from "../regime/market-regime";
-import { buildFeatureVector } from "../ml/feature-engineering";
+import { buildFeatureVectorWithNim, type MlFeatureVector } from "../ml/feature-engineering";
 import {
   predictSignalProbability,
   predictSignalProbabilityFromModel,
@@ -35,7 +35,16 @@ export interface BacktestRunOptions {
   modelOverride?: MlModelRow | null;
   mlThreshold?: number;
   modelLabel?: string;
+  gateMode?: "threshold" | "rank";
+  mlRole?: "gate" | "sizer";
+  rankPercentile?: number;
+  rankWindowDays?: number;
 }
+
+type RankScoreWindowEntry = {
+  timestamp: string;
+  score: number;
+};
 
 type OpenPosition = {
   symbol: string;
@@ -52,6 +61,7 @@ type OpenPosition = {
   stopPrice: number;
   takePrice: number;
   mlProbability: number;
+  confidenceMultiplier: number;
   mlFeatures: Record<string, number>;
   entryBarCountForDay: number;
 };
@@ -65,6 +75,7 @@ type PendingEntry = {
   signalDay: string;
   regime: string;
   mlProbability: number;
+  confidenceMultiplier: number;
   mlFeatures: Record<string, number>;
 };
 
@@ -409,11 +420,13 @@ function finalizeTrade(
   config: NormalizedBacktestConfig,
   trades: BacktestTrade[],
 ): BacktestTrade {
-  const exitSlippagePct = resolveExecutionSlippagePct(rawExitPrice, position.quantity, exitBar, config);
+  const confidenceMultiplier = clamp(position.confidenceMultiplier ?? 1, 0.5, 1.5);
+  const effectiveQuantity = round(position.quantity * confidenceMultiplier, 4);
+  const exitSlippagePct = resolveExecutionSlippagePct(rawExitPrice, effectiveQuantity, exitBar, config);
   const filledExitPrice = round(applyExitSlippage(rawExitPrice, position.side, exitSlippagePct), 4);
   const slippage = calculateSlippageCost(
     position.side,
-    position.quantity,
+    effectiveQuantity,
     position.rawEntryPrice,
     position.filledEntryPrice,
     rawExitPrice,
@@ -421,11 +434,11 @@ function finalizeTrade(
   );
   const grossPnL = calculateGrossPnl(
     position.side,
-    position.quantity,
+    effectiveQuantity,
     position.rawEntryPrice,
     rawExitPrice,
   );
-  const commission = round(config.commissionPerTrade, 2);
+  const commission = round(config.commissionPerTrade * confidenceMultiplier, 2);
   const netPnL = round(grossPnL - slippage - commission, 2);
   const trade: BacktestTrade = {
     symbol: position.symbol,
@@ -436,7 +449,7 @@ function finalizeTrade(
     entryPrice: round(position.filledEntryPrice, 4),
     exitPrice: filledExitPrice,
     side: position.side,
-    quantity: position.quantity,
+    quantity: effectiveQuantity,
     grossPnL,
     slippage,
     commission,
@@ -573,13 +586,52 @@ function computeSharpeRatio(returns: number[]): number {
   return round((mean / stdDev) * Math.sqrt(returns.length), 4);
 }
 
+function computeSpyFiveDayChangePct(
+  datasets: Map<string, HistoricalDataset>,
+  beforeIso: string,
+): number | null {
+  const spy = datasets.get("SPY");
+  if (!spy) return null;
+  const beforeMs = new Date(beforeIso).getTime();
+  const priorBars = spy.bars
+    .filter((dailyBar) => new Date(dailyBar.t).getTime() <= beforeMs)
+    .slice(-6);
+  if (priorBars.length < 2) return null;
+  const first = priorBars[0]!;
+  const last = priorBars[priorBars.length - 1]!;
+  if (!Number.isFinite(first.c) || !Number.isFinite(last.c) || first.c <= 0) return null;
+  return round(((last.c - first.c) / first.c) * 100, 4);
+}
+
 function maybeResolveMlPrediction(
   latestModel: MlModelRow | null | undefined,
-  features: ReturnType<typeof buildFeatureVector>,
+  features: MlFeatureVector,
 ): MlPrediction {
   return latestModel
     ? predictSignalProbabilityFromModel(features, latestModel) ?? predictSignalProbability(features)
     : predictSignalProbability(features);
+}
+
+function evaluateRankGate(
+  scoreWindow: RankScoreWindowEntry[],
+  timestamp: string,
+  score: number,
+  minPercentile: number,
+  windowDays: number,
+): { passed: boolean; percentile: number; windowSize: number } {
+  const nowMs = new Date(timestamp).getTime();
+  const cutoffMs = nowMs - Math.max(1, windowDays) * 24 * 60 * 60 * 1000;
+  const recent = scoreWindow.filter((entry) => new Date(entry.timestamp).getTime() >= cutoffMs);
+  const observed = [...recent.map((entry) => entry.score), score].filter(Number.isFinite);
+  const percentile = observed.length > 0
+    ? observed.filter((value) => value <= score).length / observed.length
+    : 1;
+  scoreWindow.splice(0, scoreWindow.length, ...recent, { timestamp, score });
+  return {
+    passed: percentile >= minPercentile,
+    percentile: round(percentile, 4),
+    windowSize: observed.length,
+  };
 }
 
 export async function runBacktest(
@@ -601,6 +653,11 @@ export async function runBacktest(
       : await storage.getLatestMlModel(userId);
   const usingModelOverride = !!(options && "modelOverride" in options && options.modelOverride);
   const baseMlThreshold = clamp(options?.mlThreshold ?? normalized.mlThreshold ?? 0.55, 0, 1);
+  const gateMode = usingModelOverride && options?.gateMode === "rank" ? "rank" : "threshold";
+  const mlRole = usingModelOverride && options?.mlRole === "sizer" ? "sizer" : "gate";
+  const rankPercentile = clamp(options?.rankPercentile ?? 0.7, 0.01, 0.99);
+  const rankWindowDays = Math.max(1, options?.rankWindowDays ?? 7);
+  const rankScoreWindow: RankScoreWindowEntry[] = [];
   const datasets = new Map<string, HistoricalDataset>();
   for (let index = 0; index < normalized.symbols.length; index++) {
     const symbol = normalized.symbols[index]!;
@@ -637,6 +694,11 @@ export async function runBacktest(
     "Options strategy reuses the underlying symbol signal path and is treated as an underlying-price proxy in this first backtest version.",
     "Synthetic training examples remain isolated from live trade analytics in dedicated backtest tables.",
     `Entry ML threshold: ${baseMlThreshold.toFixed(2)}${Object.keys(normalized.strategyMlThresholds ?? {}).length > 0 ? " with strategy overrides" : ""}.`,
+    mlRole === "sizer"
+      ? "ML sizer active for replay model: heuristic-v1 keeps entry gating, and logistic-v2 only scales accepted trade size."
+      : gateMode === "rank"
+        ? `Rank gate active for replay model: pass percentile >= ${rankPercentile.toFixed(2)} over a ${rankWindowDays}-day fold-local score window.`
+        : "Threshold gate active for replay model.",
     `Minimum signal strength: ${normalized.minSignalStrength.toFixed(2)}.`,
     normalized.excludeHighVolatilityRegimes ? "High-volatility regimes are excluded from new entries." : "High-volatility regimes are allowed.",
     normalized.excludeBearishRegimes ? "Bearish-trend regimes are excluded from new entries." : "Bearish-trend regimes are allowed.",
@@ -739,6 +801,7 @@ export async function runBacktest(
                 ? round(rawEntryPrice * (1 + normalized.takeProfitPct), 4)
                 : round(rawEntryPrice * (1 - normalized.takeProfitPct), 4),
               mlProbability: pending.mlProbability,
+              confidenceMultiplier: pending.confidenceMultiplier,
               mlFeatures: pending.mlFeatures,
               entryBarCountForDay: sessionBars.length,
             });
@@ -781,7 +844,7 @@ export async function runBacktest(
             }
 
             const side = signal.direction === "bullish" ? "long" : "short";
-            const features = buildFeatureVector({
+            const features = await buildFeatureVectorWithNim({
               signal: {
                 symbol,
                 strategy,
@@ -803,12 +866,56 @@ export async function runBacktest(
               },
               marketRegime,
               explorationTrade: false,
+              asOfDate: bar.t,
+              spyChange5dPct: computeSpyFiveDayChangePct(datasets, bar.t),
+              vixLevel: null,
+              fedStance: "historical backtest context; exact Fed stance unavailable",
+              historicalMode: true,
+              replayDate: bar.t,
+              userId,
             });
-            const mlPrediction = maybeResolveMlPrediction(latestModel, features);
-            const mlThreshold = usingModelOverride && options?.mlThreshold == null
-              ? clamp(mlPrediction.threshold, 0, 1)
-              : resolveMlThreshold(normalized, strategy, baseMlThreshold);
-            if (mlPrediction.probability < mlThreshold) continue;
+            const heuristicPrediction = predictSignalProbability(features);
+            const logisticPrediction = latestModel
+              ? predictSignalProbabilityFromModel(features, latestModel)
+              : null;
+            const mlPrediction = mlRole === "sizer"
+              ? logisticPrediction ?? heuristicPrediction
+              : latestModel
+                ? logisticPrediction ?? heuristicPrediction
+                : heuristicPrediction;
+            const confidenceMultiplier = mlRole === "sizer"
+              ? clamp(logisticPrediction?.confidenceMultiplier ?? 1, 0.5, 1.5)
+              : 1;
+            if (mlRole === "sizer") {
+              const heuristicThreshold = resolveMlThreshold(normalized, strategy, baseMlThreshold);
+              if (heuristicPrediction.probability < heuristicThreshold) continue;
+              mlPrediction.gateMode = "threshold";
+              mlPrediction.threshold = heuristicThreshold;
+              mlPrediction.decision = "allow";
+              mlPrediction.summary = `Heuristic gate passed (${round(heuristicPrediction.probability * 100, 1)}%); ML sizer x${confidenceMultiplier.toFixed(1)} (${round(mlPrediction.probability * 100, 1)}%)`;
+            } else if (gateMode === "rank") {
+              const rankGate = evaluateRankGate(
+                rankScoreWindow,
+                bar.t,
+                mlPrediction.probability,
+                rankPercentile,
+                rankWindowDays,
+              );
+              mlPrediction.gateMode = "rank";
+              mlPrediction.percentile = rankGate.percentile;
+              mlPrediction.threshold = rankPercentile;
+              mlPrediction.decision = rankGate.passed ? "allow" : "block";
+              mlPrediction.summary = rankGate.passed
+                ? `Rank gate supports trade (${round(rankGate.percentile * 100, 1)}th percentile, n=${rankGate.windowSize})`
+                : `Rank gate would skip (${round(rankGate.percentile * 100, 1)}th percentile, n=${rankGate.windowSize})`;
+              if (!rankGate.passed) continue;
+            } else {
+              const mlThreshold = usingModelOverride && options?.mlThreshold == null
+                ? clamp(mlPrediction.threshold, 0, 1)
+                : resolveMlThreshold(normalized, strategy, baseMlThreshold);
+              mlPrediction.gateMode = "threshold";
+              if (mlPrediction.probability < mlThreshold) continue;
+            }
 
             const quantity = resolveQuantity(priceData.price, normalized);
             if (quantity < 1) continue;
@@ -824,6 +931,15 @@ export async function runBacktest(
               continue;
             }
 
+            const mlFeatures = Object.fromEntries(
+              Object.entries(features).filter(([, value]) => typeof value === "number"),
+            ) as Record<string, number>;
+            mlFeatures.nim_available = features.nim_available ? 1 : 0;
+            mlFeatures.ml_confidence_multiplier = confidenceMultiplier;
+            mlFeatures.ml_role_sizer = mlRole === "sizer" ? 1 : 0;
+            mlFeatures.ml_heuristic_probability = heuristicPrediction.probability;
+            mlFeatures.ml_sizer_probability = logisticPrediction?.probability ?? mlPrediction.probability;
+
             pendingEntries.set(symbol, {
               symbol,
               assetType,
@@ -833,9 +949,8 @@ export async function runBacktest(
               signalDay: currentDay,
               regime: buildRegimeLabel(marketRegime),
               mlProbability: mlPrediction.probability,
-              mlFeatures: Object.fromEntries(
-                Object.entries(features).filter(([, value]) => typeof value === "number"),
-              ) as Record<string, number>,
+              confidenceMultiplier,
+              mlFeatures,
             });
             break;
           }

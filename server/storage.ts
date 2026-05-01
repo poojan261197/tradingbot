@@ -21,6 +21,8 @@ import type {
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
   InsertMlRuntimeConfig,
+  ModelPromotionRow,
+  InsertModelPromotion,
   UserTuningConfigRow,
   CircuitBreakerStateRow,
   InsertCircuitBreakerState,
@@ -80,6 +82,8 @@ export class MemStorage implements IStorage {
   private shadowEvaluations: Map<number, ShadowEvaluationRow> = new Map();
   private shadowEvaluationId = 1;
   private mlRuntimeConfigByUser: Map<number, MlRuntimeConfigRow> = new Map();
+  private modelPromotions: Map<number, ModelPromotionRow> = new Map();
+  private modelPromotionId = 1;
   private userTuningConfigByUser: Map<number, UserTuningConfigRow> = new Map();
   private circuitBreakerByDate: Map<string, CircuitBreakerStateRow> = new Map();
   private deferredLiquidations: Map<string, DeferredLiquidationRow> = new Map();
@@ -142,6 +146,8 @@ export class MemStorage implements IStorage {
       liveModel: "heuristic-v1",
       shadowModel: "logistic-v1",
       shadowModeEnabled: 1,
+      gateMode: "rank",
+      mlRole: "sizer",
       promotedAt: null,
       updatedAt: now,
     });
@@ -239,6 +245,9 @@ export class MemStorage implements IStorage {
     }
     for (const [id, row] of Array.from(this.backtestTrainingExamples.entries())) {
       if (row.userId === userId) this.backtestTrainingExamples.delete(id);
+    }
+    for (const [id, row] of Array.from(this.modelPromotions.entries())) {
+      if (row.userId === userId) this.modelPromotions.delete(id);
     }
 
     this.portfolioByUser.delete(userId);
@@ -1304,6 +1313,10 @@ export class MemStorage implements IStorage {
         regime: row.regime,
         mlProbability: row.mlProbability ?? null,
         mlFeaturesJson: row.mlFeaturesJson,
+        nimSentimentScore: row.nimSentimentScore ?? 0,
+        nimMacroStance: row.nimMacroStance ?? 0,
+        nimSignalQuality: row.nimSignalQuality ?? 0.5,
+        nimAvailable: row.nimAvailable ?? 0,
         createdAt: row.createdAt,
       });
     }
@@ -1412,6 +1425,8 @@ export class MemStorage implements IStorage {
       liveModel: "heuristic-v1",
       shadowModel: "logistic-v1",
       shadowModeEnabled: 1,
+      gateMode: "rank",
+      mlRole: "sizer",
       promotedAt: null,
       updatedAt: new Date().toISOString(),
     };
@@ -1429,11 +1444,35 @@ export class MemStorage implements IStorage {
       liveModel: config.liveModel ?? current.liveModel,
       shadowModel: config.shadowModel ?? current.shadowModel,
       shadowModeEnabled: config.shadowModeEnabled ?? current.shadowModeEnabled,
+      gateMode: config.gateMode ?? current.gateMode,
+      mlRole: config.mlRole ?? current.mlRole,
       promotedAt: config.promotedAt ?? current.promotedAt,
       updatedAt: config.updatedAt ?? new Date().toISOString(),
     };
     this.mlRuntimeConfigByUser.set(userId, next);
     return next;
+  }
+
+  async createModelPromotion(promotion: InsertModelPromotion, userId = 1): Promise<ModelPromotionRow> {
+    const row: ModelPromotionRow = {
+      id: this.modelPromotionId++,
+      userId,
+      modelId: promotion.modelId,
+      promotedAt: promotion.promotedAt,
+      walkForwardRunId: promotion.walkForwardRunId ?? null,
+      winRate: promotion.winRate ?? null,
+      profitFactor: promotion.profitFactor ?? null,
+      maxDrawdown: promotion.maxDrawdown ?? null,
+    };
+    this.modelPromotions.set(row.id, row);
+    return row;
+  }
+
+  async getRecentModelPromotions(limit = 20, userId = 1): Promise<ModelPromotionRow[]> {
+    return Array.from(this.modelPromotions.values())
+      .filter((row) => row.userId === userId)
+      .sort((a, b) => b.promotedAt.localeCompare(a.promotedAt) || b.id - a.id)
+      .slice(0, Math.max(1, Math.min(100, Math.floor(limit))));
   }
 
   async getUserTuningConfig(userId = 1): Promise<UserTuningConfigRow | null> {

@@ -1,5 +1,33 @@
 # TradeBot AI - Claude Development Notes
 
+## Active Work Log - NIM Feature Quality Pass
+
+2026-04-29:
+- NIM model IDs were corrected to working NVIDIA-hosted chat model IDs.
+- Added NIM feature generation for sentiment, macro stance, and signal quality with graceful defaults.
+- Added diagnostics for live `nim_signal_quality`, including raw response and invalid context warnings.
+- Made macro stance time-aware by including as-of date, VIX, SPY 5d change, and Fed stance context.
+- Reduced macro cache TTL to 15 minutes and added historical fallback variation for backtest generation.
+- Added min-max normalization for NIM feature columns during logistic training and matching inference scaling.
+- Current validation flow: run TypeScript check, restart API, smoke-test `/api/admin/nim/test`, generate run 37 walk-forward training rows, retrain logistic-v2, report AUC.
+- Smoke test: `POST /api/admin/nim/test` for AAPL returned `nim_available=true` with sentiment `0.15`, macro `0.2`, and model-produced neutral signal quality `0.5`.
+- Expanded run 37 training generation inserted 286/286 rows with NIM available; after percent-proxy adjustment, macro stance varied from `0.08` to `0.72` across 44 rounded values.
+- Retrained `logistic-v2` on run 37 plus live examples: sample size `376`, train `300`, holdout `76`, holdout AUC `0.5574`, Brier `0.2656`, deployment-ready `true`.
+- Latest model artifact persisted NIM min-max scaler metadata for `nim_sentiment_score`, `nim_macro_stance`, and `nim_signal_quality`; predictor applies the same scaler before z-score normalization.
+- Runtime shadow validation configured: `live_model=heuristic-v1`, `shadow_model=logistic-v2`, shadow mode enabled, and `/api/admin/ml/runtime-config` returns the fresh AUC `0.5574` artifact.
+- Added `/api/admin/ml/runtime-config` and patched walk-forward so `useLatestModel=true` tests folds with the latest persisted model instead of only fold-local models/heuristic fallback.
+- Run 46 was a pre-patch baseline sanity check and matched the old heuristic profile: 37 trades, 56.76% win rate, 5/9 positive folds, profit factor 1.3163, max drawdown 0.69%.
+- Run 47 was the true persisted `logistic-v2` walk-forward. It completed but took 0 test trades across 9 folds because latest-model probabilities on baseline out-of-sample trades were only `0.3769..0.4938` versus artifact threshold `0.7096`; promotion gate is not met.
+- Added frozen NIM replay support: when `replayDate` is supplied, `generateNimFeatures()` reads symbol/date NIM values from `backtest_training_examples`; if no exact row exists it returns dataset means instead of calling live NIM.
+- Added holdout-only Youden J threshold calibration with a `0.45` floor and `0.60` cap when raw threshold exceeds `0.65`; metadata stores raw/capped thresholds and warnings.
+- Run 48 used frozen replay NIM and the mixed deployment-ready model threshold `0.60`, but still took 0 trades. Frozen NIM ranges matched stored data, so live-news mismatch is fixed.
+- Run 49 used a run-37-only retrain with threshold `0.45`, but that model holdout AUC dropped to `0.5036` and still took 0 trades; baseline trade scores were only `0.3646..0.4306`.
+- Diagnostic non-ready model artifacts were removed after testing; active shadow/latest `logistic-v2` is restored to the deployment-ready AUC `0.5574` artifact trained at `2026-04-30T00:42:07.863Z`.
+- Added Platt scaling metadata to `logistic-v2` artifacts and predictor application before gating. Latest Platt-enabled retrain on live+run37 examples kept holdout AUC `0.5574`, improved Brier to `0.2436`, and stored scaler `{ slope: 0.234103, intercept: 0.228512 }`.
+- Added `ml_runtime_config.gate_mode` with default `rank`, route visibility via `/api/admin/ml/runtime-config`, and rank-mode walk-forward evaluation using fold-local rolling 7-day score windows at the 70th percentile.
+- Run 50 used the Platt-enabled latest `logistic-v2` with rank gate. It recovered 45 trades, but failed promotion metrics: win rate `48.89%`, positive folds `4/9`, profit factor `0.9204`, total PnL `-333.55`, max drawdown `1.39%`.
+- Run 50 Platt-selected trade scores remained compressed (`0.5346..0.5460`), so Platt improved calibration/Brier but did not meaningfully widen the run-37 replay score distribution.
+
 ## Overview
 TradeBot AI is an authenticated paper-trading workspace built with React, Express, SQLite, and TypeScript. It supports stocks, crypto, and options-aware workflows on Alpaca, with per-user sessions, per-user broker credentials, per-user tuning, risk controls, analytics, and a multi-user live runtime designed for a small controlled deployment.
 
@@ -1147,3 +1175,134 @@ There is no dedicated automated test suite yet, so `check` and `build` are the m
   1. whether the late-day cutoff improves walk-forward expectancy
   2. whether tighter intraday exits reduce end-of-day bleed
   3. only then, whether symbol pruning or regime filters need another pass
+
+### 2026-04-30 Logistic-v2 Sizer Pivot
+- implemented `ml_runtime_config.ml_role` with values `"gate"` and `"sizer"`:
+  - default is `"sizer"`
+  - current runtime config is `live_model=heuristic-v1`, `shadow_model=logistic-v2`,
+    `gate_mode=rank`, `ml_role=sizer`
+- `server/ml/predictor.ts` now emits `confidenceMultiplier`:
+  - `< 0.45 => 0.5x`
+  - `0.45..0.52 => 1.0x`
+  - `> 0.52 => 1.5x`
+- live path:
+  - heuristic still makes the live entry decision
+  - when `ml_role=sizer`, shadow logistic-v2 only adjusts position budget by the
+    bounded confidence multiplier after the normal heuristic gates pass
+- walk-forward/backtest path:
+  - first attempt run `#51` incorrectly disabled heuristic ML gating in sizer mode,
+    producing `71` trades, `48.89%` win rate, PF `0.7744`, net P&L `-$2,518.35`
+  - corrected implementation keeps heuristic-v1 threshold gating and applies
+    logistic-v2 only as a size multiplier
+- corrected walk-forward run `#52`:
+  - `37` trades, matching heuristic baseline run `#46`
+  - win rate `56.76%`
+  - net P&L `$1,172.16` versus baseline `$856.12`
+  - profit factor `1.2851` versus baseline `1.3163`
+  - max drawdown `1.04%` versus baseline `0.69%`
+  - positive folds `5/9`
+  - all accepted trades received `1.5x`; logistic Platt scores remained compressed
+    (`0.5301..0.5463`), so the sizer behaved like blanket leverage rather than
+    selective sizing
+- interpretation:
+  - sizer integration works mechanically and preserves heuristic trade count
+  - current logistic-v2 artifact is still not discriminative enough for selective
+    sizing because every accepted signal lands above the `0.52` multiplier cutoff
+  - profit factor target `> 1.35` was not met; the model increased absolute P&L but
+    also increased drawdown and slightly worsened PF
+
+### 2026-04-30 Heuristic-v1 Promotion
+- conclusion from runs `#46` and `#52`:
+  - heuristic-v1 remains the stronger live policy
+  - logistic-v2 is not discriminative enough at individual-signal level with the
+    current feature set
+- added persistent promotion audit support:
+  - new table `model_promotions`
+  - migration `migrations/0004_add_model_promotions.sql`
+  - `POST /api/admin/ml/promote` now accepts explicit `modelId`, optional
+    `walkForwardRunId`, and logs validation metrics
+- promoted `heuristic-v1` via the admin endpoint using walk-forward run `#46`:
+  - win rate `0.5676`
+  - profit factor `1.3163`
+  - max drawdown `0.0069`
+  - promotion timestamp `2026-04-30T04:38:35.996Z`
+- current runtime config:
+  - `live_model=heuristic-v1`
+  - `shadow_model=logistic-v2`
+  - `shadow_mode_enabled=true`
+  - `gate_mode=rank`
+  - `ml_role=gate`
+- server was restarted normally after promotion, with the trading engine active; startup
+  safe mode blocks new entries for the first 60 seconds
+- next ML direction should be a separate research spike for a tree-based model or
+  Python LightGBM sidecar; do not continue incremental logistic-v2 tuning unless new
+  feature evidence appears
+
+### 2026-04-30 LightGBM Sidecar Spike
+- created isolated research prototype under `server/ml/python-sidecar/`:
+  - local `.venv` with LightGBM, scikit-learn, pandas, FastAPI, uvicorn
+  - `evaluate_lightgbm.py` reads `backtest_training_examples`
+  - `app.py` exposes research-only `/health`, `/features`, and `/predict`
+  - no TypeScript predictor/live integration was added
+- evaluation uses the current logistic feature set plus NIM features:
+  - 41 numeric features
+  - chronological `60/20/20` split
+  - parameter selection on the middle validation slice only
+  - final number is untouched chronological test AUC
+- important data-quality finding:
+  - run 37 has 286 NIM-enriched rows, but only 92 unique trades after de-duping
+    symbol/strategy/side/entry/exit
+  - run 42 is essentially a subset of the same unique trade set
+  - all NIM-enriched unique data currently also resolves to the same 92 unique trades
+- results:
+  - `run37`: LightGBM test AUC `0.5795`; heuristic test AUC `0.6136`
+  - `run42`: LightGBM test AUC `0.3831`; heuristic test AUC `0.6364`
+  - `run37_42_unique`: LightGBM test AUC `0.5795`; heuristic test AUC `0.6136`
+  - `nim_all_unique`: LightGBM test AUC `0.5795`; heuristic test AUC `0.6136`
+- sidecar smoke test:
+  - `/health` loaded `artifacts/lightgbm_model.txt`
+  - `/predict` returned a valid probability for a stored feature vector
+- interpretation:
+  - LightGBM does not clear the `> 0.60` integration bar on the honest de-duplicated
+    data
+  - do not wire the sidecar into `predictor.ts` yet
+  - the next useful step is generating more unique NIM-enriched examples, not adding
+    more model complexity
+
+### 2026-04-30 Live Market Health Check
+- issue observed after market open:
+  - `/api/health` showed the market open, Alpaca connected, reconciliation clean,
+    no open bot trades, and `heuristic-v1` live
+  - runtime market data contained all 104 stock symbols plus 7 crypto symbols
+  - persisted signals for the Toronto day were crypto-only until the engine worker
+    was restarted
+- safe action taken:
+  - restarted the engine worker while there were no open bot trades
+  - worker restarted cleanly and stock signals resumed, beginning with AAPL at
+    `2026-04-30T14:01:33Z`
+- bottleneck found:
+  - live signal evaluation was still generating NIM features for every strategy
+    signal, even though `live_model=heuristic-v1`
+  - NIM macro calls were frequently aborting/rate-limited, which made the stock
+    basket crawl symbol-by-symbol
+- code change:
+  - live heuristic evaluation now skips live NIM feature calls by default
+  - NIM remains enabled for admin test routes, backtests, training data generation,
+    historical replay, and any future logistic live promotion
+  - set `NIM_LIVE_SIGNAL_FEATURES=true` only if a NIM-trained logistic model is
+    intentionally promoted live and live API latency is acceptable
+
+### 2026-05-01 Live Validation Report
+- added `GET /api/admin/live-validation/daily?day=YYYY-MM-DD`
+- report composes existing data only; no schema or execution changes:
+  - runtime config (`live_model`, `shadow_model`, `gate_mode`, `ml_role`)
+  - engine/market/reconciliation/circuit-breaker health
+  - daily P&L summary, win rate, profit factor, realized P&L, open trade count
+  - daily signal counts split by stock/crypto, status, and strategy
+  - shadow-model agreement/disagreement and pending-resolution counts
+  - explicit verdict with issues like `no_stock_signals`, non-clean reconciliation,
+    non-running engine, or drawdown watch
+- `npm.cmd run check -- --pretty false` passes
+- endpoint requires the main Express process to restart before it is available in the
+  running server; avoid restarting during an active market session solely for this
+  report while bot trades are open

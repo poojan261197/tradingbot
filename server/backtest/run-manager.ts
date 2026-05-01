@@ -265,7 +265,24 @@ export async function startBacktestRun(
   userId: number,
   config: BacktestConfig,
 ): Promise<{ runId: number }> {
-  return launchJob(userId, "backtest", config, async (progress) => runBacktest(config, userId, progress));
+  return launchJob(
+    userId,
+    "backtest",
+    config,
+    async (progress) =>
+      runBacktest(
+        config,
+        userId,
+        progress,
+        config.useLatestModel === false
+          ? {
+              modelOverride: null,
+              modelLabel: "heuristic-v1 forced manual replay",
+              mlThreshold: config.mlThreshold,
+            }
+          : undefined,
+      ),
+  );
 }
 
 export async function startWalkForwardRun(

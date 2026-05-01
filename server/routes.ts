@@ -2,7 +2,7 @@ import type { Express, Request } from "express";
 import { type Server } from "http";
 import { z } from "zod";
 import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
-import { isValidCalendarDayParam, torontoTodayYmd } from "@shared/toronto-time";
+import { isValidCalendarDayParam, torontoDayUtcRange, torontoTodayYmd } from "@shared/toronto-time";
 import { storage } from "./storage";
 import { attachChartWebSocket } from "./chart-ws";
 import {
@@ -100,6 +100,8 @@ import { startBacktestRun, startWalkForwardRun, getBacktestJobStatus } from "./b
 import { generateTrainingDataFromRun } from "./backtest/training-generator";
 import { getBacktestAutomationStatus, queueBacktestAutomation, stopBacktestAutomation } from "./backtest/auto-runner";
 import type { BacktestRunKind } from "./backtest/types";
+import { NIM_MODELS, nimClient } from "./nim/nim-client";
+import { generateNimFeatures, getNimFeatureCacheStats } from "./nim/nim-feature-generator";
 
 const loginBodySchema = z.object({
   username: z.string().trim().min(1),
@@ -119,6 +121,7 @@ const mlBackfillBodySchema = z.object({
 
 const mlTrainBodySchema = z.object({
   persist: z.boolean().optional(),
+  backtestRunId: z.number().int().positive().optional(),
 });
 
 const signalOutcomeBackfillBodySchema = z.object({
@@ -133,9 +136,62 @@ const canadaRunBodySchema = z.object({
   forceRefresh: z.boolean().optional(),
 });
 
-const mlPromoteBodySchema = z.object({
-  modelVersion: z.string().trim().optional(),
+const nimTestBodySchema = z.object({
+  symbol: z.string().trim().min(1).max(16),
 });
+
+const mlPromoteBodySchema = z.object({
+  modelId: z.string().trim().optional(),
+  modelVersion: z.string().trim().optional(),
+  walkForwardRunId: z.number().int().positive().optional(),
+  winRate: z.number().min(0).max(1).optional(),
+  profitFactor: z.number().min(0).optional(),
+  maxDrawdown: z.number().min(0).optional(),
+});
+
+async function resolvePromotionMetrics(params: {
+  userId: number;
+  walkForwardRunId?: number;
+  winRate?: number;
+  profitFactor?: number;
+  maxDrawdown?: number;
+}): Promise<{
+  walkForwardRunId: number | null;
+  winRate: number | null;
+  profitFactor: number | null;
+  maxDrawdown: number | null;
+}> {
+  const provided = {
+    walkForwardRunId: params.walkForwardRunId ?? null,
+    winRate: params.winRate ?? null,
+    profitFactor: params.profitFactor ?? null,
+    maxDrawdown: params.maxDrawdown ?? null,
+  };
+  if (
+    params.walkForwardRunId == null ||
+    (provided.winRate != null && provided.profitFactor != null && provided.maxDrawdown != null)
+  ) {
+    return provided;
+  }
+
+  const run = await storage.getBacktestRun(params.walkForwardRunId, params.userId);
+  const result = parseJsonColumn(run?.resultJson) as any;
+  const summary = result?.aggregateTestResult?.summary ?? result?.summary ?? parseJsonColumn(run?.summaryJson);
+  return {
+    walkForwardRunId: params.walkForwardRunId,
+    winRate: provided.winRate ?? nullableNumber(summary?.winRate),
+    profitFactor: provided.profitFactor ?? nullableNumber(summary?.profitFactor),
+    maxDrawdown:
+      provided.maxDrawdown ??
+      nullableNumber(summary?.maxDrawdownPct) ??
+      nullableNumber(summary?.maxDrawdown),
+  };
+}
+
+function nullableNumber(value: unknown): number | null {
+  const numberValue = Number(value);
+  return Number.isFinite(numberValue) ? numberValue : null;
+}
 
 const circuitBreakerManualBodySchema = z.object({
   reason: z.string().trim().optional(),
@@ -159,6 +215,7 @@ const backtestConfigSchema = z.object({
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   strategies: z.array(z.enum(["momentum", "mean_reversion", "sentiment", "options"])).min(1),
+  useLatestModel: z.boolean().optional(),
   mlThreshold: z.number().min(0).max(1).optional(),
   strategyMlThresholds: z.object({
     momentum: z.number().min(0).max(1).optional(),
@@ -359,7 +416,8 @@ function mapStoredSentimentToResult(row: Awaited<ReturnType<typeof storage.getLa
     modelUsed:
       row.modelUsed === "claude" ||
       row.modelUsed === "finbert" ||
-      row.modelUsed === "ensemble"
+      row.modelUsed === "ensemble" ||
+      row.modelUsed === "nim"
         ? row.modelUsed
         : "keyword",
   };
@@ -536,6 +594,140 @@ function parseStrategyWeights(raw: string | null | undefined): Record<string, nu
   } catch {
     return fallback;
   }
+}
+
+function sumNumeric(values: Array<number | null | undefined>): number {
+  const total = values.reduce<number>(
+    (acc, value) => acc + (Number.isFinite(Number(value)) ? Number(value) : 0),
+    0,
+  );
+  return Math.round(total * 100) / 100;
+}
+
+function safeRatioNumber(numerator: number, denominator: number): number {
+  if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator === 0) return 0;
+  return numerator / denominator;
+}
+
+function buildPnLSummary(trades: Awaited<ReturnType<typeof storage.getTradesForTorontoDay>>) {
+  const closed = trades.filter((trade) => trade.status === "closed" && trade.pnl != null);
+  const wins = closed.filter((trade) => Number(trade.pnl) > 0);
+  const losses = closed.filter((trade) => Number(trade.pnl) < 0);
+  const grossProfit = sumNumeric(wins.map((trade) => trade.pnl));
+  const grossLossAbs = Math.abs(sumNumeric(losses.map((trade) => trade.pnl)));
+  const sortedClosed = [...closed].sort((a, b) => new Date(a.closedAt ?? a.timestamp).getTime() - new Date(b.closedAt ?? b.timestamp).getTime());
+  let running = 0;
+  let peak = 0;
+  let maxDrawdownDollars = 0;
+  for (const trade of sortedClosed) {
+    running += Number(trade.pnl ?? 0);
+    peak = Math.max(peak, running);
+    maxDrawdownDollars = Math.max(maxDrawdownDollars, peak - running);
+  }
+
+  return {
+    totalTrades: trades.length,
+    openTrades: trades.filter((trade) => trade.status === "open").length,
+    closedTrades: closed.length,
+    wins: wins.length,
+    losses: losses.length,
+    winRate: closed.length > 0 ? Math.round((wins.length / closed.length) * 10_000) / 10_000 : null,
+    realizedPnl: sumNumeric(closed.map((trade) => trade.pnl)),
+    grossProfit,
+    grossLoss: -grossLossAbs,
+    profitFactor: grossLossAbs > 0 ? Math.round((grossProfit / grossLossAbs) * 10_000) / 10_000 : null,
+    maxDrawdownDollars: Math.round(maxDrawdownDollars * 100) / 100,
+  };
+}
+
+function buildSignalStatusSummary(signals: Awaited<ReturnType<typeof storage.getSignalsForTorontoDay>>) {
+  const emptyStatus = () => ({ total: 0, candidate: 0, executed: 0, filtered: 0, execution_blocked: 0 });
+  const summary = {
+    total: signals.length,
+    stock: emptyStatus(),
+    crypto: emptyStatus(),
+    byStrategy: {} as Record<string, ReturnType<typeof emptyStatus>>,
+    latestSignalAt: signals[0]?.timestamp ?? null,
+  };
+
+  for (const signal of signals) {
+    const kind = signal.symbol.includes("/") || signal.symbol.endsWith("USD") ? "crypto" : "stock";
+    const status = normalizeSignalStatus(signal.status, signal.reason);
+    summary[kind].total += 1;
+    summary[kind][status] += 1;
+    const strategySummary = summary.byStrategy[signal.strategy] ?? emptyStatus();
+    strategySummary.total += 1;
+    strategySummary[status] += 1;
+    summary.byStrategy[signal.strategy] = strategySummary;
+  }
+
+  return summary;
+}
+
+function buildShadowValidationSummary(
+  rows: Awaited<ReturnType<typeof storage.getRecentShadowEvaluations>>,
+  startIso: string,
+  endIso: string,
+) {
+  const dayRows = rows.filter((row) => row.entryTime >= startIso && row.entryTime < endIso);
+  const resolvedRows = dayRows.filter((row) => row.outcome != null);
+  const disagreements = dayRows.filter((row) => !row.agreedOnDecision);
+  const logisticTradeRows = dayRows.filter((row) => row.logisticDecision === "trade" || row.logisticDecision === "allow");
+  const logisticSkipRows = dayRows.filter((row) => row.logisticDecision === "skip" || row.logisticDecision === "block");
+  const logisticWinRows = resolvedRows.filter(
+    (row) => (row.logisticDecision === "trade" || row.logisticDecision === "allow") && row.outcome === "win",
+  );
+  const logisticResolvedTradeRows = resolvedRows.filter(
+    (row) => row.logisticDecision === "trade" || row.logisticDecision === "allow",
+  );
+
+  return {
+    total: dayRows.length,
+    resolved: resolvedRows.length,
+    agreementRate: dayRows.length > 0 ? Math.round(((dayRows.length - disagreements.length) / dayRows.length) * 10_000) / 10_000 : null,
+    disagreements: disagreements.length,
+    logisticTradeVotes: logisticTradeRows.length,
+    logisticSkipVotes: logisticSkipRows.length,
+    logisticAvgProbability:
+      dayRows.length > 0
+        ? Math.round(
+            safeRatioNumber(
+              dayRows.reduce((acc, row) => acc + Number(row.logisticProbability ?? 0), 0),
+              dayRows.filter((row) => row.logisticProbability != null).length,
+            ) * 10_000,
+          ) / 10_000
+        : null,
+    logisticResolvedTradeWinRate:
+      logisticResolvedTradeRows.length > 0
+        ? Math.round((logisticWinRows.length / logisticResolvedTradeRows.length) * 10_000) / 10_000
+        : null,
+    pendingRows: dayRows.length - resolvedRows.length,
+  };
+}
+
+function buildLiveValidationVerdict(params: {
+  engineStatus: "running" | "stopped" | "warming_up" | "error";
+  reconciliationStatus: "clean" | "diverged" | "error" | null;
+  signalSummary: ReturnType<typeof buildSignalStatusSummary>;
+  pnlSummary: ReturnType<typeof buildPnLSummary>;
+}) {
+  const issues: string[] = [];
+  if (params.engineStatus !== "running") issues.push(`engine_status_${params.engineStatus}`);
+  if (params.reconciliationStatus && params.reconciliationStatus !== "clean") {
+    issues.push(`reconciliation_${params.reconciliationStatus}`);
+  }
+  if (params.signalSummary.stock.total === 0) issues.push("no_stock_signals");
+  if (params.signalSummary.total === 0) issues.push("no_signals");
+  if (params.pnlSummary.maxDrawdownDollars > 750) issues.push("drawdown_watch");
+
+  return {
+    status: issues.length === 0 ? "healthy" : "watch",
+    issues,
+    nextAction:
+      issues.length === 0
+        ? "Continue paper trading and review after close."
+        : "Investigate listed issues before changing model or risk settings.",
+  };
 }
 
 async function buildShadowSummaryPayload(userId = 1) {
@@ -1397,6 +1589,76 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.json({ ok: true });
   });
 
+  app.get("/api/admin/nim/status", async (_req, res) => {
+    const status = nimClient.getStatus();
+    res.json({
+      ...status,
+      cache_entries: getNimFeatureCacheStats(),
+      models: {
+        sentiment: NIM_MODELS.SENTIMENT,
+        reasoning: NIM_MODELS.REASONING,
+        general: NIM_MODELS.GENERAL,
+      },
+    });
+  });
+
+  app.post("/api/admin/nim/test", async (req, res) => {
+    const parsed = nimTestBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const userId = getRequestUserId(req);
+      const symbol = parsed.data.symbol.trim().toUpperCase();
+      const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+      const marketRow = [...(runtimeSnapshot?.marketData.stocks ?? []), ...(runtimeSnapshot?.marketData.crypto ?? [])]
+        .find((row) => row.symbol.toUpperCase() === symbol);
+      const macroRegime =
+        runtimeSnapshot?.marketIntelligence?.macro ??
+        (await withTimeout(getMarketIntelligenceSnapshot(userId).catch(() => null), 1_000, null))?.macro ??
+        null;
+      const spySeries = runtimeSnapshot?.historicalPriceSeries?.SPY ?? [];
+      const spyStart = spySeries.length >= 6 ? spySeries[spySeries.length - 6] : spySeries[0];
+      const spyEnd = spySeries[spySeries.length - 1];
+      const spyChange5dPct =
+        Number.isFinite(spyStart) && Number.isFinite(spyEnd) && spyStart && spyStart > 0
+          ? ((Number(spyEnd) - Number(spyStart)) / Number(spyStart)) * 100
+          : null;
+      const features = await generateNimFeatures(symbol, {
+        strategy: "admin_test",
+        rsi: Number(marketRow?.rsi ?? 50),
+        macd: Number((marketRow?.macd ?? 0) - (marketRow?.macdSignal ?? 0)),
+        volumeRatio: Number(marketRow?.volume ?? 0) / 50_000_000,
+        dayChange: Number(marketRow?.changePct ?? 0),
+        regime: runtimeSnapshot?.primaryMarketRegime ?? "admin_test",
+        macroRegime,
+        asOfDate: new Date().toISOString(),
+        spyChange5dPct,
+        vixLevel: null,
+        fedStance: macroRegime?.summary ?? null,
+      });
+
+      return res.json({
+        symbol,
+        features,
+        status: {
+          ...nimClient.getStatus(),
+          cache_entries: getNimFeatureCacheStats(),
+        },
+      });
+    } catch (err) {
+      console.error("[admin/nim/test]", err);
+      return res.status(500).json({
+        error: "NIM test failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
   app.get("/api/admin/tuning-config", async (req, res) => {
     const userId = getRequestUserId(req);
     const defaults = getDefaultUserTuningSettings();
@@ -1497,6 +1759,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const userId = getRequestUserId(req);
       const report = await trainLogisticModel(userId, {
         persist: parsed.data.persist !== false,
+        backtestRunId: parsed.data.backtestRunId,
       });
       clearUserRouteCaches(userId);
       refreshMlDashboardCache(userId, "admin/ml/train");
@@ -1562,6 +1825,64 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  app.get("/api/admin/ml/runtime-config", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const runtimeConfig = await storage.getMlRuntimeConfig(userId);
+      const [liveModelArtifact, shadowModelArtifact, latestModelArtifact] = await Promise.all([
+        runtimeConfig.liveModel.startsWith("logistic-")
+          ? storage.getMlModel(runtimeConfig.liveModel, userId)
+          : Promise.resolve(null),
+        runtimeConfig.shadowModel?.startsWith("logistic-")
+          ? storage.getMlModel(runtimeConfig.shadowModel, userId)
+          : Promise.resolve(null),
+        storage.getLatestMlModel(userId),
+      ]);
+
+      res.json({
+        live_model: runtimeConfig.liveModel,
+        shadow_model: runtimeConfig.shadowModel,
+        shadow_mode_enabled: runtimeConfig.shadowModeEnabled === 1,
+        gate_mode: runtimeConfig.gateMode ?? "rank",
+        ml_role: runtimeConfig.mlRole ?? "sizer",
+        promoted_at: runtimeConfig.promotedAt ?? null,
+        updated_at: runtimeConfig.updatedAt,
+        artifacts: {
+          live: liveModelArtifact
+            ? {
+                version: liveModelArtifact.version,
+                trained_at: liveModelArtifact.trainedAt,
+                holdout_auc: liveModelArtifact.holdoutAuc,
+                holdout_brier: liveModelArtifact.holdoutBrier,
+              }
+            : null,
+          shadow: shadowModelArtifact
+            ? {
+                version: shadowModelArtifact.version,
+                trained_at: shadowModelArtifact.trainedAt,
+                holdout_auc: shadowModelArtifact.holdoutAuc,
+                holdout_brier: shadowModelArtifact.holdoutBrier,
+              }
+            : null,
+          latest: latestModelArtifact
+            ? {
+                version: latestModelArtifact.version,
+                trained_at: latestModelArtifact.trainedAt,
+                holdout_auc: latestModelArtifact.holdoutAuc,
+                holdout_brier: latestModelArtifact.holdoutBrier,
+              }
+            : null,
+        },
+      });
+    } catch (err) {
+      console.error("[admin/ml/runtime-config]", err);
+      res.status(500).json({
+        error: "Failed to load ML runtime config",
+        message: (err as Error).message,
+      });
+    }
+  });
+
   app.post("/api/admin/ml/promote", async (req, res) => {
     const parsed = mlPromoteBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -1572,35 +1893,62 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
+      const userId = getRequestUserId(req);
       const [shadowSummary, runtimeConfig] = await Promise.all([
-        buildShadowSummaryPayload(getRequestUserId(req)),
-        storage.getMlRuntimeConfig(getRequestUserId(req)),
+        buildShadowSummaryPayload(userId),
+        storage.getMlRuntimeConfig(userId),
       ]);
       const targetModel =
+        parsed.data.modelId ||
         parsed.data.modelVersion ||
         runtimeConfig.shadowModel ||
-        "logistic-v1";
-      const trainedModel = await storage.getMlModel(targetModel, getRequestUserId(req));
-      if (!trainedModel) {
+        "heuristic-v1";
+      const isHeuristicModel = targetModel === "heuristic-v1";
+      const trainedModel = isHeuristicModel
+        ? null
+        : await storage.getMlModel(targetModel, userId);
+      if (!isHeuristicModel && !trainedModel) {
         return res.status(400).json({
           error: "Promotion failed",
           message: `No trained ${targetModel} model is available to promote.`,
         });
       }
-      if (!shadowSummary.promotionGate.canPromote) {
+      if (!isHeuristicModel && !shadowSummary.promotionGate.canPromote) {
         return res.status(400).json({
           error: "Promotion gate not met",
           shadowSummary,
         });
       }
 
+      const promotedAt = new Date().toISOString();
+      const metrics = await resolvePromotionMetrics({
+        userId,
+        walkForwardRunId: parsed.data.walkForwardRunId,
+        winRate: parsed.data.winRate,
+        profitFactor: parsed.data.profitFactor,
+        maxDrawdown: parsed.data.maxDrawdown,
+      });
       const updated = await storage.saveMlRuntimeConfig({
         liveModel: targetModel,
-        shadowModel: runtimeConfig.liveModel,
+        shadowModel:
+          isHeuristicModel
+            ? runtimeConfig.shadowModel ?? "logistic-v2"
+            : runtimeConfig.liveModel,
         shadowModeEnabled: 1,
-        promotedAt: new Date().toISOString(),
-      }, getRequestUserId(req));
-      res.json({ ok: true, runtimeConfig: updated, shadowSummary });
+        mlRole: isHeuristicModel ? "gate" : runtimeConfig.mlRole,
+        promotedAt,
+      }, userId);
+      const promotion = await storage.createModelPromotion({
+        modelId: targetModel,
+        promotedAt,
+        walkForwardRunId: metrics.walkForwardRunId,
+        winRate: metrics.winRate,
+        profitFactor: metrics.profitFactor,
+        maxDrawdown: metrics.maxDrawdown,
+      }, userId);
+      clearUserRouteCaches(userId);
+      refreshMlDashboardCache(userId, "admin/ml/promote");
+      res.json({ ok: true, runtimeConfig: updated, promotion, shadowSummary });
     } catch (err) {
       console.error("[admin/ml/promote]", err);
       res.status(500).json({
@@ -1976,6 +2324,95 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("[analytics/daily-report]", err);
       res.status(500).json({
         error: "Failed to build daily report",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/admin/live-validation/daily", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const calendarDay = resolveQueryCalendarDay(req.query.date ?? req.query.day);
+      const { startIso, endIso } = torontoDayUtcRange(calendarDay);
+      const [
+        trades,
+        signals,
+        runtimeConfig,
+        recentShadowRows,
+        latestReconciliation,
+        circuitBreakerStatus,
+        marketClock,
+      ] = await Promise.all([
+        storage.getTradesForTorontoDay(calendarDay, userId),
+        storage.getSignalsForTorontoDay(calendarDay, 100000, userId),
+        storage.getMlRuntimeConfig(userId),
+        storage.getRecentShadowEvaluations(5000, userId),
+        storage.getLatestReconciliation(userId),
+        buildCircuitBreakerPayload(userId),
+        withTimeout(alpaca.getMarketClock(userId).catch(() => null), 1_500, null),
+      ]);
+
+      const engine = getUserEngine(userId);
+      const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+      const mappedReconciliation = mapReconciliationEntry(latestReconciliation);
+      const engineStatus: "running" | "stopped" | "warming_up" | "error" =
+        !engine.running
+          ? "stopped"
+          : mappedReconciliation?.status === "error"
+            ? "error"
+            : runtimeSnapshot?.entryGuard.status === "warming_up"
+              ? "warming_up"
+              : "running";
+      const pnlSummary = buildPnLSummary(trades);
+      const signalSummary = buildSignalStatusSummary(signals);
+      const shadowValidation = buildShadowValidationSummary(recentShadowRows, startIso, endIso);
+
+      res.json({
+        date: calendarDay,
+        generatedAt: new Date().toISOString(),
+        runtime: {
+          liveModel: runtimeConfig.liveModel,
+          shadowModel: runtimeConfig.shadowModel,
+          shadowModeEnabled: !!runtimeConfig.shadowModeEnabled,
+          gateMode: runtimeConfig.gateMode,
+          mlRole: runtimeConfig.mlRole,
+          nimLiveSignalFeatures: (process.env.NIM_LIVE_SIGNAL_FEATURES ?? "false").trim().toLowerCase() === "true",
+        },
+        health: {
+          engineStatus,
+          engine,
+          marketStatus: marketClock ? (marketClock.is_open ? "open" : "closed") : "unknown",
+          isMarketOpen: marketClock?.is_open ?? null,
+          nextClose: marketClock?.next_close ?? null,
+          circuitBreakerStatus: circuitBreakerStatus.status,
+          reconciliation: mappedReconciliation,
+          wsStatus: runtimeSnapshot?.wsStatus ?? getMarketDataStreamHealth(),
+        },
+        pnl: pnlSummary,
+        signals: signalSummary,
+        shadowValidation,
+        openTrades: trades
+          .filter((trade) => trade.status === "open")
+          .map((trade) => ({
+            id: trade.id,
+            symbol: trade.symbol,
+            side: trade.side,
+            strategy: trade.strategy,
+            quantity: trade.quantity,
+            entryPrice: trade.entryPrice,
+            timestamp: trade.timestamp,
+          })),
+        verdict: buildLiveValidationVerdict({
+          engineStatus,
+          reconciliationStatus: mappedReconciliation?.status ?? null,
+          signalSummary,
+          pnlSummary,
+        }),
+      });
+    } catch (err) {
+      console.error("[admin/live-validation/daily]", err);
+      res.status(500).json({
+        error: "Failed to build live validation report",
         message: (err as Error).message,
       });
     }

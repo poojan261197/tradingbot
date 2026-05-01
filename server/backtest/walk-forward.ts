@@ -1,5 +1,6 @@
 import { runBacktest, summarizeBacktestTrades } from "./signal-replayer";
 import { trainBacktestFoldModel } from "../ml/model-training";
+import { storage } from "../storage";
 import type {
   BacktestConfig,
   BacktestRunProgress,
@@ -82,6 +83,14 @@ export async function runWalkForward(
   const folds: WalkForwardFold[] = [];
   const foldWindows = buildFoldWindows(walkForwardConfig);
   const totalFolds = foldWindows.length;
+  const runtimeConfig = backtestConfig.useLatestModel === true
+    ? await storage.getMlRuntimeConfig(userId)
+    : null;
+  const latestPersistentModel = backtestConfig.useLatestModel === true
+    ? await storage.getLatestMlModel(userId)
+    : null;
+  const persistentGateMode = runtimeConfig?.gateMode === "threshold" ? "threshold" : "rank";
+  const persistentMlRole = runtimeConfig?.mlRole === "gate" ? "gate" : "sizer";
 
   for (const window of foldWindows) {
     const { foldNumber, trainStart, trainEnd, testStart, testEnd } = window;
@@ -148,10 +157,17 @@ export async function runWalkForward(
         foldNumber,
       },
     );
+    const usePersistentModel = latestPersistentModel != null;
     const useFoldModel =
+      !usePersistentModel &&
       foldTraining.status === "trained" &&
       foldTraining.model != null &&
       (foldTraining.report?.deploymentReady ?? false);
+    const testModelOverride = usePersistentModel
+      ? latestPersistentModel
+      : useFoldModel
+        ? foldTraining.model
+        : null;
     const testResult = await runBacktest(
       {
         ...backtestConfig,
@@ -161,9 +177,15 @@ export async function runWalkForward(
       userId,
       mapInnerProgress("test", 0.45, 0.55, `${testStart}..${testEnd}`),
       {
-        modelOverride: useFoldModel ? foldTraining.model : null,
+        modelOverride: testModelOverride,
+        gateMode: usePersistentModel ? persistentGateMode : "threshold",
+        mlRole: usePersistentModel ? persistentMlRole : "gate",
+        rankPercentile: 0.7,
+        rankWindowDays: 7,
         modelLabel:
-          useFoldModel
+          usePersistentModel
+            ? `latest persisted ${latestPersistentModel.version} model (${persistentMlRole}${persistentMlRole === "gate" ? `/${persistentGateMode}` : ""})`
+            : useFoldModel
             ? `walk-forward fold ${foldNumber} trained logistic model`
             : `walk-forward fold ${foldNumber} heuristic fallback`,
       },
@@ -257,6 +279,9 @@ export async function runWalkForward(
       stdDevExpectancy: round(computeStdDev(foldExpectancies), 4),
     },
     notes: [
+      latestPersistentModel
+        ? `Test folds used latest persisted model ${latestPersistentModel.version} trained at ${latestPersistentModel.trainedAt} with ML role ${persistentMlRole}${persistentMlRole === "gate" ? ` and ${persistentGateMode} gate mode` : ""}.`
+        : "No persisted latest model override was requested; test folds used fold-local deployment-ready models or heuristic fallback.",
       "Each fold bootstraps candidates from the train window, trains an in-memory logistic model when enough simulated labels exist, and promotes that fold model into the next test window only when its holdout diagnostics mark it deployment-ready.",
       "Fold models are never persisted or promoted; they exist only for historical validation.",
     ],

@@ -32,6 +32,7 @@ export interface BacktestConfig {
   startDate: string;
   endDate: string;
   strategies: BacktestStrategy[];
+  useLatestModel?: boolean;
   mlThreshold?: number;
   strategyMlThresholds?: Partial<Record<BacktestStrategy, number>>;
   minSignalStrength?: number;

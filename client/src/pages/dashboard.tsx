@@ -321,6 +321,7 @@ interface DashboardData {
   signals: Array<{
     id: number;
     symbol: string;
+    assetType: "stock" | "crypto" | "ca_stock" | null;
     strategy: string;
     direction: string;
     strength: number;
@@ -401,6 +402,7 @@ type DashboardCoreData = Pick<
 
 type DashboardPositionsData = Pick<DashboardData, "positions" | "riskSummary" | "marketData">;
 type DashboardSignalsData = Pick<DashboardData, "signals">;
+type DashboardSignalRow = DashboardSignalsData["signals"][number];
 type DashboardMlData = Pick<DashboardData, "mlSummary" | "mlTrainingReport" | "shadowSummary">;
 type DashboardAnalyticsData = Pick<DashboardData, "equityCurve">;
 
@@ -1196,6 +1198,69 @@ function getSignalFlowState(health: SignalHealthResponse | undefined): {
     label: "SIGNAL FLOW NORMAL",
     className: "border-green-500/30 bg-green-500/10 text-green-500",
   };
+}
+
+const SIGNAL_STATUS_SORT_PRIORITY: Record<DashboardSignalRow["status"], number> = {
+  executed: 0,
+  candidate: 1,
+  execution_blocked: 2,
+  filtered: 3,
+};
+
+function resolveSignalAssetType(signal: DashboardSignalRow): "stock" | "crypto" | "ca_stock" {
+  if (signal.assetType === "stock" || signal.assetType === "crypto" || signal.assetType === "ca_stock") {
+    return signal.assetType;
+  }
+  return signal.symbol.includes("/") ? "crypto" : "stock";
+}
+
+function getSignalAssetSortPriority(assetType: string | null | undefined): number {
+  if (assetType === "stock" || assetType === "ca_stock") return 0;
+  if (assetType === "crypto") return 1;
+  return 2;
+}
+
+function getSignalAssetBadgeClass(assetType: "stock" | "crypto" | "ca_stock"): string {
+  if (assetType === "crypto") {
+    return "border-violet-500/30 bg-violet-500/10 text-violet-500";
+  }
+  if (assetType === "ca_stock") {
+    return "border-sky-500/30 bg-sky-500/10 text-sky-500";
+  }
+  return "border-emerald-500/30 bg-emerald-500/10 text-emerald-500";
+}
+
+function getSignalAssetLabel(assetType: "stock" | "crypto" | "ca_stock"): string {
+  if (assetType === "crypto") return "CRYPTO";
+  if (assetType === "ca_stock") return "CA STOCK";
+  return "STOCK";
+}
+
+function getSignalTimestampSecondBucket(timestamp: string): string {
+  return timestamp.slice(0, 19);
+}
+
+function sortSignalsForDisplay(left: DashboardSignalRow, right: DashboardSignalRow): number {
+  const leftBucket = getSignalTimestampSecondBucket(left.timestamp);
+  const rightBucket = getSignalTimestampSecondBucket(right.timestamp);
+  if (leftBucket !== rightBucket) {
+    return rightBucket.localeCompare(leftBucket);
+  }
+
+  const statusDelta =
+    (SIGNAL_STATUS_SORT_PRIORITY[left.status] ?? 99) -
+    (SIGNAL_STATUS_SORT_PRIORITY[right.status] ?? 99);
+  if (statusDelta !== 0) return statusDelta;
+
+  const assetDelta =
+    getSignalAssetSortPriority(left.assetType) -
+    getSignalAssetSortPriority(right.assetType);
+  if (assetDelta !== 0) return assetDelta;
+
+  const exactTimeDelta = new Date(right.timestamp).getTime() - new Date(left.timestamp).getTime();
+  if (exactTimeDelta !== 0) return exactTimeDelta;
+
+  return right.id - left.id;
 }
 
 function getSignalLabelRateClass(clearLabelRate: number): string {
@@ -2034,11 +2099,21 @@ export default function Dashboard() {
   };
   const signalDisplayLimit =
     signalStatusFilter === "candidate" || signalStatusFilter === "execution_blocked" ? 2000 : 200;
-  const recentSignals = (
+  const recentSignals = [...(
     signalStatusFilter === "all"
       ? signals
       : signals.filter((sig) => sig.status === signalStatusFilter)
-  ).slice(0, signalDisplayLimit);
+  )]
+    .sort(sortSignalsForDisplay)
+    .slice(0, signalDisplayLimit);
+  const recentSignalAssetCounts = recentSignals.reduce(
+    (counts, signal) => {
+      const assetType = resolveSignalAssetType(signal);
+      counts[assetType] += 1;
+      return counts;
+    },
+    { stock: 0, crypto: 0, ca_stock: 0 },
+  );
   const runtimeBypassActive =
     shadowSummary.liveModel === "logistic-v1" &&
     marketRegime?.regime === "uncertain";
@@ -3911,6 +3986,12 @@ export default function Dashboard() {
                     <span className="text-[10px] text-muted-foreground">
                       Showing {recentSignals.length} of {signalStatusCounts[signalStatusFilter]} rows
                     </span>
+                    <span className="text-[10px] text-muted-foreground">
+                      Stock {recentSignalAssetCounts.stock}
+                      {recentSignalAssetCounts.ca_stock > 0 ? ` + CA ${recentSignalAssetCounts.ca_stock}` : ""}
+                      {" · "}
+                      Crypto {recentSignalAssetCounts.crypto}
+                    </span>
                   </div>
                 </div>
                 {recentSignals.length === 0 ? (
@@ -3946,7 +4027,15 @@ export default function Dashboard() {
                             <td className="p-3 text-muted-foreground tabular-nums whitespace-nowrap">{formatTime(sig.timestamp)}</td>
                             <td className="p-3">
                               <div className="space-y-1">
-                                <p className="font-medium">{sig.symbol}</p>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="font-medium">{sig.symbol}</p>
+                                  <Badge
+                                    variant="outline"
+                                    className={`text-[10px] ${getSignalAssetBadgeClass(resolveSignalAssetType(sig))}`}
+                                  >
+                                    {getSignalAssetLabel(resolveSignalAssetType(sig))}
+                                  </Badge>
+                                </div>
                                 <Badge
                                   variant="outline"
                                   className={`text-[10px] ${getRelativeStrengthBadgeClass(sig.relativeStrengthTier)}`}

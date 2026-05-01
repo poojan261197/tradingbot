@@ -293,9 +293,28 @@ export const mlRuntimeConfig = sqliteTable("ml_runtime_config", {
   liveModel: text("live_model").notNull().default("heuristic-v1"),
   shadowModel: text("shadow_model"),
   shadowModeEnabled: integer("shadow_mode_enabled").notNull().default(1),
+  gateMode: text("gate_mode").notNull().default("rank"),
+  mlRole: text("ml_role").notNull().default("sizer"),
   promotedAt: text("promoted_at"),
   updatedAt: text("updated_at").notNull(),
 });
+
+export const modelPromotions = sqliteTable(
+  "model_promotions",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    modelId: text("model_id").notNull(),
+    promotedAt: text("promoted_at").notNull(),
+    walkForwardRunId: integer("walk_forward_run_id").references(() => backtestRuns.id),
+    winRate: real("win_rate"),
+    profitFactor: real("profit_factor"),
+    maxDrawdown: real("max_drawdown"),
+  },
+  (table) => ({
+    userPromotedAtIdx: index("model_promotions_user_promoted_at_idx").on(table.userId, table.promotedAt),
+  }),
+);
 
 export const userTuningConfig = sqliteTable("user_tuning_config", {
   userId: integer("user_id").primaryKey().references(() => users.id),
@@ -493,6 +512,10 @@ export const backtestTrainingExamples = sqliteTable(
     regime: text("regime").notNull(),
     mlProbability: real("ml_probability"),
     mlFeaturesJson: text("ml_features_json").notNull(),
+    nimSentimentScore: real("nim_sentiment_score").notNull().default(0),
+    nimMacroStance: real("nim_macro_stance").notNull().default(0),
+    nimSignalQuality: real("nim_signal_quality").notNull().default(0.5),
+    nimAvailable: integer("nim_available").notNull().default(0),
     createdAt: text("created_at").notNull(),
   },
   (table) => ({
@@ -519,6 +542,7 @@ export type BacktestTrainingExampleRow = typeof backtestTrainingExamples.$inferS
 export type InsertBacktestTrainingExample = z.infer<typeof insertBacktestTrainingExampleSchema>;
 export const insertShadowEvaluationSchema = createInsertSchema(shadowEvaluations).omit({ id: true });
 export const insertMlRuntimeConfigSchema = createInsertSchema(mlRuntimeConfig).omit({ id: true });
+export const insertModelPromotionSchema = createInsertSchema(modelPromotions).omit({ id: true });
 export const insertUserTuningConfigSchema = createInsertSchema(userTuningConfig);
 export const insertCircuitBreakerStateSchema = createInsertSchema(circuitBreakerState).omit({ id: true });
 export const insertDeferredLiquidationSchema = createInsertSchema(deferredLiquidations).omit({ id: true });
@@ -532,6 +556,8 @@ export type ShadowEvaluationRow = typeof shadowEvaluations.$inferSelect;
 export type InsertShadowEvaluation = z.infer<typeof insertShadowEvaluationSchema>;
 export type MlRuntimeConfigRow = typeof mlRuntimeConfig.$inferSelect;
 export type InsertMlRuntimeConfig = z.infer<typeof insertMlRuntimeConfigSchema>;
+export type ModelPromotionRow = typeof modelPromotions.$inferSelect;
+export type InsertModelPromotion = z.infer<typeof insertModelPromotionSchema>;
 export type UserTuningConfigRow = typeof userTuningConfig.$inferSelect;
 export type InsertUserTuningConfig = z.infer<typeof insertUserTuningConfigSchema>;
 export type CircuitBreakerStateRow = typeof circuitBreakerState.$inferSelect;

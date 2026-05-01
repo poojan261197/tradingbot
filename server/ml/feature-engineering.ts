@@ -1,6 +1,11 @@
 import type { TradingViewIndicatorSnapshot } from "@shared/indicators/tradingview-hybrid";
 import type { CryptoRegimeSnapshot, MacroRegimeSnapshot } from "../data/market-intelligence-types";
 import type { MarketRegimeSnapshot } from "../regime/market-regime";
+import {
+  generateNimFeatures,
+  getDefaultNimFeatures,
+  type NimFeatures,
+} from "../nim/nim-feature-generator";
 
 export interface MlSignalContext {
   symbol: string;
@@ -71,6 +76,10 @@ export interface MlFeatureVector {
   btcDominance: number;
   cryptoMarketMomentum: number;
   cryptoLiquidity: number;
+  nim_sentiment_score: number;
+  nim_macro_stance: number;
+  nim_signal_quality: number;
+  nim_available: boolean;
 }
 
 export function buildFeatureVector(params: {
@@ -81,6 +90,7 @@ export function buildFeatureVector(params: {
   tradingViewIndicators?: TradingViewIndicatorSnapshot | null;
   macroRegime?: MacroRegimeSnapshot | null;
   cryptoRegime?: CryptoRegimeSnapshot | null;
+  nimFeatures?: NimFeatures | null;
 }): MlFeatureVector {
   const { signal, price, marketRegime, tradingViewIndicators, macroRegime, cryptoRegime } = params;
   const directionSign =
@@ -117,6 +127,7 @@ export function buildFeatureVector(params: {
   const tvConfluenceBias = encodeBias(tradingViewIndicators?.confluenceBias);
   const macroFeatures = buildMacroFeatures(macroRegime);
   const cryptoFeatures = buildCryptoFeatures(cryptoRegime);
+  const nimFeatures = params.nimFeatures ?? getDefaultNimFeatures();
 
   return {
     symbol: signal.symbol,
@@ -155,6 +166,10 @@ export function buildFeatureVector(params: {
     tvConfluenceScore: clamp(tradingViewIndicators?.confluenceScore ?? 0, -1, 1),
     ...macroFeatures,
     ...cryptoFeatures,
+    nim_sentiment_score: clamp(nimFeatures.nim_sentiment_score, -1, 1),
+    nim_macro_stance: clamp(nimFeatures.nim_macro_stance, -1, 1),
+    nim_signal_quality: clamp(nimFeatures.nim_signal_quality, 0, 1),
+    nim_available: nimFeatures.nim_available,
   };
 }
 
@@ -200,6 +215,49 @@ function buildCryptoFeatures(snapshot: CryptoRegimeSnapshot | null | undefined) 
     cryptoMarketMomentum: clamp((snapshot.marketCapChangePct24h ?? 0) / 10, -1, 1),
     cryptoLiquidity: clamp((snapshot.volumeToMarketCapPct ?? 0) / 12, 0, 1),
   };
+}
+
+export async function buildFeatureVectorWithNim(params: {
+  signal: MlSignalContext;
+  price: MlPriceSnapshot;
+  marketRegime: MarketRegimeSnapshot | null;
+  explorationTrade?: boolean;
+  tradingViewIndicators?: TradingViewIndicatorSnapshot | null;
+  macroRegime?: MacroRegimeSnapshot | null;
+  cryptoRegime?: CryptoRegimeSnapshot | null;
+  asOfDate?: string | null;
+  vixLevel?: number | null;
+  spyChange5dPct?: number | null;
+  fedStance?: string | null;
+  historicalMode?: boolean;
+  replayDate?: string | null;
+  userId?: number;
+  skipLiveNim?: boolean;
+}): Promise<MlFeatureVector> {
+  const nimFeatures =
+    params.skipLiveNim && !params.historicalMode && !params.replayDate
+      ? getDefaultNimFeatures()
+      : await generateNimFeatures(params.signal.symbol, {
+          strategy: params.signal.strategy,
+          rsi: params.price.rsi,
+          macd: params.price.macd - params.price.macdSignal,
+          volumeRatio: safeRatio(params.price.volume, 50_000_000),
+          dayChange: params.price.changePct,
+          regime: params.marketRegime,
+          macroRegime: params.macroRegime ?? null,
+          asOfDate: params.asOfDate ?? null,
+          vixLevel: params.vixLevel ?? null,
+          spyChange5dPct: params.spyChange5dPct ?? null,
+          fedStance: params.fedStance ?? null,
+          historicalMode: params.historicalMode ?? false,
+          replayDate: params.replayDate ?? null,
+          userId: params.userId,
+        });
+
+  return buildFeatureVector({
+    ...params,
+    nimFeatures,
+  });
 }
 
 function normalizeRange(value: number, min: number, max: number): number {

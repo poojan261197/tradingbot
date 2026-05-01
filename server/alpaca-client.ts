@@ -228,10 +228,25 @@ async function alpacaFetch(url: string, options: RequestInit = {}, userId?: numb
 
   while (true) {
     const resolvedAuthHeaders = await authHeaders(userId);
-    const res = await fetch(url, {
-      ...options,
-      headers: { ...resolvedAuthHeaders, ...((options.headers as Record<string, string>) || {}) },
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        ...options,
+        headers: { ...resolvedAuthHeaders, ...((options.headers as Record<string, string>) || {}) },
+      });
+    } catch (error) {
+      const shouldRetry = attempt < ALPACA_RETRY_MAX_ATTEMPTS;
+      if (shouldRetry) {
+        const retryDelayMs = resolveRetryDelayMs(null, attempt);
+        console.warn(
+          `[alpaca] transport failure for ${url}. Retry ${attempt + 1}/${ALPACA_RETRY_MAX_ATTEMPTS} in ${retryDelayMs}ms: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        await sleep(retryDelayMs);
+        attempt += 1;
+        continue;
+      }
+      throw error;
+    }
 
     if (res.ok) {
       return res.json();

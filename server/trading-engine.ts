@@ -31,7 +31,7 @@ import {
   CircuitBreaker,
   getCircuitBreakerConfig,
 } from "./risk/circuit-breaker";
-import { buildFeatureVector, type MlFeatureVector } from "./ml/feature-engineering";
+import { buildFeatureVectorWithNim, type MlFeatureVector } from "./ml/feature-engineering";
 import {
   predictSignalProbability,
   predictSignalProbabilityFromModel,
@@ -1187,6 +1187,10 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
 function floorToDecimals(value: number, decimals: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
   const factor = 10 ** decimals;
@@ -2208,6 +2212,11 @@ async function executeTrade(
       correlationRisk.sizeMultiplier < 1 && correlationRisk.reason
         ? ` [${correlationRisk.reason}; size x${correlationRisk.sizeMultiplier.toFixed(2)}]`
         : "";
+    const mlSizeMultiplier = clampNumber(signal.mlPrediction?.confidenceMultiplier ?? 1, 0.5, 1.5);
+    const mlSizingNote =
+      mlSizeMultiplier !== 1
+        ? ` [ML size x${mlSizeMultiplier.toFixed(1)}]`
+        : "";
     const maxBudget =
       buyingPower *
       MAX_POSITION_SIZE *
@@ -2216,7 +2225,8 @@ async function executeTrade(
       regimeSizeMultiplier *
       correlationRisk.sizeMultiplier *
       sectorRoomMultiplier *
-      kellyMultiplier;
+      kellyMultiplier *
+      mlSizeMultiplier;
 
     const side = signal.direction === "bullish" ? "buy" : "sell";
     const isCrypto = signal.symbol.includes("/");
@@ -2398,7 +2408,7 @@ async function executeTrade(
 
     try {
       console.log(
-        `[TRADE] Submitting ${orderSide} ${quantity} ${orderSymbol} @ ~$${entryUnitPrice} (${signal.strategy}, conf=${effectiveConfidence.toFixed(2)}, type=${tradeType})`,
+        `[TRADE] Submitting ${orderSide} ${quantity} ${orderSymbol} @ ~$${entryUnitPrice} (${signal.strategy}, conf=${effectiveConfidence.toFixed(2)}, mlSize=${mlSizeMultiplier.toFixed(1)}, type=${tradeType})`,
       );
 
       await alpaca.cancelOppositeSideOpenOrders(orderSymbol, orderSide, currentEngineUserId());
@@ -2428,6 +2438,8 @@ async function executeTrade(
           : {
               ...signal.mlFeatures,
               explorationTrade: signal.explorationTrade ? 1 : 0,
+              ml_confidence_multiplier: mlSizeMultiplier,
+              ml_role_sizer: mlSizeMultiplier !== 1 ? 1 : 0,
             };
 
       const trade: InsertTrade = {
@@ -2440,7 +2452,7 @@ async function executeTrade(
         exitPrice: null,
         pnl: null,
         status: "open",
-        signal: `${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}`,
+        signal: `${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}${mlSizingNote}`,
         confidence: effectiveConfidence,
         ...mlTelemetry,
         mlFeaturesJson: serializeMlFeatures(tradeFeatures),
@@ -2482,7 +2494,7 @@ async function executeTrade(
           symbol: signal.symbol,
           strategy: signal.strategy,
           ...buildSignalPersistenceMetadata(signal),
-          reason: `EXECUTED: ${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote} (Order ID: ${order.id}; ${orderSymbol})${marketRegime ? ` [Regime: ${marketRegime.summary}]` : ""}`,
+          reason: `EXECUTED: ${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}${mlSizingNote} (Order ID: ${order.id}; ${orderSymbol})${marketRegime ? ` [Regime: ${marketRegime.summary}]` : ""}`,
           ...buildSignalSnapshotFields(signal, "executed"),
           timestamp: new Date().toISOString(),
         }, currentEngineUserId());
@@ -4002,6 +4014,11 @@ export async function startTradingEngine(userId = 1) {
       const latestMlModel = configuredLogisticModelVersion
         ? await storage.getMlModel(configuredLogisticModelVersion, currentEngineUserId())
         : undefined;
+      const liveNimSignalFeaturesEnabled =
+        (process.env.NIM_LIVE_SIGNAL_FEATURES ?? "false").trim().toLowerCase() === "true";
+      const shouldSkipLiveNimFeatures =
+        !liveNimSignalFeaturesEnabled &&
+        !runtimeConfig.liveModel.toLowerCase().startsWith("logistic");
       const agentState = await storage.getAgentReward(currentEngineUserId());
       const strategyWeights = agentState ? JSON.parse(agentState.strategyWeights) : {};
       const recentClosedTrades = await storage.getClosedTrades(currentEngineUserId());
@@ -4052,7 +4069,7 @@ export async function startTradingEngine(userId = 1) {
         const relativeStrength = !symbol.includes("/") ? rsRankings.get(symbol) ?? null : null;
         const tradingViewIndicators = getTradingViewIndicatorSnapshot(symbol);
         const opportunityModel = await getLatestSignalOpportunityModelForRuntime(currentEngineUserId());
-        const evaluatedSignals = strategySignals.map((sig) => {
+        const evaluatedSignals = await Promise.all(strategySignals.map(async (sig) => {
           const runtimeNotes: string[] = [];
           if (relativeStrength && relativeStrength.tier !== "neutral") {
             runtimeNotes.push(
@@ -4216,13 +4233,18 @@ export async function startTradingEngine(userId = 1) {
               shadowSnapshot: null,
             };
           }
-          const mlFeatures = buildFeatureVector({
+          const mlFeatures = await buildFeatureVectorWithNim({
             signal: sig,
             price: priceData,
             marketRegime,
             tradingViewIndicators,
             macroRegime: latestMarketIntelligence?.macro ?? null,
             cryptoRegime: latestMarketIntelligence?.crypto ?? null,
+            asOfDate: new Date().toISOString(),
+            spyChange5dPct: getSpyFiveDayChangePct(),
+            vixLevel: null,
+            fedStance: latestMarketIntelligence?.macro?.summary ?? null,
+            skipLiveNim: shouldSkipLiveNimFeatures,
           });
           const heuristicPrediction = predictSignalProbability(mlFeatures);
           const logisticPrediction = latestMlModel
@@ -4267,6 +4289,23 @@ export async function startTradingEngine(userId = 1) {
               ...shadowSnapshot,
               opportunityPrediction,
             };
+          }
+          if (runtimeConfig.mlRole === "sizer" && logisticPrediction) {
+            const confidenceMultiplier = clampNumber(
+              logisticPrediction.confidenceMultiplier ?? 1,
+              0.5,
+              1.5,
+            );
+            livePrediction = {
+              ...livePrediction,
+              confidenceMultiplier,
+              summary: `${livePrediction.summary}; logistic sizing x${confidenceMultiplier.toFixed(1)}`,
+            };
+            shadowSnapshot = {
+              ...shadowSnapshot,
+              livePrediction,
+            };
+            runtimeNotes.push(`ML sizer x${confidenceMultiplier.toFixed(1)} from ${logisticPrediction.model}`);
           }
           const estimatedExpectedValuePct =
             livePrediction.probability * TAKE_PROFIT_PCT -
@@ -4386,7 +4425,7 @@ export async function startTradingEngine(userId = 1) {
             ),
             shadowSnapshot,
           };
-        });
+        }));
 
         const signalsToPersist = !entryGuard.allowed
           ? evaluatedSignals.map((evaluated) => {
@@ -4581,6 +4620,16 @@ export function getPrimaryMarketRegime(): MarketRegimeSnapshot | null {
 
 export function getHistoricalPriceSeries(symbol: string): number[] {
   return historicalBars[symbol] ? [...historicalBars[symbol]!] : [];
+}
+
+function getSpyFiveDayChangePct(): number | null {
+  const prices = historicalBars.SPY ?? historicalBars.SPYUSD ?? [];
+  if (prices.length < 2) return null;
+  const lookbackIndex = Math.max(0, prices.length - 6);
+  const start = prices[lookbackIndex];
+  const end = prices[prices.length - 1];
+  if (!Number.isFinite(start) || !Number.isFinite(end) || !start || start <= 0) return null;
+  return round2(((end - start) / start) * 100);
 }
 
 export function getDynamicExitSnapshot(symbol: string): DynamicExitThresholds | null {

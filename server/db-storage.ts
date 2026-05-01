@@ -19,6 +19,7 @@ import {
   signalMlModels,
   shadowEvaluations,
   mlRuntimeConfig,
+  modelPromotions,
   userTuningConfig,
   circuitBreakerState,
   deferredLiquidations,
@@ -59,6 +60,8 @@ import type {
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
   InsertMlRuntimeConfig,
+  ModelPromotionRow,
+  InsertModelPromotion,
   UserTuningConfigRow,
   CircuitBreakerStateRow,
   InsertCircuitBreakerState,
@@ -355,7 +358,66 @@ export class DbStorage implements IStorage {
         ON external_data_cache(user_id, kind, provider, subject_key);
       CREATE INDEX IF NOT EXISTS idx_external_data_cache_expiry
         ON external_data_cache(user_id, kind, expires_at);
+      CREATE TABLE IF NOT EXISTS model_promotions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id),
+        model_id TEXT NOT NULL,
+        promoted_at TEXT NOT NULL,
+        walk_forward_run_id INTEGER REFERENCES backtest_runs(id),
+        win_rate REAL,
+        profit_factor REAL,
+        max_drawdown REAL
+      );
+      CREATE INDEX IF NOT EXISTS model_promotions_user_promoted_at_idx
+        ON model_promotions(user_id, promoted_at);
     `);
+    this.ensureBacktestTrainingExampleNimColumns();
+    this.ensureMlRuntimeConfigColumns();
+  }
+
+  private ensureMlRuntimeConfigColumns(): void {
+    const table = this.sqlite
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ml_runtime_config'`)
+      .get();
+    if (!table) return;
+    const columns = new Set(
+      (
+        this.sqlite
+          .prepare(`PRAGMA table_info(ml_runtime_config)`)
+          .all() as Array<{ name: string }>
+      ).map((column) => column.name),
+    );
+    if (!columns.has("gate_mode")) {
+      this.sqlite.prepare(`ALTER TABLE ml_runtime_config ADD COLUMN gate_mode TEXT DEFAULT 'rank' NOT NULL`).run();
+    }
+    if (!columns.has("ml_role")) {
+      this.sqlite.prepare(`ALTER TABLE ml_runtime_config ADD COLUMN ml_role TEXT DEFAULT 'sizer' NOT NULL`).run();
+    }
+  }
+
+  private ensureBacktestTrainingExampleNimColumns(): void {
+    const table = this.sqlite
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'backtest_training_examples'`)
+      .get();
+    if (!table) return;
+    const columns = new Set(
+      (
+        this.sqlite
+          .prepare(`PRAGMA table_info(backtest_training_examples)`)
+          .all() as Array<{ name: string }>
+      ).map((column) => column.name),
+    );
+    const additions = [
+      { name: "nim_sentiment_score", sql: "ALTER TABLE backtest_training_examples ADD COLUMN nim_sentiment_score REAL DEFAULT 0" },
+      { name: "nim_macro_stance", sql: "ALTER TABLE backtest_training_examples ADD COLUMN nim_macro_stance REAL DEFAULT 0" },
+      { name: "nim_signal_quality", sql: "ALTER TABLE backtest_training_examples ADD COLUMN nim_signal_quality REAL DEFAULT 0.5" },
+      { name: "nim_available", sql: "ALTER TABLE backtest_training_examples ADD COLUMN nim_available INTEGER DEFAULT 0" },
+    ];
+    for (const addition of additions) {
+      if (!columns.has(addition.name)) {
+        this.sqlite.prepare(addition.sql).run();
+      }
+    }
   }
 
   private getSignalWindowCounts(
@@ -477,6 +539,7 @@ export class DbStorage implements IStorage {
       this.db.delete(externalDataCache).where(eq(externalDataCache.userId, userId)).run();
       this.db.delete(historicalBarCache).where(eq(historicalBarCache.userId, userId)).run();
       this.db.delete(backtestTrainingExamples).where(eq(backtestTrainingExamples.userId, userId)).run();
+      this.db.delete(modelPromotions).where(eq(modelPromotions.userId, userId)).run();
       this.db.delete(backtestRuns).where(eq(backtestRuns.userId, userId)).run();
       this.db.delete(reconciliationLog).where(eq(reconciliationLog.userId, userId)).run();
       this.db.delete(newsSentiment).where(eq(newsSentiment.userId, userId)).run();
@@ -1727,6 +1790,8 @@ export class DbStorage implements IStorage {
         liveModel: "heuristic-v1",
         shadowModel: "logistic-v1",
         shadowModeEnabled: 1,
+        gateMode: "rank",
+        mlRole: "sizer",
         promotedAt: null,
         updatedAt: now,
       }).run();
@@ -2187,6 +2252,10 @@ export class DbStorage implements IStorage {
           regime: row.regime,
           mlProbability: row.mlProbability ?? null,
           mlFeaturesJson: row.mlFeaturesJson,
+          nimSentimentScore: row.nimSentimentScore ?? 0,
+          nimMacroStance: row.nimMacroStance ?? 0,
+          nimSignalQuality: row.nimSignalQuality ?? 0.5,
+          nimAvailable: row.nimAvailable ?? 0,
           createdAt: row.createdAt,
         }).run();
       }
@@ -2330,6 +2399,8 @@ export class DbStorage implements IStorage {
         liveModel: "heuristic-v1",
         shadowModel: "logistic-v1",
         shadowModeEnabled: 1,
+        gateMode: "rank",
+        mlRole: "sizer",
         promotedAt: null,
         updatedAt: now,
       })
@@ -2352,12 +2423,37 @@ export class DbStorage implements IStorage {
         liveModel: merged.liveModel,
         shadowModel: merged.shadowModel,
         shadowModeEnabled: merged.shadowModeEnabled,
+        gateMode: merged.gateMode,
+        mlRole: merged.mlRole,
         promotedAt: merged.promotedAt,
         updatedAt: merged.updatedAt,
       })
       .where(eq(mlRuntimeConfig.userId, userId))
       .returning()
       .get() ?? current;
+  }
+
+  async createModelPromotion(promotion: InsertModelPromotion, userId = 1): Promise<ModelPromotionRow> {
+    await this.init();
+    return this.db
+      .insert(modelPromotions)
+      .values({
+        ...promotion,
+        userId,
+      })
+      .returning()
+      .get();
+  }
+
+  async getRecentModelPromotions(limit = 20, userId = 1): Promise<ModelPromotionRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(modelPromotions)
+      .where(eq(modelPromotions.userId, userId))
+      .orderBy(desc(modelPromotions.promotedAt), desc(modelPromotions.id))
+      .limit(Math.max(1, Math.min(100, Math.floor(limit))))
+      .all();
   }
 
   async getUserTuningConfig(userId = 1): Promise<UserTuningConfigRow | null> {
