@@ -1101,11 +1101,33 @@ function summarizeFeatureQuality(featureTrades: ParsedFeatureTrade[]): MlFeature
   };
 }
 
+function deduplicateTrainingTrades(trades: TrainingTradeLike[]): TrainingTradeLike[] {
+  const seen = new Set<string>();
+  const result: TrainingTradeLike[] = [];
+  for (const trade of trades) {
+    // Build a stable dedup key: strategy + side + entry time bucket (truncated to minute)
+    const entryTime = trade.timestamp
+      ? new Date(trade.timestamp).toISOString().slice(0, 16)
+      : "unknown";
+    const key = `${trade.strategy}|${entryTime}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(trade);
+  }
+  if (result.length < trades.length) {
+    console.log(
+      `[ML] Training dedup: ${trades.length} total -> ${result.length} unique (removed ${trades.length - result.length} duplicates).`,
+    );
+  }
+  return result;
+}
+
 function prepareTrainingDataset(
   trades: TrainingTradeLike[],
   minSamples = ML_READY_TRADE_TARGET,
 ): PreparedTrainingDataset | null {
-  const samples = trades
+  const deduped = deduplicateTrainingTrades(trades);
+  const samples = deduped
     .filter((trade) => trade.status === "closed" && trade.pnl != null)
     .map(parseFeatureTrade)
     .filter((entry): entry is ParsedFeatureTrade => entry != null && entry.trainingMissingKeys.length === 0)

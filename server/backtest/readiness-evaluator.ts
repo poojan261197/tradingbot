@@ -1,6 +1,6 @@
 import { storage } from "../storage";
 import { getUserEngine } from "../engine-manager";
-import type { Trade } from "@shared/schema";
+import type { BacktestRunRow, Trade } from "@shared/schema";
 import type { LiveReadinessReport, WalkForwardReport } from "./types";
 
 function round(value: number, digits = 4): number {
@@ -42,14 +42,36 @@ function daysSince(iso: string | null): number {
   return (Date.now() - parsed) / (24 * 60 * 60 * 1000);
 }
 
+function findLastProfitableWalkForward(runs: BacktestRunRow[]): { completedAt: string | null; weeksSince: number | null } {
+  for (const run of runs) {
+    if (run.status !== "completed" || !run.resultJson) continue;
+    try {
+      const parsed = JSON.parse(run.resultJson) as WalkForwardReport;
+      if (parsed?.kind !== "walk_forward") continue;
+      const { positiveFolds, totalFolds } = parsed.consistency ?? {};
+      if (totalFolds > 0 && positiveFolds / totalFolds >= 0.44 && parsed.aggregateTestResult?.summary?.expectancy > 0) {
+        const completedAt = run.completedAt ?? null;
+        const weeksSince = completedAt
+          ? round((Date.now() - new Date(completedAt).getTime()) / (7 * 24 * 60 * 60 * 1000), 1)
+          : null;
+        return { completedAt, weeksSince };
+      }
+    } catch {
+      // skip unparseable result
+    }
+  }
+  return { completedAt: null, weeksSince: null };
+}
+
 export async function evaluateLiveReadiness(
   userId: number,
 ): Promise<LiveReadinessReport> {
-  const [recent300, recent100, latestModel, latestWalkForwardRun] = await Promise.all([
+  const [recent300, recent100, latestModel, latestWalkForwardRun, recentWalkForwardRuns] = await Promise.all([
     storage.getRecentClosedTrades(300, userId),
     storage.getRecentClosedTrades(100, userId),
     storage.getLatestMlModel(userId),
     storage.getLatestBacktestRun("walk_forward", userId),
+    storage.listBacktestRuns(userId, { kind: "walk_forward", limit: 20 }),
   ]);
   const recent300Chronological = [...recent300].reverse();
   const recent100Chronological = [...recent100].reverse();
@@ -150,10 +172,14 @@ export async function evaluateLiveReadiness(
     recommendations.push("Let the engine run cleanly for two weeks after the silent-stop fix before considering a live switch.");
   }
 
+  const { completedAt: lastProfitableAt, weeksSince } = findLastProfitableWalkForward(recentWalkForwardRuns);
+
   return {
     ready: blockers.length === 0,
     gates,
     blockers,
     recommendations,
+    weeksSinceLastProfitableWalkForward: weeksSince,
+    lastProfitableWalkForwardAt: lastProfitableAt,
   };
 }

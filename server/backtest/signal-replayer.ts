@@ -22,11 +22,14 @@ import type {
   BacktestRunProgress,
   BacktestStrategy,
   BacktestTrade,
+  ExitReasonBacktestSummary,
   HistoricalBar,
   HistoricalDataset,
+  HourBacktestSummary,
   MonthlyBacktestSummary,
   RegimeBacktestSummary,
   StrategyBacktestSummary,
+  SymbolBacktestSummary,
 } from "./types";
 
 type ProgressHandler = (progress: BacktestRunProgress) => void | Promise<void>;
@@ -123,6 +126,12 @@ type NormalizedReplayConfig = NormalizedBacktestConfig & {
   allowedRegimeTypes: BacktestRegimeType[];
   allowedRegimeTrends: BacktestRegimeTrend[];
   allowedRegimeVolatilities: BacktestRegimeVolatility[];
+  useAtrExits: boolean;
+  atrLookback: number;
+  atrStopMultiplier: number;
+  atrTpMultiplier: number;
+  atrMinStopPct: number;
+  purpose: "production" | "data_collection";
 };
 
 const MARKET_OPEN_MINUTES = 9 * 60 + 30;
@@ -181,6 +190,12 @@ function normalizeConfig(config: BacktestConfig): NormalizedReplayConfig {
     allowedRegimeTypes: normalizeAllowedValues(config.allowedRegimeTypes, REGIME_TYPES),
     allowedRegimeTrends: normalizeAllowedValues(config.allowedRegimeTrends, REGIME_TRENDS),
     allowedRegimeVolatilities: normalizeAllowedValues(config.allowedRegimeVolatilities, REGIME_VOLATILITIES),
+    useAtrExits: config.useAtrExits ?? false,
+    atrLookback: Math.max(5, Math.floor(config.atrLookback ?? 14)),
+    atrStopMultiplier: clamp(config.atrStopMultiplier ?? 1.5, 0.5, 5),
+    atrTpMultiplier: clamp(config.atrTpMultiplier ?? 3.0, 0.5, 10),
+    atrMinStopPct: clamp(config.atrMinStopPct ?? config.stopLossPct, 0.001, 0.5),
+    purpose: config.purpose ?? "production",
   };
 }
 
@@ -473,6 +488,9 @@ function countHoldBars(entryTimestamp: string, exitTimestamp: string): number {
 export function summarizeBacktestTrades(trades: BacktestTrade[], initialCapital: number) {
   const byStrategyGroups = new Map<string, BacktestTrade[]>();
   const byRegimeGroups = new Map<string, BacktestTrade[]>();
+  const bySymbolGroups = new Map<string, BacktestTrade[]>();
+  const byExitReasonGroups = new Map<string, BacktestTrade[]>();
+  const byHourGroups = new Map<number, BacktestTrade[]>();
   const byMonth: Record<string, MonthlyBacktestSummary> = {};
   const equityCurve: Array<{ timestamp: string; equity: number; drawdownPct: number }> = [];
   let runningEquity = initialCapital;
@@ -505,6 +523,14 @@ export function summarizeBacktestTrades(trades: BacktestTrade[], initialCapital:
 
     appendGroupedTrade(byStrategyGroups, trade.strategy, trade);
     appendGroupedTrade(byRegimeGroups, trade.regime, trade);
+    appendGroupedTrade(bySymbolGroups, trade.symbol, trade);
+    appendGroupedTrade(byExitReasonGroups, trade.exitReason, trade);
+
+    // entry hour (ET) extracted from entryDate ISO string, mapped as 0-23
+    const entryHour = new Date(trade.entryDate).getUTCHours();
+    const hourBucket = byHourGroups.get(entryHour) ?? [];
+    hourBucket.push(trade);
+    byHourGroups.set(entryHour, hourBucket);
 
     const monthSummary = byMonth[month] ?? {
       month,
@@ -535,6 +561,19 @@ export function summarizeBacktestTrades(trades: BacktestTrade[], initialCapital:
   const byRegime = Object.fromEntries(
     Array.from(byRegimeGroups.entries()).map(([key, value]) => [key, buildGroupSummary(value)]),
   ) as Record<string, RegimeBacktestSummary>;
+  const bySymbol = Object.fromEntries(
+    Array.from(bySymbolGroups.entries())
+      .sort((a, b) => b[1].reduce((s, t) => s + t.netPnL, 0) - a[1].reduce((s, t) => s + t.netPnL, 0))
+      .map(([key, value]) => [key, buildGroupSummary(value)]),
+  ) as Record<string, SymbolBacktestSummary>;
+  const byExitReason = Object.fromEntries(
+    Array.from(byExitReasonGroups.entries()).map(([key, value]) => [key, buildExitReasonSummary(value)]),
+  ) as Record<string, ExitReasonBacktestSummary>;
+  const byHour = Object.fromEntries(
+    Array.from(byHourGroups.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([hour, value]) => [String(hour), buildHourSummary(hour, value)]),
+  ) as Record<string, HourBacktestSummary>;
 
   return {
     summary: {
@@ -549,8 +588,57 @@ export function summarizeBacktestTrades(trades: BacktestTrade[], initialCapital:
       byStrategy,
       byRegime,
       byMonth,
+      bySymbol,
+      byExitReason,
+      byHour,
     },
     equityCurve,
+  };
+}
+
+/** Wilder ATR over the last `lookback` daily bars. Returns null if insufficient data. */
+function computeAtr(dailyBars: HistoricalBar[], lookback: number): number | null {
+  if (dailyBars.length < 2) return null;
+  const window = dailyBars.slice(-Math.min(lookback + 1, dailyBars.length));
+  const trValues: number[] = [];
+  for (let i = 1; i < window.length; i++) {
+    const cur = window[i]!;
+    const prev = window[i - 1]!;
+    trValues.push(Math.max(cur.h - cur.l, Math.abs(cur.h - prev.c), Math.abs(cur.l - prev.c)));
+  }
+  if (trValues.length === 0) return null;
+  const atr = trValues.reduce((sum, v) => sum + v, 0) / trValues.length;
+  return atr > 0 ? atr : null;
+}
+
+function resolveExitPrices(
+  rawEntryPrice: number,
+  side: "long" | "short",
+  dailyBars: HistoricalBar[],
+  config: NormalizedReplayConfig,
+): { stopPrice: number; takePrice: number } {
+  if (config.useAtrExits) {
+    const atr = computeAtr(dailyBars, config.atrLookback);
+    if (atr != null && atr > 0) {
+      const stopDist = Math.max(atr * config.atrStopMultiplier, rawEntryPrice * config.atrMinStopPct);
+      const takeDist = atr * config.atrTpMultiplier;
+      return {
+        stopPrice: side === "long"
+          ? round(rawEntryPrice - stopDist, 4)
+          : round(rawEntryPrice + stopDist, 4),
+        takePrice: side === "long"
+          ? round(rawEntryPrice + takeDist, 4)
+          : round(rawEntryPrice - takeDist, 4),
+      };
+    }
+  }
+  return {
+    stopPrice: side === "long"
+      ? round(rawEntryPrice * (1 - config.stopLossPct), 4)
+      : round(rawEntryPrice * (1 + config.stopLossPct), 4),
+    takePrice: side === "long"
+      ? round(rawEntryPrice * (1 + config.takeProfitPct), 4)
+      : round(rawEntryPrice * (1 - config.takeProfitPct), 4),
   };
 }
 
@@ -574,6 +662,31 @@ function buildGroupSummary(trades: BacktestTrade[]): StrategyBacktestSummary {
     totalNetPnL: round(totalNetPnL, 2),
     expectancy: trades.length > 0 ? round(totalNetPnL / trades.length, 4) : 0,
     profitFactor: grossLoss > 0 ? round(grossProfit / grossLoss, 4) : grossProfit > 0 ? 999 : 0,
+  };
+}
+
+function buildExitReasonSummary(trades: BacktestTrade[]): ExitReasonBacktestSummary {
+  const totalNetPnL = trades.reduce((sum, trade) => sum + trade.netPnL, 0);
+  const avgHoldBars = trades.length > 0
+    ? round(trades.reduce((sum, trade) => sum + trade.holdBars, 0) / trades.length, 1)
+    : 0;
+  return {
+    tradeCount: trades.length,
+    totalNetPnL: round(totalNetPnL, 2),
+    winRate: trades.length > 0 ? round(trades.filter((trade) => trade.outcome === "win").length / trades.length, 4) : 0,
+    expectancy: trades.length > 0 ? round(totalNetPnL / trades.length, 4) : 0,
+    avgHoldBars,
+  };
+}
+
+function buildHourSummary(hour: number, trades: BacktestTrade[]): HourBacktestSummary {
+  const totalNetPnL = trades.reduce((sum, trade) => sum + trade.netPnL, 0);
+  return {
+    hour,
+    tradeCount: trades.length,
+    totalNetPnL: round(totalNetPnL, 2),
+    winRate: trades.length > 0 ? round(trades.filter((trade) => trade.outcome === "win").length / trades.length, 4) : 0,
+    expectancy: trades.length > 0 ? round(totalNetPnL / trades.length, 4) : 0,
   };
 }
 
@@ -652,7 +765,9 @@ export async function runBacktest(
       ? options.modelOverride
       : await storage.getLatestMlModel(userId);
   const usingModelOverride = !!(options && "modelOverride" in options && options.modelOverride);
-  const baseMlThreshold = clamp(options?.mlThreshold ?? normalized.mlThreshold ?? 0.55, 0, 1);
+  // In data_collection mode, drop ML threshold to 0.45 to generate more training examples
+  const defaultMlThreshold = normalized.purpose === "data_collection" ? 0.45 : 0.55;
+  const baseMlThreshold = clamp(options?.mlThreshold ?? normalized.mlThreshold ?? defaultMlThreshold, 0, 1);
   const gateMode = usingModelOverride && options?.gateMode === "rank" ? "rank" : "threshold";
   const mlRole = usingModelOverride && options?.mlRole === "sizer" ? "sizer" : "gate";
   const rankPercentile = clamp(options?.rankPercentile ?? 0.7, 0.01, 0.99);
@@ -794,12 +909,7 @@ export async function runBacktest(
               regime: pending.regime,
               rawEntryPrice,
               filledEntryPrice,
-              stopPrice: pending.side === "long"
-                ? round(rawEntryPrice * (1 - normalized.stopLossPct), 4)
-                : round(rawEntryPrice * (1 + normalized.stopLossPct), 4),
-              takePrice: pending.side === "long"
-                ? round(rawEntryPrice * (1 + normalized.takeProfitPct), 4)
-                : round(rawEntryPrice * (1 - normalized.takeProfitPct), 4),
+              ...resolveExitPrices(rawEntryPrice, pending.side, priorDailyBars, normalized),
               mlProbability: pending.mlProbability,
               confidenceMultiplier: pending.confidenceMultiplier,
               mlFeatures: pending.mlFeatures,
@@ -838,6 +948,16 @@ export async function runBacktest(
           }
 
           for (const strategy of normalized.strategies) {
+            // Gate mean reversion to ranging regime when meanReversionOnlyRanging is enabled
+            if (
+              normalized.meanReversionOnlyRanging &&
+              strategy === "mean_reversion" &&
+              marketRegime != null &&
+              marketRegime.regime !== "ranging"
+            ) {
+              continue;
+            }
+
             const signal = buildStrategySignalForPriceData(strategy, priceData);
             if (!signal || signal.direction === "neutral" || signal.strength < normalized.minSignalStrength) {
               continue;

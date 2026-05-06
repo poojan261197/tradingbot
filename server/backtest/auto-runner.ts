@@ -10,6 +10,9 @@ import {
   startWalkForwardRun,
 } from "./run-manager";
 import { generateTrainingDataFromRun } from "./training-generator";
+import { trainLogisticModel } from "../ml/model-training";
+import { trainSignalOpportunityModel } from "../ml/signal-learning";
+import { prefetchNimForBacktest, clearNimPreSeedCache } from "../nim/nim-feature-generator";
 import type {
   BacktestConfig,
   BacktestRegimeTrend,
@@ -31,6 +34,27 @@ interface AutoTrainingSummary {
   reasons: Record<string, number>;
 }
 
+interface AutoNimPrefetchResult {
+  prefetched: number;
+  skipped: number;
+  errors: number;
+  totalSymbols: number;
+}
+
+interface AutoRetrainResult {
+  sampleSize: number;
+  holdoutAuc: number | null;
+  deploymentReady: boolean;
+  note: string | null;
+}
+
+interface AutoPromoteResult {
+  promoted: boolean;
+  reason: string;
+  previousShadowAuc: number | null;
+  newAuc: number | null;
+}
+
 interface AutoBacktestState {
   enabled: boolean;
   running: boolean;
@@ -48,6 +72,9 @@ interface AutoBacktestState {
   config: BacktestConfig | null;
   walkForwardConfig: WalkForwardConfig | null;
   training: AutoTrainingSummary | null;
+  nimPrefetch: AutoNimPrefetchResult | null;
+  retrain: AutoRetrainResult | null;
+  promote: AutoPromoteResult | null;
 }
 
 const VALID_STRATEGIES = new Set<BacktestStrategy>([
@@ -80,6 +107,9 @@ let state: AutoBacktestState = {
   config: null,
   walkForwardConfig: null,
   training: null,
+  nimPrefetch: null,
+  retrain: null,
+  promote: null,
 };
 
 function envFlag(key: string, fallback = false): boolean {
@@ -260,6 +290,11 @@ function buildAutoBacktestConfig(): BacktestConfig {
     allowedRegimeTypes: envFilteredList("BACKTEST_AUTO_ALLOWED_REGIME_TYPES", VALID_REGIME_TYPES, []),
     allowedRegimeTrends: envFilteredList("BACKTEST_AUTO_ALLOWED_REGIME_TRENDS", VALID_REGIME_TRENDS, ["bullish"]),
     allowedRegimeVolatilities: envFilteredList("BACKTEST_AUTO_ALLOWED_REGIME_VOLATILITIES", VALID_REGIME_VOLATILITIES, ["normal"]),
+    useAtrExits: envFlag("BACKTEST_AUTO_USE_ATR_EXITS", false),
+    atrLookback: envInt("BACKTEST_AUTO_ATR_LOOKBACK", 14, { min: 5, max: 100 }),
+    atrStopMultiplier: envNumber("BACKTEST_AUTO_ATR_STOP_MULTIPLIER", 1.5, { min: 0.5, max: 5 }),
+    atrTpMultiplier: envNumber("BACKTEST_AUTO_ATR_TP_MULTIPLIER", 3.0, { min: 0.5, max: 10 }),
+    purpose: envFlag("BACKTEST_AUTO_DATA_COLLECTION", false) ? "data_collection" : "production",
   };
 }
 
@@ -291,6 +326,9 @@ function cloneState(): AutoBacktestState {
           reasons: { ...state.training.reasons },
         }
       : null,
+    nimPrefetch: state.nimPrefetch ? { ...state.nimPrefetch } : null,
+    retrain: state.retrain ? { ...state.retrain } : null,
+    promote: state.promote ? { ...state.promote } : null,
   };
 }
 
@@ -417,6 +455,52 @@ async function runAutomationPipeline(
   options?: { reuseCompleted?: boolean },
 ): Promise<void> {
   try {
+    // Step 0: NIM pre-fetch — populate real per-symbol NIM features before the replay starts.
+    // Without this, the frozen replay falls back to a dataset mean (a constant) for most bars,
+    // making nim_* features useless for model training.
+    if (envFlag("BACKTEST_AUTO_PREFETCH_NIM", true)) {
+      setState({
+        currentStep: "nim_prefetch",
+        message: `Pre-fetching NIM features for ${config.symbols.length} symbols (this may take several minutes).`,
+      });
+      log(`[AUTO] Starting NIM pre-fetch for ${config.symbols.length} symbols.`, "backtest-auto");
+
+      // Clear stale pre-seed data from a previous run
+      clearNimPreSeedCache();
+
+      let nimDone = 0;
+      const rpmCap = envInt("NIM_REQUESTS_PER_MINUTE", 15, { min: 1, max: 20 });
+
+      try {
+        const result = await prefetchNimForBacktest(config.symbols, {
+          userId,
+          requestsPerMinute: rpmCap,
+          onProgress: (done, total, symbol) => {
+            nimDone = done;
+            setState({
+              message: `NIM pre-fetch: ${done}/${total} — ${symbol}`,
+            });
+          },
+        });
+
+        setState({
+          nimPrefetch: { ...result, totalSymbols: config.symbols.length },
+          message: `NIM pre-fetch complete: ${result.prefetched} symbols ready, ${result.skipped} skipped, ${result.errors} errors.`,
+        });
+        log(
+          `[AUTO] NIM pre-fetch complete: prefetched=${result.prefetched} skipped=${result.skipped} errors=${result.errors}`,
+          "backtest-auto",
+        );
+      } catch (nimErr) {
+        const msg = nimErr instanceof Error ? nimErr.message : String(nimErr);
+        log(`[AUTO] NIM pre-fetch failed (pipeline continues with fallback features): ${msg}`, "backtest-auto");
+        setState({
+          nimPrefetch: { prefetched: nimDone, skipped: config.symbols.length - nimDone, errors: 1, totalSymbols: config.symbols.length },
+          message: `NIM pre-fetch failed: ${msg}. Continuing with fallback features.`,
+        });
+      }
+    }
+
     setState({
       currentStep: "backtest",
       message: `Starting automatic backtest for ${config.symbols.length} symbols.`,
@@ -485,6 +569,120 @@ async function runAutomationPipeline(
         log(`Reusing completed walk-forward run ${walkForward.runId} for identical auto config.`, "backtest-auto");
       } else {
         await waitForJob(userId, "walk_forward", walkForward.runId, log);
+      }
+    }
+
+    // Step: train signal opportunity model from labeled signal outcomes
+    if (envFlag("BACKTEST_AUTO_TRAIN_SIGNAL_MODEL", false)) {
+      setState({
+        currentStep: "signal_model",
+        message: "Training signal opportunity model from labeled signal outcomes.",
+      });
+      try {
+        const signalReport = await trainSignalOpportunityModel(userId, { persist: true });
+        log(
+          `[AUTO] Signal opportunity model: status=${signalReport.status}, sampleSize=${signalReport.sampleSize}, clearSignals=${signalReport.clearSignals}, AUC=${signalReport.candidateAuc ?? "n/a"}`,
+          "backtest-auto",
+        );
+        setState({ message: `Signal model: status=${signalReport.status}, clearSignals=${signalReport.clearSignals}, AUC=${signalReport.candidateAuc?.toFixed(4) ?? "n/a"}.` });
+      } catch (signalModelError) {
+        const msg = signalModelError instanceof Error ? signalModelError.message : String(signalModelError);
+        log(`[AUTO] Signal opportunity model training failed (pipeline continues): ${msg}`, "backtest-auto");
+        setState({ message: `Signal model training failed: ${msg}` });
+      }
+    }
+
+    // Step: retrain logistic model on updated training examples
+    if (envFlag("BACKTEST_AUTO_RETRAIN_MODEL", true) && state.training != null && state.training.inserted > 0) {
+      setState({
+        currentStep: "retrain",
+        message: `Retraining logistic model on updated training examples.`,
+      });
+      try {
+        const report = await trainLogisticModel(userId, { persist: true });
+        const retrainResult: AutoRetrainResult = {
+          sampleSize: report.sampleSize,
+          holdoutAuc: report.candidate?.auc ?? null,
+          deploymentReady: report.deploymentReady,
+          note: report.note ?? null,
+        };
+        setState({
+          retrain: retrainResult,
+          message: `Logistic model retrained: sampleSize=${report.sampleSize}, AUC=${report.candidate?.auc?.toFixed(4) ?? "n/a"}, deploymentReady=${report.deploymentReady}.`,
+        });
+        log(
+          `[AUTO] Logistic model retrained: sampleSize=${report.sampleSize}, holdoutAuc=${report.candidate?.auc ?? "n/a"}, deploymentReady=${report.deploymentReady}`,
+          "backtest-auto",
+        );
+
+        // Step: auto-promote to shadow model if it beats the current shadow
+        if (envFlag("BACKTEST_AUTO_PROMOTE_SHADOW", true)) {
+          const currentShadow = await storage.getLatestMlModel(userId);
+          const currentShadowAuc = currentShadow?.holdoutAuc ?? null;
+          const newAuc = report.candidate?.auc ?? null;
+          const walkForwardRun = await storage.getLatestBacktestRun("walk_forward", userId);
+          const walkForwardResult = walkForwardRun?.resultJson
+            ? (() => { try { return JSON.parse(walkForwardRun.resultJson); } catch { return null; } })()
+            : null;
+          const positiveFoldRatio = walkForwardResult?.consistency?.totalFolds > 0
+            ? walkForwardResult.consistency.positiveFolds / walkForwardResult.consistency.totalFolds
+            : 0;
+          const minPositiveFoldRatio = envNumber("BACKTEST_AUTO_PROMOTE_MIN_FOLD_RATIO", 0.44, { min: 0, max: 1 });
+          const minAuc = envNumber("BACKTEST_AUTO_PROMOTE_MIN_AUC", 0.56, { min: 0.5, max: 1 });
+
+          const shouldPromote =
+            report.deploymentReady &&
+            newAuc != null &&
+            newAuc >= minAuc &&
+            (currentShadowAuc == null || newAuc > currentShadowAuc) &&
+            positiveFoldRatio >= minPositiveFoldRatio;
+
+          if (shouldPromote) {
+            await storage.saveMlRuntimeConfig({
+              shadowModel: "logistic-v2",
+              shadowModeEnabled: 1,
+            }, userId);
+            log(
+              `[AUTO] Promoted logistic-v2 to shadow model: AUC ${newAuc.toFixed(4)} > previous ${currentShadowAuc?.toFixed(4) ?? "none"}, foldRatio ${positiveFoldRatio.toFixed(2)}`,
+              "backtest-auto",
+            );
+            setState({
+              promote: {
+                promoted: true,
+                reason: `AUC ${newAuc.toFixed(4)} beat previous shadow ${currentShadowAuc?.toFixed(4) ?? "none"} and fold ratio ${positiveFoldRatio.toFixed(2)} >= ${minPositiveFoldRatio}`,
+                previousShadowAuc: currentShadowAuc,
+                newAuc,
+              },
+              message: `logistic-v2 auto-promoted to shadow model (AUC ${newAuc.toFixed(4)}).`,
+            });
+          } else {
+            const reason = !report.deploymentReady
+              ? "model not deployment-ready (AUC did not beat heuristic)"
+              : newAuc == null
+                ? "no candidate AUC"
+                : newAuc < minAuc
+                  ? `AUC ${newAuc.toFixed(4)} below floor ${minAuc}`
+                  : currentShadowAuc != null && newAuc <= currentShadowAuc
+                    ? `AUC ${newAuc.toFixed(4)} did not beat current shadow ${currentShadowAuc.toFixed(4)}`
+                    : `fold ratio ${positiveFoldRatio.toFixed(2)} below required ${minPositiveFoldRatio}`;
+            log(`[AUTO] Shadow promotion skipped: ${reason}`, "backtest-auto");
+            setState({
+              promote: {
+                promoted: false,
+                reason,
+                previousShadowAuc: currentShadowAuc,
+                newAuc,
+              },
+            });
+          }
+        }
+      } catch (retrainError) {
+        const retrainMessage = retrainError instanceof Error ? retrainError.message : String(retrainError);
+        log(`[AUTO] Logistic model retrain failed (pipeline continues): ${retrainMessage}`, "backtest-auto");
+        setState({
+          retrain: { sampleSize: 0, holdoutAuc: null, deploymentReady: false, note: retrainMessage },
+          message: `Retrain failed: ${retrainMessage}`,
+        });
       }
     }
 
@@ -633,6 +831,9 @@ export async function queueBacktestAutomation(options?: {
     config,
     walkForwardConfig,
     training: null,
+    nimPrefetch: null,
+    retrain: null,
+    promote: null,
   });
 
   void runAutomationPipeline(userId, config, walkForwardConfig, log, {

@@ -51,6 +51,13 @@ import {
   getMarketIntelligenceSnapshot,
   type MarketIntelligenceSnapshot,
 } from "./data/market-intelligence";
+import {
+  assessConfiguredStrategyGate,
+  createGateCounters,
+  incrementGateCounter,
+  isSymbolExcluded,
+  type GateCounters,
+} from "./strategy-gates";
 
 function parseEnvCommaList(key: string, fallback: string[]): string[] {
   const raw = process.env[key];
@@ -393,6 +400,10 @@ const PENDING_CLOSE_POLL_MS = 10_000;
 const REGIME_REFRESH_MINUTES = parseEnvInt("REGIME_REFRESH_MINUTES", 15, {
   min: 5,
   max: 120,
+});
+const ENGINE_TICK_INTERVAL_MS = parseEnvInt("ENGINE_TICK_INTERVAL_MS", 30_000, {
+  min: 10_000,
+  max: 5 * 60_000,
 });
 let activeTradingEngineUserId = 1;
 
@@ -3813,6 +3824,8 @@ export async function resetCircuitBreakerManually() { await circuitBreaker.reset
 
 let tradingInterval: ReturnType<typeof setInterval> | null = null;
 let pendingCloseInterval: ReturnType<typeof setInterval> | null = null;
+let tradingTickRunning = false;
+let lastSkippedTradingTickLogAt = 0;
 let lastSignalOutcomeRefreshAt = 0;
 let lastRegimeRefreshAt = 0;
 let lastMarketIntelligenceRefreshAt = 0;
@@ -3955,6 +3968,15 @@ export async function startTradingEngine(userId = 1) {
   });
 
   tradingInterval = setInterval(async () => {
+    if (tradingTickRunning) {
+      const now = Date.now();
+      if (now - lastSkippedTradingTickLogAt >= 60_000) {
+        lastSkippedTradingTickLogAt = now;
+        console.warn("[ENGINE] Previous trading tick still running; skipping overlapping tick");
+      }
+      return;
+    }
+    tradingTickRunning = true;
     try {
       // Refresh prices and account state
       await fetchAndCachePrices();
@@ -4034,6 +4056,7 @@ export async function startTradingEngine(userId = 1) {
       );
       const dailyTradeTargetState = buildDailyTradeTargetState(todayTrades.length);
       maybeLogDailyTradeTargetState(dailyTradeTargetState);
+      const opportunityModel = await getLatestSignalOpportunityModelForRuntime(currentEngineUserId());
 
       const symbols: string[] = [
         ...(isOpen ? WATCHLIST_STOCKS : []),
@@ -4047,11 +4070,19 @@ export async function startTradingEngine(userId = 1) {
           })
           : new Map<string, RelativeStrengthRanking>();
 
+      const tickGateCounters: GateCounters = createGateCounters();
+
       for (const symbol of symbols) {
         const priceData = symbol.includes("/")
           ? cachedCryptoData[symbol]
           : cachedStockData[symbol];
         if (!priceData || priceData.price === 0) continue;
+
+        // Symbol exclusion gate — fast path before any signal generation
+        if (isSymbolExcluded(symbol)) {
+          incrementGateCounter(tickGateCounters, "rejected_excluded_symbol");
+          continue;
+        }
 
         // No new US stock/option entries late in the session; persist filtered rows
         // instead of going silent so the dashboard explains why entries stopped.
@@ -4068,7 +4099,6 @@ export async function startTradingEngine(userId = 1) {
         maybeLogRegimeDebug(symbol, marketRegime);
         const relativeStrength = !symbol.includes("/") ? rsRankings.get(symbol) ?? null : null;
         const tradingViewIndicators = getTradingViewIndicatorSnapshot(symbol);
-        const opportunityModel = await getLatestSignalOpportunityModelForRuntime(currentEngineUserId());
         const evaluatedSignals = await Promise.all(strategySignals.map(async (sig) => {
           const runtimeNotes: string[] = [];
           if (relativeStrength && relativeStrength.tier !== "neutral") {
@@ -4147,6 +4177,41 @@ export async function startTradingEngine(userId = 1) {
               shadowSnapshot: null,
             };
           }
+          // Strategy gate: symbol exclusion, strict momentum, regime confidence, uncertain+high-vol
+          const strategyGateAssessment = assessConfiguredStrategyGate({
+            symbol,
+            strategy: sig.strategy,
+            direction: sig.direction as "bullish" | "bearish" | "neutral",
+            price: {
+              rsi: priceData.rsi,
+              changePct: priceData.changePct,
+              volume: priceData.volume,
+            },
+            regime: marketRegime,
+          });
+          incrementGateCounter(tickGateCounters, strategyGateAssessment.code);
+          if (!strategyGateAssessment.allowed) {
+            const blockedSignal: StrategySignal = {
+              ...sig,
+              reason: `${sig.reason} [${strategyGateAssessment.reason}]`,
+              relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+              relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            };
+            return {
+              signal: blockedSignal,
+              allowed: false,
+              status: "filtered" as const,
+              direction: "neutral" as const,
+              strength: 0,
+              mlProbability: null,
+              reason: appendRegimeContext(
+                `FILTERED: ${strategyGateAssessment.reason}. ${blockedSignal.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot: null,
+            };
+          }
+
           if (sig.strategy === "options" && getTorontoHour() >= OPTIONS_CUTOFF_HOUR) {
             const blockedSignal: StrategySignal = {
               ...sig,
@@ -4534,8 +4599,10 @@ export async function startTradingEngine(userId = 1) {
       }
     } catch (error) {
       console.error("Trading engine error:", error);
+    } finally {
+      tradingTickRunning = false;
     }
-  }, 30000); // Run every 30 seconds
+  }, ENGINE_TICK_INTERVAL_MS);
 
   pendingCloseInterval = setInterval(() => {
     void checkPendingCloseOrders().catch((error) => {
@@ -4548,6 +4615,7 @@ export function stopTradingEngine() {
   if (tradingInterval) {
     clearInterval(tradingInterval);
     tradingInterval = null;
+    tradingTickRunning = false;
     console.log("Trading engine stopped");
   }
   if (pendingCloseInterval) {

@@ -300,6 +300,7 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | `BREAKER_RESET_COOLDOWN_MINUTES` | Legacy/manual-reset knob; runtime now defaults this to `0` so reset resumes immediately |
 | `STARTUP_WARMUP_SECONDS` | Startup safe-mode delay before new entries |
 | `RESTART_ENTRY_BLOCK_MINUTES` | Extra restart entry block window |
+| `ENGINE_TICK_INTERVAL_MS` | Trading-engine loop interval; overlapping ticks are skipped |
 | `ML_PREDICTION_THRESHOLD` | Minimum ML probability to allow a trade |
 | `ML_EXPLORATION_RATE` | Fraction of logistic-skipped trades allowed through for data collection |
 | `ML_UNCERTAIN_EXPLORATION_RATE` | Higher exploration rate used while regime is uncertain |

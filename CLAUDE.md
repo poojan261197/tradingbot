@@ -1,5 +1,42 @@
 # TradeBot AI - Claude Development Notes
 
+## Active Work Log - Live Signal Flow and Backtest Automation Fixes
+
+2026-05-06:
+- Important live-ops constraint: market was open and `C:\tradebot\trading-bot` was actively trading during this pass. Do not restart, deploy, or edit live runtime code during market hours unless the user explicitly asks; documentation-only updates are safe.
+- Live signal-flow incident:
+  - production signals had stopped advancing after the morning updates
+  - the live process was running from `C:\tradebot\trading-bot`, not the OneDrive workspace copy
+  - the blocker was tiny leftover crypto positions/trades stored as no-slash symbols such as `BCHUSD`, `BTCUSD`, `LTCUSD`, and `ETHUSD`
+  - older cleanup logic used `symbol.includes("/")` to decide whether something was crypto, so no-slash crypto rows were treated like stock/equity rows during end-of-day and sync cleanup
+  - Alpaca rejected those cleanup orders with crypto order errors, which left the engine stuck around cleanup/reconciliation instead of continuing normal signal flow
+- Live repair applied in production:
+  - classify crypto positions/trades by tracked trade type and broker `asset_class`, not only by slash-form symbols
+  - detect dust-sized broker crypto residuals and reconcile/skip them instead of repeatedly submitting invalid close orders
+  - make end-of-day flatten and stale-position sync use the crypto classification helper
+  - add a trading tick non-overlap guard so a slow tick cannot stack more live ticks on top of itself
+  - add `ENGINE_TICK_INTERVAL_MS` as the configurable engine interval, defaulting to `30000`
+  - load the latest signal-opportunity model once per tick instead of once per symbol
+- Verification after the production worker restart:
+  - live worker restarted cleanly as PID `14316`
+  - fresh signals resumed, advancing to `2026-05-06T13:50:36Z`
+  - same-day signal count reached `2889`
+  - new live stock trades were opened for `BAC`, `BMO`, and `CP`
+  - `npm.cmd run check` passed in both the workspace and `C:\tradebot\trading-bot`
+- Backtest and research automation updates currently in the workspace:
+  - auto-pipeline can prefetch NIM features, run backtest, run walk-forward, generate training rows, retrain models, and conditionally promote/update shadow model state
+  - nightly backtest scheduler is wired through `server/engine-worker.ts` and gated by `BACKTEST_NIGHTLY_HOUR`
+  - backtest config supports ATR dynamic exits, data-collection mode, and optional mean-reversion-only-ranging gating
+  - backtest summaries now include by-symbol, by-exit-reason, and by-entry-hour breakdowns
+  - live-readiness now reports how long it has been since the last profitable walk-forward
+  - Backtest UI exposes ATR/data-collection controls, richer diagnostics, LightGBM evaluation, NIM prefetch status, retrain status, and shadow-promotion status
+  - NIM frozen replay now checks exact historical rows first, then pre-seeded per-symbol NIM features, then dataset means
+  - model training now deduplicates training trades by strategy and entry-minute key before preparing samples
+- Operational note:
+  - if signals stall again, first check live DB latest signal timestamp, open trades, broker dust positions, and the current process path
+  - avoid assuming the OneDrive workspace is the live runtime; verify whether production is running from `C:\tradebot\trading-bot`
+  - during market hours, prefer observation and documentation unless the user explicitly approves intervention
+
 ## Active Work Log - NIM Feature Quality Pass
 
 2026-04-29:

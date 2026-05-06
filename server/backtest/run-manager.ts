@@ -274,13 +274,16 @@ export async function startBacktestRun(
         config,
         userId,
         progress,
-        config.useLatestModel === false
-          ? {
+        // useLatestModel must be explicitly true to use the stored logistic model.
+        // Default (undefined) uses heuristic-v1 to avoid compressed logistic scores
+        // blocking all entries when the model is not yet performant.
+        config.useLatestModel === true
+          ? undefined
+          : {
               modelOverride: null,
-              modelLabel: "heuristic-v1 forced manual replay",
+              modelLabel: "heuristic-v1 (useLatestModel not set)",
               mlThreshold: config.mlThreshold,
-            }
-          : undefined,
+            },
       ),
   );
 }

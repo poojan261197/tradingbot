@@ -1,6 +1,8 @@
 import type { Express, Request } from "express";
 import { type Server } from "http";
 import { z } from "zod";
+import { spawn } from "child_process";
+import { join } from "path";
 import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
 import { isValidCalendarDayParam, torontoDayUtcRange, torontoTodayYmd } from "@shared/toronto-time";
 import { storage } from "./storage";
@@ -1955,6 +1957,45 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         error: "Promotion failed",
         message: (err as Error).message,
       });
+    }
+  });
+
+  app.get("/api/admin/ml/lightgbm-evaluate", requireAuth, async (req, res) => {
+    try {
+        const dataset = (req.query["dataset"] as string | undefined) ?? "run37_42_unique";
+        const allowedDatasets = new Set(["run37", "run42", "run37_42_unique", "nim_all_unique"]);
+        if (!allowedDatasets.has(dataset)) {
+          return res.status(400).json({ error: "Invalid dataset. Use: run37, run42, run37_42_unique, nim_all_unique" });
+        }
+        const sidecarDir = join(process.cwd(), "server", "ml", "python-sidecar");
+        const dbPath = join(process.cwd(), "data", "trading-agent.db");
+        const python = process.platform === "win32" ? join(sidecarDir, ".venv", "Scripts", "python.exe") : join(sidecarDir, ".venv", "bin", "python");
+        const scriptPath = join(sidecarDir, "evaluate_lightgbm.py");
+
+        const output = await new Promise<string>((resolve, reject) => {
+          const proc = spawn(python, [scriptPath, "--db", dbPath, "--dataset", dataset], {
+            cwd: sidecarDir,
+            timeout: 120_000,
+          });
+          const chunks: Buffer[] = [];
+          const errChunks: Buffer[] = [];
+          proc.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+          proc.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+          proc.on("close", (code) => {
+            if (code !== 0) {
+              reject(new Error(`LightGBM evaluate exited ${code}: ${Buffer.concat(errChunks).toString().slice(0, 500)}`));
+            } else {
+              resolve(Buffer.concat(chunks).toString());
+            }
+          });
+          proc.on("error", reject);
+        });
+
+        const report = JSON.parse(output) as Record<string, unknown>;
+        res.json({ ok: true, dataset, report });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: "LightGBM evaluate failed", message: msg });
     }
   });
 

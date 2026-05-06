@@ -9,6 +9,7 @@ import {
   applyUserTuningSettingsToEnv,
   ensureTuningKeysExist,
 } from "./tuning-config";
+import { queueBacktestAutomation } from "./backtest/auto-runner";
 
 type WorkerMessage =
   | { type: "started"; userId: number }
@@ -49,6 +50,7 @@ let snapshotTimer: ReturnType<typeof setInterval> | null = null;
 let signalHealthCacheTimer: ReturnType<typeof setInterval> | null = null;
 let mlSummaryCacheTimer: ReturnType<typeof setInterval> | null = null;
 let canadaPaperTimer: ReturnType<typeof setInterval> | null = null;
+let nightlyBacktestTimer: ReturnType<typeof setInterval> | null = null;
 let shuttingDown = false;
 let tradingEngine: Awaited<typeof import("./trading-engine")> | null = null;
 
@@ -81,6 +83,40 @@ function startDashboardCacheRefreshers(): void {
       console.warn(`[CACHE] ML summary refresh failed: ${error instanceof Error ? error.message : String(error)}`);
     });
   }, 60_000);
+}
+
+function startNightlyBacktestScheduler(): void {
+  const nightlyHour = parseInt(process.env.BACKTEST_NIGHTLY_HOUR ?? "", 10);
+  if (!Number.isFinite(nightlyHour) || nightlyHour < 0 || nightlyHour > 23) return;
+  if (process.env.BACKTEST_AUTO_RUN === "1" || process.env.BACKTEST_AUTO_RUN === "true") return;
+
+  // Check every minute whether we've crossed the nightly trigger hour in Toronto time
+  let lastTriggeredDate: string | null = null;
+  nightlyBacktestTimer = setInterval(() => {
+    const now = new Date();
+    const torontoParts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Toronto",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(now);
+    const year = torontoParts.find((p) => p.type === "year")?.value ?? "";
+    const month = torontoParts.find((p) => p.type === "month")?.value ?? "";
+    const day = torontoParts.find((p) => p.type === "day")?.value ?? "";
+    const hour = Number(torontoParts.find((p) => p.type === "hour")?.value ?? "-1");
+    const dateKey = `${year}-${month}-${day}`;
+
+    if (hour === nightlyHour && lastTriggeredDate !== dateKey) {
+      lastTriggeredDate = dateKey;
+      void queueBacktestAutomation({ userId, reason: "nightly_schedule" }).catch((error) => {
+        console.warn(`[NIGHTLY] Backtest auto-pipeline failed to start: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+  }, 60_000);
+  nightlyBacktestTimer.unref?.();
+  console.log(`[NIGHTLY] Nightly backtest scheduler armed for ${nightlyHour}:00 Toronto time.`);
 }
 
 function startCanadaPaperRefresher(): void {
@@ -119,6 +155,10 @@ async function shutdown(): Promise<void> {
     clearInterval(canadaPaperTimer);
     canadaPaperTimer = null;
   }
+  if (nightlyBacktestTimer) {
+    clearInterval(nightlyBacktestTimer);
+    nightlyBacktestTimer = null;
+  }
   try {
     tradingEngine?.stopTradingEngine();
     send({ type: "stopped", userId });
@@ -137,6 +177,7 @@ async function main(): Promise<void> {
   await publishSnapshot();
   startDashboardCacheRefreshers();
   startCanadaPaperRefresher();
+  startNightlyBacktestScheduler();
   snapshotTimer = setInterval(() => {
     void publishSnapshot();
   }, 10_000);

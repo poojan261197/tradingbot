@@ -55,6 +55,19 @@ export interface BacktestConfig {
   allowedRegimeTypes?: BacktestRegimeType[];
   allowedRegimeTrends?: BacktestRegimeTrend[];
   allowedRegimeVolatilities?: BacktestRegimeVolatility[];
+  meanReversionOnlyRanging?: boolean;
+  /** Use ATR-based dynamic exits instead of fixed pct stop/take. Default false. */
+  useAtrExits?: boolean;
+  /** ATR lookback in daily bars for stop/take sizing. Default 14. */
+  atrLookback?: number;
+  /** Stop = atrStopMultiplier × ATR below entry. Default 1.5. */
+  atrStopMultiplier?: number;
+  /** Take = atrTpMultiplier × ATR above entry. Default 3.0. */
+  atrTpMultiplier?: number;
+  /** Minimum stop distance as fraction of price when ATR is unavailable. Default = stopLossPct. */
+  atrMinStopPct?: number;
+  /** data_collection: loosens gates to generate training rows; production: normal gating. */
+  purpose?: "production" | "data_collection";
 }
 
 export interface WalkForwardFoldModelSummary {
@@ -77,6 +90,24 @@ export interface StrategyBacktestSummary {
 }
 
 export interface RegimeBacktestSummary extends StrategyBacktestSummary {}
+
+export interface SymbolBacktestSummary extends StrategyBacktestSummary {}
+
+export interface ExitReasonBacktestSummary {
+  tradeCount: number;
+  totalNetPnL: number;
+  winRate: number;
+  expectancy: number;
+  avgHoldBars: number;
+}
+
+export interface HourBacktestSummary {
+  hour: number;
+  tradeCount: number;
+  totalNetPnL: number;
+  winRate: number;
+  expectancy: number;
+}
 
 export interface MonthlyBacktestSummary {
   month: string;
@@ -120,6 +151,9 @@ export interface BacktestResultSummary {
   byStrategy: Record<string, StrategyBacktestSummary>;
   byRegime: Record<string, RegimeBacktestSummary>;
   byMonth: Record<string, MonthlyBacktestSummary>;
+  bySymbol: Record<string, SymbolBacktestSummary>;
+  byExitReason: Record<string, ExitReasonBacktestSummary>;
+  byHour: Record<string, HourBacktestSummary>;
 }
 
 export interface BacktestResult {
@@ -197,6 +231,8 @@ export interface LiveReadinessReport {
   }>;
   blockers: string[];
   recommendations: string[];
+  weeksSinceLastProfitableWalkForward: number | null;
+  lastProfitableWalkForwardAt: string | null;
 }
 
 export interface GenerateTrainingDataOptions {

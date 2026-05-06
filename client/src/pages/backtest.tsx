@@ -60,6 +60,9 @@ interface BacktestResultPayload {
     byStrategy: Record<string, { tradeCount: number; winRate: number; totalNetPnL: number; expectancy: number; profitFactor: number }>;
     byRegime: Record<string, { tradeCount: number; winRate: number; totalNetPnL: number; expectancy: number; profitFactor: number }>;
     byMonth: Record<string, { month: string; tradeCount: number; totalNetPnL: number; winRate: number; expectancy: number }>;
+    bySymbol: Record<string, { tradeCount: number; winRate: number; totalNetPnL: number; expectancy: number; profitFactor: number }>;
+    byExitReason: Record<string, { tradeCount: number; totalNetPnL: number; winRate: number; expectancy: number; avgHoldBars: number }>;
+    byHour: Record<string, { hour: number; tradeCount: number; totalNetPnL: number; winRate: number; expectancy: number }>;
   };
 }
 
@@ -145,6 +148,8 @@ interface LiveReadinessReport {
   }>;
   blockers: string[];
   recommendations: string[];
+  weeksSinceLastProfitableWalkForward: number | null;
+  lastProfitableWalkForwardAt: string | null;
 }
 
 interface AutoBacktestStatus {
@@ -166,6 +171,9 @@ interface AutoBacktestStatus {
     strategies: StrategyKey[];
   } | null;
   training: { inserted: number; skipped: number } | null;
+  nimPrefetch: { prefetched: number; skipped: number; errors: number; totalSymbols: number } | null;
+  retrain: { sampleSize: number; holdoutAuc: number | null; deploymentReady: boolean; note: string | null } | null;
+  promote: { promoted: boolean; reason: string; previousShadowAuc: number | null; newAuc: number | null } | null;
 }
 
 const STRATEGY_OPTIONS: StrategyKey[] = ["momentum", "mean_reversion", "sentiment", "options"];
@@ -217,6 +225,13 @@ export default function BacktestPage() {
     sentiment: false,
     options: false,
   });
+  const [meanReversionOnlyRanging, setMeanReversionOnlyRanging] = useState(false);
+  const [useAtrExits, setUseAtrExits] = useState(false);
+  const [atrLookback, setAtrLookback] = useState("14");
+  const [atrStopMultiplier, setAtrStopMultiplier] = useState("1.5");
+  const [atrTpMultiplier, setAtrTpMultiplier] = useState("3.0");
+  const [purposeDataCollection, setPurposeDataCollection] = useState(false);
+  const [lgbmDataset, setLgbmDataset] = useState("run37_42_unique");
 
   const backtestStatusQuery = useQuery<BacktestStatusPayload | null>({
     queryKey: ["/api/backtest/status?kind=backtest"],
@@ -283,6 +298,16 @@ export default function BacktestPage() {
     refetchInterval: (query) => (query.state.data?.running ? 3000 : false),
   });
 
+  const lgbmQuery = useQuery<{ ok: boolean; dataset: string; report: Record<string, unknown> } | null>({
+    queryKey: ["/api/admin/ml/lightgbm-evaluate", lgbmDataset],
+    queryFn: async () => {
+      const res = await apiRequest("GET", `/api/admin/ml/lightgbm-evaluate?dataset=${lgbmDataset}`);
+      if (!res.ok) return null;
+      return res.json();
+    },
+    enabled: false,
+  });
+
   const buildBacktestPayload = () => ({
     symbols: symbols
       .split(/[,\n]/)
@@ -309,6 +334,12 @@ export default function BacktestPage() {
     excludeBearishRegimes,
     allowedRegimeTrends: requireBullishNormalRegime ? ["bullish"] : undefined,
     allowedRegimeVolatilities: requireBullishNormalRegime ? ["normal"] : undefined,
+    meanReversionOnlyRanging,
+    useAtrExits,
+    atrLookback: Number(atrLookback),
+    atrStopMultiplier: Number(atrStopMultiplier),
+    atrTpMultiplier: Number(atrTpMultiplier),
+    purpose: purposeDataCollection ? "data_collection" : "production",
   });
 
   const runBacktest = useMutation({
@@ -451,9 +482,12 @@ export default function BacktestPage() {
               ) : null}
             </div>
             <div className="flex flex-wrap items-center gap-3">
+              <MiniStat label="NIM Pre-fetch" value={autoStatus?.nimPrefetch ? `${autoStatus.nimPrefetch.prefetched}/${autoStatus.nimPrefetch.totalSymbols}` : "--"} />
               <MiniStat label="Backtest Run" value={autoStatus?.backtestRunId ? `#${autoStatus.backtestRunId}` : "--"} />
               <MiniStat label="Walk-Forward" value={autoStatus?.walkForwardRunId ? `#${autoStatus.walkForwardRunId}` : "--"} />
               <MiniStat label="Training Rows" value={autoStatus?.training ? String(autoStatus.training.inserted) : "--"} />
+              <MiniStat label="Retrain AUC" value={autoStatus?.retrain?.holdoutAuc != null ? autoStatus.retrain.holdoutAuc.toFixed(4) : "--"} />
+              <MiniStat label="Shadow Promote" value={autoStatus?.promote != null ? (autoStatus.promote.promoted ? "✓ yes" : "✗ no") : "--"} />
               <Button onClick={() => startAutoPipeline.mutate()} disabled={autoStatus?.running || startAutoPipeline.isPending}>
                 {autoStatus?.running ? "Running" : "Run Auto Pipeline"}
               </Button>
@@ -556,6 +590,40 @@ export default function BacktestPage() {
                 </div>
               </div>
 
+              {/* ATR dynamic exits */}
+              <div className="space-y-3 rounded-md border border-border/60 p-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <Label htmlFor="useAtrExits" className="text-sm">ATR Dynamic Exits</Label>
+                    <p className="text-[11px] text-muted-foreground">Stop/TP adapt to actual volatility</p>
+                  </div>
+                  <Checkbox id="useAtrExits" checked={useAtrExits} onCheckedChange={(v) => setUseAtrExits(v === true)} />
+                </div>
+                {useAtrExits && (
+                  <div className="grid gap-3 md:grid-cols-3">
+                    <div className="space-y-2">
+                      <Label htmlFor="atrLookback">ATR Lookback</Label>
+                      <Input id="atrLookback" value={atrLookback} onChange={(e) => setAtrLookback(e.target.value)} />
+                    </div>
+                    <div className="space-y-2">
+                      <Label htmlFor="atrStopMultiplier">Stop × ATR</Label>
+                      <Input id="atrStopMultiplier" value={atrStopMultiplier} onChange={(e) => setAtrStopMultiplier(e.target.value)} />
+                    </div>
+                    <div className="space-y-2">
+                      <Label htmlFor="atrTpMultiplier">TP × ATR</Label>
+                      <Input id="atrTpMultiplier" value={atrTpMultiplier} onChange={(e) => setAtrTpMultiplier(e.target.value)} />
+                    </div>
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <div>
+                    <Label htmlFor="purposeDataCollection" className="text-sm">Data Collection Mode</Label>
+                    <p className="text-[11px] text-muted-foreground">Loosen gates to generate more training rows</p>
+                  </div>
+                  <Checkbox id="purposeDataCollection" checked={purposeDataCollection} onCheckedChange={(v) => setPurposeDataCollection(v === true)} />
+                </div>
+              </div>
+
               <div className="space-y-3 rounded-md border border-border/60 p-3">
                 <div className="flex items-center justify-between gap-3">
                   <Label htmlFor="marketHoursOnly">Market Hours</Label>
@@ -628,6 +696,17 @@ export default function BacktestPage() {
                       <span>{strategy}</span>
                     </label>
                   ))}
+                </div>
+                <div className="flex items-center justify-between gap-3 rounded-md border border-border/60 px-3 py-2">
+                  <div>
+                    <Label htmlFor="meanReversionOnlyRanging" className="text-sm">Mean Rev. → Ranging Only</Label>
+                    <p className="text-[11px] text-muted-foreground">Gate mean reversion to ranging regime</p>
+                  </div>
+                  <Checkbox
+                    id="meanReversionOnlyRanging"
+                    checked={meanReversionOnlyRanging}
+                    onCheckedChange={(checked) => setMeanReversionOnlyRanging(checked === true)}
+                  />
                 </div>
               </div>
 
@@ -809,11 +888,15 @@ export default function BacktestPage() {
                     </TableHeader>
                     <TableBody>
                       {latestWalkForward?.folds.map((fold) => (
-                        <TableRow key={fold.foldNumber}>
+                        <TableRow key={fold.foldNumber} className={fold.testResult.summary.totalTrades < 5 ? "opacity-50" : ""}>
                           <TableCell>{fold.foldNumber}</TableCell>
                           <TableCell>{fold.trainStart} to {fold.trainEnd}</TableCell>
                           <TableCell>{fold.testStart} to {fold.testEnd}</TableCell>
-                          <TableCell>{fold.testResult.summary.totalTrades}</TableCell>
+                          <TableCell>
+                            {fold.testResult.summary.totalTrades < 5 ? (
+                              <span className="text-yellow-400">{fold.testResult.summary.totalTrades} ⚠</span>
+                            ) : fold.testResult.summary.totalTrades}
+                          </TableCell>
                           <TableCell>
                             <Badge variant={fold.foldModel.status === "trained" ? "default" : "secondary"}>
                               {fold.foldModel.status === "trained"
@@ -828,6 +911,14 @@ export default function BacktestPage() {
                       ))}
                     </TableBody>
                   </Table>
+                  {latestWalkForward && (() => {
+                    const thinFolds = latestWalkForward.folds.filter((fold) => fold.testResult.summary.totalTrades < 5).length;
+                    return thinFolds > 0 ? (
+                      <div className="mt-2 rounded-md border border-yellow-600/40 bg-yellow-950/30 px-3 py-2 text-xs text-yellow-400">
+                        ⚠ {thinFolds} of {latestWalkForward.folds.length} folds have fewer than 5 test trades — those fold results are unreliable.
+                      </div>
+                    ) : null;
+                  })()}
                 </CardContent>
               </Card>
 
@@ -836,6 +927,22 @@ export default function BacktestPage() {
                   <CardTitle>Live Readiness</CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-3">
+                  {readinessQuery.data?.weeksSinceLastProfitableWalkForward != null ? (
+                    <div className={`rounded-md border px-3 py-2 text-sm ${
+                      readinessQuery.data.weeksSinceLastProfitableWalkForward <= 4
+                        ? "border-green-600/40 bg-green-950/30 text-green-400"
+                        : readinessQuery.data.weeksSinceLastProfitableWalkForward <= 8
+                          ? "border-yellow-600/40 bg-yellow-950/30 text-yellow-400"
+                          : "border-red-600/40 bg-red-950/30 text-red-400"
+                    }`}>
+                      Last profitable walk-forward: {readinessQuery.data.weeksSinceLastProfitableWalkForward.toFixed(1)} weeks ago
+                      {readinessQuery.data.lastProfitableWalkForwardAt ? ` (${readinessQuery.data.lastProfitableWalkForwardAt.slice(0, 10)})` : ""}
+                    </div>
+                  ) : (
+                    <div className="rounded-md border border-border/50 px-3 py-2 text-sm text-muted-foreground">
+                      No profitable walk-forward run on record yet.
+                    </div>
+                  )}
                   <div className="flex items-center gap-2">
                     <Badge variant={readinessQuery.data?.ready ? "default" : "destructive"}>
                       {readinessQuery.data?.ready ? "READY FOR MICRO-LIVE" : "NOT READY"}
@@ -864,6 +971,138 @@ export default function BacktestPage() {
                 </CardContent>
               </Card>
             </div>
+
+            {/* Symbol ranking, exit reason, entry hour breakdowns */}
+            {latestBacktest && (
+              <div className="grid gap-6 xl:grid-cols-3">
+                <Card className="border-border/60 bg-card/70">
+                  <CardHeader>
+                    <CardTitle>Symbol Rankings</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Symbol</TableHead>
+                          <TableHead>Trades</TableHead>
+                          <TableHead>Win%</TableHead>
+                          <TableHead>Net P&amp;L</TableHead>
+                          <TableHead>PF</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {Object.entries(latestBacktest.summary.bySymbol ?? {}).slice(0, 20).map(([symbol, row]) => (
+                          <TableRow key={symbol}>
+                            <TableCell className="font-mono text-xs">{symbol}</TableCell>
+                            <TableCell>{row.tradeCount}</TableCell>
+                            <TableCell>{formatPct(row.winRate)}</TableCell>
+                            <TableCell className={row.totalNetPnL >= 0 ? "text-green-400" : "text-red-400"}>{formatCurrency(row.totalNetPnL)}</TableCell>
+                            <TableCell>{formatNumber(row.profitFactor, 2)}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </CardContent>
+                </Card>
+
+                <Card className="border-border/60 bg-card/70">
+                  <CardHeader>
+                    <CardTitle>Exit Reason Breakdown</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Exit</TableHead>
+                          <TableHead>Trades</TableHead>
+                          <TableHead>Win%</TableHead>
+                          <TableHead>Net P&amp;L</TableHead>
+                          <TableHead>Avg Hold</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {Object.entries(latestBacktest.summary.byExitReason ?? {}).map(([reason, row]) => (
+                          <TableRow key={reason}>
+                            <TableCell className="text-xs">{reason.replace(/_/g, " ")}</TableCell>
+                            <TableCell>{row.tradeCount}</TableCell>
+                            <TableCell>{formatPct(row.winRate)}</TableCell>
+                            <TableCell className={row.totalNetPnL >= 0 ? "text-green-400" : "text-red-400"}>{formatCurrency(row.totalNetPnL)}</TableCell>
+                            <TableCell>{row.avgHoldBars}b</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </CardContent>
+                </Card>
+
+                <Card className="border-border/60 bg-card/70">
+                  <CardHeader>
+                    <CardTitle>Entry Hour P&amp;L (UTC)</CardTitle>
+                  </CardHeader>
+                  <CardContent className="h-64">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={Object.values(latestBacktest.summary.byHour ?? {}).sort((a, b) => a.hour - b.hour)}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border) / 0.3)" />
+                        <XAxis dataKey="hour" tickFormatter={(h) => `${h}:00`} />
+                        <YAxis tickFormatter={(v) => `$${Math.round(v)}`} />
+                        <Tooltip formatter={(value: number) => formatCurrency(value)} labelFormatter={(h) => `Hour ${h}:00 UTC`} />
+                        <Bar dataKey="totalNetPnL" fill="hsl(var(--primary))" radius={[3, 3, 0, 0]} />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </CardContent>
+                </Card>
+              </div>
+            )}
+
+            {/* LightGBM Feature Importance Panel */}
+            <Card className="border-border/60 bg-card/70">
+              <CardHeader>
+                <CardTitle>LightGBM Feature Importance</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="flex flex-wrap items-center gap-3">
+                  <select
+                    value={lgbmDataset}
+                    onChange={(e) => setLgbmDataset(e.target.value)}
+                    className="rounded-md border border-border/60 bg-background px-3 py-1.5 text-sm"
+                  >
+                    <option value="run37_42_unique">run37+42 unique</option>
+                    <option value="run37">run37</option>
+                    <option value="run42">run42</option>
+                    <option value="nim_all_unique">nim_all_unique</option>
+                  </select>
+                  <Button variant="outline" size="sm" onClick={() => lgbmQuery.refetch()} disabled={lgbmQuery.isFetching}>
+                    {lgbmQuery.isFetching ? "Running..." : "Evaluate LightGBM"}
+                  </Button>
+                  {lgbmQuery.data && (
+                    <span className="text-xs text-muted-foreground">
+                      LGB AUC: {(lgbmQuery.data.report.lightgbm as any)?.test_auc ?? "--"} | Heuristic AUC: {(lgbmQuery.data.report.heuristic_baseline as any)?.test_auc ?? "--"} | Rows: {lgbmQuery.data.report.rows as number}
+                    </span>
+                  )}
+                </div>
+                {lgbmQuery.data && Array.isArray((lgbmQuery.data.report.lightgbm as any)?.top_features) && (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Feature</TableHead>
+                        <TableHead>Importance</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {((lgbmQuery.data.report.lightgbm as any).top_features as Array<{ feature: string; importance: number }>).map((f) => (
+                        <TableRow key={f.feature}>
+                          <TableCell className="font-mono text-xs">{f.feature}</TableCell>
+                          <TableCell>{f.importance}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+                {lgbmQuery.isError && (
+                  <div className="text-sm text-red-400">LightGBM sidecar not available. Ensure the Python venv is set up in server/ml/python-sidecar/.</div>
+                )}
+              </CardContent>
+            </Card>
 
             <Card className="border-border/60 bg-card/70">
               <CardHeader>
