@@ -20,6 +20,8 @@ import type {
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
   InsertMlRuntimeConfig,
+  ModelPromotionRow,
+  InsertModelPromotion,
   CircuitBreakerStateRow,
   InsertCircuitBreakerState,
   DeferredLiquidationRow,
@@ -38,8 +40,52 @@ import type {
   SignalHealthCacheRow,
   ExternalDataCacheRow,
   InsertExternalDataCache,
+  HistoricalBarCacheRow,
+  InsertHistoricalBarCache,
+  ResearchMarketBarRow,
+  InsertResearchMarketBar,
+  ResearchEventRow,
+  InsertResearchEvent,
+  BacktestRunRow,
+  InsertBacktestRun,
+  StrategyExperimentRow,
+  InsertStrategyExperiment,
+  StrategyTournamentRunRow,
+  InsertStrategyTournamentRun,
+  StrategySweepRunRow,
+  InsertStrategySweepRun,
+  StrategySweepVariantRow,
+  InsertStrategySweepVariant,
+  ExecutionCostProfileRow,
+  InsertExecutionCostProfile,
+  PaperOrderTelemetryRow,
+  InsertPaperOrderTelemetry,
+  BacktestTrainingExampleRow,
+  InsertBacktestTrainingExample,
+  StrategyAllocationHistoryRow,
+  InsertStrategyAllocationHistory,
+  EnsemblePredictionRow,
+  InsertEnsemblePrediction,
+  ModelPerformanceHistoryRow,
+  InsertModelPerformanceHistory,
+  StrategyHealthMetricsRow,
+  InsertStrategyHealthMetrics,
+  PortfolioOptimizationHistoryRow,
+  InsertPortfolioOptimizationHistory,
+  TradeRationaleRow,
+  InsertTradeRationale,
+  RegimeTransitionEventRow,
+  InsertRegimeTransitionEvent,
+  PaperStrategyActivationRow,
+  InsertPaperStrategyActivation,
+  PaperValidationReportRow,
+  InsertPaperValidationReport,
 } from "@shared/schema";
 import type { MarketRegimeSnapshot } from "./regime/market-regime";
+import type {
+  BacktestRunKind,
+  BacktestRunProgress,
+} from "./backtest/types";
 
 export interface MlReadinessStats {
   totalClosed: number;
@@ -121,7 +167,16 @@ export interface IStorage {
   createSignal(signal: InsertSignal, userId?: number): Promise<Signal>;
   updateSignal(id: number, updates: Partial<Signal>, userId?: number): Promise<Signal | undefined>;
   getSignalById(id: number, userId?: number): Promise<Signal | undefined>;
-  getSignalsPendingOutcomeResolution(beforeIso: string, limit?: number, userId?: number): Promise<Signal[]>;
+  getSignalsPendingOutcomeResolution(
+    beforeIso: string,
+    limit?: number,
+    userId?: number,
+    options?: {
+      actionableOnly?: boolean;
+      statuses?: string[];
+      strategies?: string[];
+    },
+  ): Promise<Signal[]>;
   getResolvedSignals(limit?: number, userId?: number): Promise<Signal[]>;
   getSignalHealth(userId?: number): Promise<SignalHealth>;
   getSignalHealthCache(userId: number): Promise<Pick<SignalHealthCacheRow, "payload" | "computedAt"> | null>;
@@ -194,6 +249,8 @@ export interface IStorage {
 
   getMlRuntimeConfig(userId?: number): Promise<MlRuntimeConfigRow>;
   saveMlRuntimeConfig(config: Partial<InsertMlRuntimeConfig>, userId?: number): Promise<MlRuntimeConfigRow>;
+  createModelPromotion(promotion: InsertModelPromotion, userId?: number): Promise<ModelPromotionRow>;
+  getRecentModelPromotions(limit?: number, userId?: number): Promise<ModelPromotionRow[]>;
   getMlSummaryCache(userId: number): Promise<Pick<MlSummaryCacheRow, "payload" | "computedAt"> | null>;
   setMlSummaryCache(userId: number, payload: string): Promise<void>;
   getExternalDataCache(
@@ -232,4 +289,275 @@ export interface IStorage {
   upsertReconciliationStatus(userId: number, entry: InsertReconciliationLog): Promise<void>;
   getLatestReconciliation(userId: number): Promise<ReconciliationLogRow | null>;
   getReconciliationHistory(userId: number, limit: number): Promise<ReconciliationLogRow[]>;
+
+  getHistoricalBars(
+    userId: number,
+    symbol: string,
+    timeframe: string,
+    startIso: string,
+    endIso: string,
+  ): Promise<HistoricalBarCacheRow[]>;
+  upsertHistoricalBars(
+    userId: number,
+    rows: Array<InsertHistoricalBarCache>,
+  ): Promise<number>;
+  getResearchMarketBars(
+    userId: number,
+    params: {
+      symbol: string;
+      timeframe: string;
+      source?: string;
+      startIso: string;
+      endIso: string;
+    },
+  ): Promise<ResearchMarketBarRow[]>;
+  upsertResearchMarketBars(
+    userId: number,
+    rows: Array<InsertResearchMarketBar>,
+  ): Promise<number>;
+  getResearchEvents(
+    userId: number,
+    params: {
+      category?: string;
+      subjectKey?: string;
+      provider?: string;
+      startIso?: string;
+      endIso?: string;
+      asOfIso?: string;
+    },
+  ): Promise<ResearchEventRow[]>;
+  upsertResearchEvents(
+    userId: number,
+    rows: Array<InsertResearchEvent>,
+  ): Promise<number>;
+  createStrategyExperiment(
+    userId: number,
+    experiment: Omit<InsertStrategyExperiment, "userId">,
+  ): Promise<StrategyExperimentRow>;
+  saveStrategyTournamentRun(
+    userId: number,
+    run: Omit<InsertStrategyTournamentRun, "userId">,
+  ): Promise<StrategyTournamentRunRow>;
+  listStrategyTournamentRuns(
+    userId: number,
+    options?: { limit?: number; status?: string },
+  ): Promise<StrategyTournamentRunRow[]>;
+  getStrategyTournamentRun(id: number, userId: number): Promise<StrategyTournamentRunRow | undefined>;
+  createStrategySweepRun(
+    userId: number,
+    run: Omit<InsertStrategySweepRun, "userId">,
+  ): Promise<StrategySweepRunRow>;
+  updateStrategySweepRun(
+    id: number,
+    updates: Partial<StrategySweepRunRow>,
+    userId: number,
+  ): Promise<StrategySweepRunRow | undefined>;
+  listStrategySweepRuns(
+    userId: number,
+    options?: { limit?: number; status?: string },
+  ): Promise<StrategySweepRunRow[]>;
+  listActiveStrategySweepRuns(options?: { statuses?: string[]; limit?: number }): Promise<StrategySweepRunRow[]>;
+  getStrategySweepRun(id: number, userId: number): Promise<StrategySweepRunRow | undefined>;
+  createStrategySweepVariant(
+    userId: number,
+    variant: Omit<InsertStrategySweepVariant, "userId">,
+  ): Promise<StrategySweepVariantRow>;
+  updateStrategySweepVariant(
+    id: number,
+    updates: Partial<StrategySweepVariantRow>,
+    userId: number,
+  ): Promise<StrategySweepVariantRow | undefined>;
+  listStrategySweepVariants(userId: number, sweepRunId: number): Promise<StrategySweepVariantRow[]>;
+  saveExecutionCostProfile(
+    userId: number,
+    profile: Omit<InsertExecutionCostProfile, "userId">,
+  ): Promise<ExecutionCostProfileRow>;
+  listExecutionCostProfiles(
+    userId: number,
+    options?: { source?: string; scopeType?: string; scopeKey?: string; asOfIso?: string; limit?: number },
+  ): Promise<ExecutionCostProfileRow[]>;
+  getLatestExecutionCostProfile(
+    userId: number,
+    options?: { source?: string; scopeType?: string; scopeKey?: string; asOfIso?: string },
+  ): Promise<ExecutionCostProfileRow | null>;
+  upsertPaperOrderTelemetry(
+    userId: number,
+    row: Omit<InsertPaperOrderTelemetry, "userId">,
+  ): Promise<PaperOrderTelemetryRow>;
+  listPaperOrderTelemetry(
+    userId: number,
+    options?: { symbol?: string; status?: string; asOfIso?: string; limit?: number },
+  ): Promise<PaperOrderTelemetryRow[]>;
+
+  createBacktestRun(run: InsertBacktestRun, userId?: number): Promise<BacktestRunRow>;
+  updateBacktestRun(
+    id: number,
+    updates: Partial<BacktestRunRow>,
+    userId?: number,
+  ): Promise<BacktestRunRow | undefined>;
+  getBacktestRun(id: number, userId?: number): Promise<BacktestRunRow | undefined>;
+  getLatestBacktestRun(kind: BacktestRunKind, userId?: number): Promise<BacktestRunRow | undefined>;
+  listBacktestRuns(
+    userId: number,
+    options?: { kind?: BacktestRunKind; limit?: number },
+  ): Promise<BacktestRunRow[]>;
+  saveBacktestProgress(
+    runId: number,
+    progress: BacktestRunProgress,
+    userId?: number,
+  ): Promise<void>;
+
+  createBacktestTrainingExamples(
+    rows: Array<InsertBacktestTrainingExample>,
+    userId?: number,
+  ): Promise<number>;
+  getBacktestTrainingExamples(
+    userId: number,
+    options?: { runId?: number; limit?: number },
+  ): Promise<BacktestTrainingExampleRow[]>;
+
+  // Strategy allocation history
+  saveStrategyAllocationHistory(
+    userId: number,
+    entry: Omit<InsertStrategyAllocationHistory, "userId">,
+  ): Promise<StrategyAllocationHistoryRow>;
+  getLatestStrategyAllocationHistory(userId: number): Promise<StrategyAllocationHistoryRow | null>;
+  getStrategyAllocationHistory(
+    userId: number,
+    options?: { limit?: number; regime?: string },
+  ): Promise<StrategyAllocationHistoryRow[]>;
+
+  // Ensemble predictions
+  saveEnsemblePrediction(
+    userId: number,
+    entry: Omit<InsertEnsemblePrediction, "userId">,
+  ): Promise<EnsemblePredictionRow>;
+  getEnsemblePredictions(
+    userId: number,
+    options?: { symbol?: string; strategy?: string; direction?: string; limit?: number },
+  ): Promise<EnsemblePredictionRow[]>;
+  updateEnsemblePrediction(
+    id: number,
+    updates: Partial<Omit<InsertEnsemblePrediction, "userId">>,
+    userId?: number,
+  ): Promise<void>;
+  resolveEnsemblePrediction(
+    id: number,
+    resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
+    userId?: number,
+  ): Promise<void>;
+
+  // Model performance history
+  saveModelPerformanceHistory(
+    userId: number,
+    entry: Omit<InsertModelPerformanceHistory, "userId">,
+  ): Promise<ModelPerformanceHistoryRow>;
+  getModelPerformanceHistory(
+    userId: number,
+    options?: { modelId?: string; regime?: string; limit?: number },
+  ): Promise<ModelPerformanceHistoryRow[]>;
+  getLatestModelPerformanceHistory(
+    userId: number,
+    modelId: string,
+  ): Promise<ModelPerformanceHistoryRow | null>;
+
+  // Strategy health metrics
+  saveStrategyHealthMetrics(
+    userId: number,
+    entry: Omit<InsertStrategyHealthMetrics, "userId">,
+  ): Promise<StrategyHealthMetricsRow>;
+  getStrategyHealthMetrics(
+    userId: number,
+    options?: { strategy?: string; limit?: number },
+  ): Promise<StrategyHealthMetricsRow[]>;
+  getLatestStrategyHealthMetrics(
+    userId: number,
+    strategy: string,
+  ): Promise<StrategyHealthMetricsRow | null>;
+
+  // Portfolio optimization history
+  savePortfolioOptimizationHistory(
+    userId: number,
+    entry: Omit<InsertPortfolioOptimizationHistory, "userId">,
+  ): Promise<PortfolioOptimizationHistoryRow>;
+  getPortfolioOptimizationHistory(
+    userId: number,
+    options?: { method?: string; limit?: number },
+  ): Promise<PortfolioOptimizationHistoryRow[]>;
+  getLatestPortfolioOptimizationHistory(
+    userId: number,
+  ): Promise<PortfolioOptimizationHistoryRow | null>;
+
+  // Trade rationale
+  saveTradeRationale(
+    userId: number,
+    entry: Omit<InsertTradeRationale, "userId">,
+  ): Promise<TradeRationaleRow>;
+  getTradeRationale(
+    userId: number,
+    options?: { tradeId?: number; symbol?: string; limit?: number },
+  ): Promise<TradeRationaleRow[]>;
+  getTradeRationaleByTradeId(userId: number, tradeId: number): Promise<TradeRationaleRow | null>;
+
+  // Regime transition events
+  saveRegimeTransitionEvent(
+    userId: number,
+    entry: Omit<InsertRegimeTransitionEvent, "userId">,
+  ): Promise<RegimeTransitionEventRow>;
+  getRegimeTransitionEvents(
+    userId: number,
+    options?: { limit?: number },
+  ): Promise<RegimeTransitionEventRow[]>;
+  getLatestRegimeTransitionEvent(userId: number): Promise<RegimeTransitionEventRow | null>;
+
+  // Paper strategy activations
+  savePaperStrategyActivation(
+    userId: number,
+    entry: Omit<InsertPaperStrategyActivation, "userId">,
+  ): Promise<PaperStrategyActivationRow>;
+  getPaperStrategyActivations(
+    userId: number,
+    options?: { status?: string; limit?: number },
+  ): Promise<PaperStrategyActivationRow[]>;
+  getPaperStrategyActivation(
+    userId: number,
+    strategy: string,
+  ): Promise<PaperStrategyActivationRow | null>;
+  updatePaperStrategyActivation(
+    id: number,
+    updates: Partial<PaperStrategyActivationRow>,
+    userId: number,
+  ): Promise<PaperStrategyActivationRow | undefined>;
+  deletePaperStrategyActivation(id: number, userId: number): Promise<boolean>;
+  savePaperValidationReport(
+    userId: number,
+    report: Omit<InsertPaperValidationReport, "userId">,
+  ): Promise<PaperValidationReportRow>;
+  listPaperValidationReports(
+    userId: number,
+    options?: { activationId?: number; status?: string; limit?: number },
+  ): Promise<PaperValidationReportRow[]>;
+  deleteResearchArtifacts(
+    userId: number,
+    ids: {
+      portfolioOptimizationHistoryIds?: number[];
+      paperValidationReportIds?: number[];
+      executionCostProfileIds?: number[];
+      paperOrderTelemetryIds?: number[];
+      strategySweepRunIds?: number[];
+      strategySweepVariantIds?: number[];
+      strategyTournamentRunIds?: number[];
+    },
+  ): Promise<{
+    portfolioOptimizationHistory: number;
+    paperValidationReports: number;
+    executionCostProfiles: number;
+    paperOrderTelemetry: number;
+    strategySweepRuns: number;
+    strategySweepVariants: number;
+    strategyTournamentRuns: number;
+  }>;
+
+  // Helper method for getting trades by user with date filter
+  getTradesByUser(userId: number, days?: number): Promise<Trade[]>;
 }

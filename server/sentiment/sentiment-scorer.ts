@@ -8,6 +8,7 @@ import { createHash } from "crypto";
 import { storage } from "../storage";
 import { getCachedJson, isCacheFresh, setCachedJson } from "../data/external-data-cache";
 import { fetchRecentNews, getSentimentTtlMs, type NewsItem } from "./news-aggregator.js";
+import { NIM_MODELS, nimClient } from "../nim/nim-client";
 
 const BULLISH_WORDS = new Set([
   "surge", "surges", "surged", "rally", "rallies", "rallied", "jump", "jumps", "jumped",
@@ -58,7 +59,7 @@ const HF_INFERENCE_BASE_URL =
   "https://router.huggingface.co/hf-inference/models";
 const HF_API_KEY = process.env.HUGGINGFACE_API_KEY?.trim() || process.env.HF_TOKEN?.trim() || "";
 
-type SentimentModelUsed = "claude" | "keyword" | "finbert" | "ensemble";
+type SentimentModelUsed = "claude" | "keyword" | "finbert" | "ensemble" | "nim";
 
 export interface SentimentResult {
   symbol: string;
@@ -168,6 +169,11 @@ function getValidatedProvider(): "auto" | "finbert" | "claude" | "keyword" {
 function getSentimentCacheNamespace(): string {
   return [
     getValidatedProvider(),
+    process.env.NIM_ENABLED === "false" || process.env.NIM_ENABLED === "0"
+      ? "nim-off"
+      : process.env.NIM_API_KEY?.trim() && process.env.NIM_API_KEY.trim() !== "your_nvidia_nim_api_key_here"
+        ? "nim"
+        : "no-nim",
     HF_API_KEY ? "hf" : "no-hf",
     process.env.ANTHROPIC_API_KEY?.trim() ? "claude" : "no-claude",
     FINBERT_MODEL_ID,
@@ -249,6 +255,69 @@ function parseClaudeJson(text: string): any {
     }
     throw new Error("invalid_claude_json");
   }
+}
+
+function buildNimSentimentPrompt(symbol: string, articles: NewsItem[]): string {
+  const headlines = articles
+    .slice(0, 5)
+    .map((article, index) => `${index + 1}. ${article.headline}${article.summary ? ` - ${article.summary}` : ""}`)
+    .join("\n");
+
+  return `Analyze the sentiment of these news headlines for stock symbol ${symbol}:
+${headlines || "No recent headlines available."}
+
+Respond with exactly this JSON format:
+{
+  "score": <number from -1.0 (very bearish) to 1.0 (very bullish)>,
+  "confidence": <number from 0.0 to 1.0>,
+  "reasoning": "<one sentence max>"
+}`;
+}
+
+async function scoreWithNim(symbol: string, articles: NewsItem[]): Promise<SentimentResult> {
+  if (process.env.NIM_ENABLED === "false" || process.env.NIM_ENABLED === "0") {
+    throw new Error("nim_disabled");
+  }
+  const apiKey = process.env.NIM_API_KEY?.trim() ?? "";
+  if (!apiKey || apiKey === "your_nvidia_nim_api_key_here") {
+    throw new Error("no_nim_api_key");
+  }
+  if (articles.length === 0) {
+    throw new Error("no_articles");
+  }
+
+  const response = await nimClient.askModel(
+    NIM_MODELS.SENTIMENT,
+    "You are a financial news sentiment analyst. You must respond with ONLY a JSON object, no other text.",
+    buildNimSentimentPrompt(symbol, articles),
+    220,
+  );
+  if (!response) {
+    throw new Error("empty_nim_response");
+  }
+
+  const parsed = parseClaudeJson(response);
+  const score = roundScore(clamp(Number(parsed.score ?? 0), -1, 1));
+  const confidence = roundScore(clamp(Number(parsed.confidence ?? 0), 0, 1));
+  const scoredAt = new Date().toISOString();
+  return {
+    symbol,
+    score,
+    confidence,
+    articleCount: articles.length,
+    scoredAt,
+    lastUpdated: scoredAt,
+    direction: resolveDirection(score),
+    reasoning:
+      typeof parsed.reasoning === "string" && parsed.reasoning.trim().length > 0
+        ? parsed.reasoning.trim().slice(0, 240)
+        : `NIM Kimi analyzed ${Math.min(articles.length, 5)} recent headline${articles.length === 1 ? "" : "s"} for ${symbol}.`,
+    catalysts: articles.slice(0, 3).map((article) => article.headline.slice(0, 100)),
+    timeHorizon: articles.some((article) => Date.now() / 1000 - (article.datetime || 0) < 6 * 60 * 60)
+      ? "intraday"
+      : "swing",
+    modelUsed: "nim",
+  };
 }
 
 async function readProviderErrorType(response: Response): Promise<string> {
@@ -567,15 +636,34 @@ export async function scoreSentiment(
     return keyword;
   }
 
+  if (provider === "auto") {
+    try {
+      const result = await scoreWithNim(symbol, articles);
+      await persistSentiment(result, userId);
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== "nim_disabled" && message !== "no_nim_api_key") {
+        console.warn(`[SENTIMENT] NIM scoring failed for ${symbol}, falling back: ${message}`);
+      }
+      upstreamFallbackReason = `nim_failed:${message}`;
+    }
+  }
+
   if (provider === "finbert" || (provider === "auto" && HF_API_KEY)) {
     try {
       const result = await scoreWithFinbert(symbol, articles, userId);
+      if (upstreamFallbackReason) {
+        result.fallbackReason = upstreamFallbackReason;
+      }
       await persistSentiment(result, userId);
       return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[SENTIMENT] FinBERT scoring failed for ${symbol}, falling back: ${message}`);
-      upstreamFallbackReason = `finbert_failed:${message}`;
+      upstreamFallbackReason = upstreamFallbackReason
+        ? `${upstreamFallbackReason};finbert_failed:${message}`
+        : `finbert_failed:${message}`;
       if (provider === "finbert" || !process.env.ANTHROPIC_API_KEY?.trim()) {
         const keyword = buildKeywordSentiment(symbol, articles, message);
         await persistSentiment(keyword, userId);

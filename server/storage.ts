@@ -21,6 +21,8 @@ import type {
   InsertShadowEvaluation,
   MlRuntimeConfigRow,
   InsertMlRuntimeConfig,
+  ModelPromotionRow,
+  InsertModelPromotion,
   UserTuningConfigRow,
   CircuitBreakerStateRow,
   InsertCircuitBreakerState,
@@ -38,11 +40,52 @@ import type {
   InsertUser,
   SessionRow,
   InsertSession,
+  HistoricalBarCacheRow,
+  InsertHistoricalBarCache,
+  ResearchMarketBarRow,
+  InsertResearchMarketBar,
+  ResearchEventRow,
+  InsertResearchEvent,
+  BacktestRunRow,
+  InsertBacktestRun,
+  StrategyExperimentRow,
+  InsertStrategyExperiment,
+  StrategyTournamentRunRow,
+  InsertStrategyTournamentRun,
+  StrategySweepRunRow,
+  InsertStrategySweepRun,
+  StrategySweepVariantRow,
+  InsertStrategySweepVariant,
+  ExecutionCostProfileRow,
+  InsertExecutionCostProfile,
+  PaperOrderTelemetryRow,
+  InsertPaperOrderTelemetry,
+  BacktestTrainingExampleRow,
+  InsertBacktestTrainingExample,
+  StrategyAllocationHistoryRow,
+  InsertStrategyAllocationHistory,
+  EnsemblePredictionRow,
+  InsertEnsemblePrediction,
+  ModelPerformanceHistoryRow,
+  InsertModelPerformanceHistory,
+  StrategyHealthMetricsRow,
+  InsertStrategyHealthMetrics,
+  PortfolioOptimizationHistoryRow,
+  InsertPortfolioOptimizationHistory,
+  TradeRationaleRow,
+  InsertTradeRationale,
+  RegimeTransitionEventRow,
+  InsertRegimeTransitionEvent,
+  PaperStrategyActivationRow,
+  InsertPaperStrategyActivation,
+  PaperValidationReportRow,
+  InsertPaperValidationReport,
 } from "@shared/schema";
 import type { IStorage, MlReadinessStats, SignalHealth } from "./storage-types";
 import { DbStorage } from "./db-storage";
 import { torontoDateKeyFromIso, torontoTodayYmd } from "@shared/toronto-time";
 import type { MarketRegimeSnapshot } from "./regime/market-regime";
+import type { BacktestRunKind, BacktestRunProgress } from "./backtest/types";
 
 export type { IStorage } from "./storage-types";
 
@@ -73,6 +116,8 @@ export class MemStorage implements IStorage {
   private shadowEvaluations: Map<number, ShadowEvaluationRow> = new Map();
   private shadowEvaluationId = 1;
   private mlRuntimeConfigByUser: Map<number, MlRuntimeConfigRow> = new Map();
+  private modelPromotions: Map<number, ModelPromotionRow> = new Map();
+  private modelPromotionId = 1;
   private userTuningConfigByUser: Map<number, UserTuningConfigRow> = new Map();
   private circuitBreakerByDate: Map<string, CircuitBreakerStateRow> = new Map();
   private deferredLiquidations: Map<string, DeferredLiquidationRow> = new Map();
@@ -83,6 +128,32 @@ export class MemStorage implements IStorage {
   private signalHealthCacheByUser: Map<number, Pick<SignalHealthCacheRow, "payload" | "computedAt">> = new Map();
   private externalDataCache: Map<string, ExternalDataCacheRow> = new Map();
   private externalDataCacheId = 1;
+  private historicalBarCache = new Map<string, HistoricalBarCacheRow>();
+  private historicalBarCacheId = 1;
+  private researchMarketBars = new Map<string, ResearchMarketBarRow>();
+  private researchMarketBarId = 1;
+  private researchEvents = new Map<string, ResearchEventRow>();
+  private researchEventId = 1;
+  private strategyExperiments = new Map<number, StrategyExperimentRow>();
+  private strategyExperimentId = 1;
+  private strategyTournamentRuns = new Map<number, StrategyTournamentRunRow>();
+  private strategyTournamentRunId = 1;
+  private strategySweepRuns = new Map<number, StrategySweepRunRow>();
+  private strategySweepRunId = 1;
+  private strategySweepVariants = new Map<number, StrategySweepVariantRow>();
+  private strategySweepVariantId = 1;
+  private executionCostProfiles = new Map<number, ExecutionCostProfileRow>();
+  private executionCostProfileId = 1;
+  private paperOrderTelemetry = new Map<number, PaperOrderTelemetryRow>();
+  private paperOrderTelemetryId = 1;
+  private paperStrategyActivations = new Map<number, PaperStrategyActivationRow>();
+  private paperStrategyActivationId = 1;
+  private paperValidationReports = new Map<number, PaperValidationReportRow>();
+  private paperValidationReportId = 1;
+  private backtestRuns = new Map<number, BacktestRunRow>();
+  private backtestRunId = 1;
+  private backtestTrainingExamples = new Map<number, BacktestTrainingExampleRow>();
+  private backtestTrainingExampleId = 1;
 
   constructor() {
     const now = new Date().toISOString();
@@ -115,10 +186,11 @@ export class MemStorage implements IStorage {
       wins: 0,
       losses: 0,
       strategyWeights: JSON.stringify({
-        momentum: 0.25,
-        sentiment: 0.25,
-        mean_reversion: 0.25,
-        options: 0.25,
+        momentum: 0.2,
+        sentiment: 0.2,
+        mean_reversion: 0.2,
+        options: 0.2,
+        rayner_rsi_pullback: 0.2,
       }),
       updatedAt: now,
     });
@@ -129,6 +201,8 @@ export class MemStorage implements IStorage {
       liveModel: "heuristic-v1",
       shadowModel: "logistic-v1",
       shadowModeEnabled: 1,
+      gateMode: "rank",
+      mlRole: "sizer",
       promotedAt: null,
       updatedAt: now,
     });
@@ -217,6 +291,45 @@ export class MemStorage implements IStorage {
     this.signalHealthCacheByUser.delete(userId);
     for (const key of Array.from(this.externalDataCache.keys())) {
       if (key.startsWith(`${userId}:`)) this.externalDataCache.delete(key);
+    }
+    for (const key of Array.from(this.historicalBarCache.keys())) {
+      if (key.startsWith(`${userId}:`)) this.historicalBarCache.delete(key);
+    }
+    for (const key of Array.from(this.researchMarketBars.keys())) {
+      if (key.startsWith(`${userId}:`)) this.researchMarketBars.delete(key);
+    }
+    for (const key of Array.from(this.researchEvents.keys())) {
+      if (key.startsWith(`${userId}:`)) this.researchEvents.delete(key);
+    }
+    for (const [id, row] of Array.from(this.strategyExperiments.entries())) {
+      if (row.userId === userId) this.strategyExperiments.delete(id);
+    }
+    for (const [id, row] of Array.from(this.strategyTournamentRuns.entries())) {
+      if (row.userId === userId) this.strategyTournamentRuns.delete(id);
+    }
+    for (const [id, row] of Array.from(this.strategySweepRuns.entries())) {
+      if (row.userId === userId) this.strategySweepRuns.delete(id);
+    }
+    for (const [id, row] of Array.from(this.strategySweepVariants.entries())) {
+      if (row.userId === userId) this.strategySweepVariants.delete(id);
+    }
+    for (const [id, row] of Array.from(this.executionCostProfiles.entries())) {
+      if (row.userId === userId) this.executionCostProfiles.delete(id);
+    }
+    for (const [id, row] of Array.from(this.paperOrderTelemetry.entries())) {
+      if (row.userId === userId) this.paperOrderTelemetry.delete(id);
+    }
+    for (const [id, row] of Array.from(this.paperStrategyActivations.entries())) {
+      if (row.userId === userId) this.paperStrategyActivations.delete(id);
+    }
+    for (const [id, row] of Array.from(this.backtestRuns.entries())) {
+      if (row.userId === userId) this.backtestRuns.delete(id);
+    }
+    for (const [id, row] of Array.from(this.backtestTrainingExamples.entries())) {
+      if (row.userId === userId) this.backtestTrainingExamples.delete(id);
+    }
+    for (const [id, row] of Array.from(this.modelPromotions.entries())) {
+      if (row.userId === userId) this.modelPromotions.delete(id);
     }
 
     this.portfolioByUser.delete(userId);
@@ -532,10 +645,11 @@ export class MemStorage implements IStorage {
       wins: 0,
       losses: 0,
       strategyWeights: JSON.stringify({
-        momentum: 0.25,
-        sentiment: 0.25,
-        mean_reversion: 0.25,
-        options: 0.25,
+        momentum: 0.2,
+        sentiment: 0.2,
+        mean_reversion: 0.2,
+        options: 0.2,
+        rayner_rsi_pullback: 0.2,
       }),
       updatedAt: new Date().toISOString(),
     };
@@ -606,12 +720,27 @@ export class MemStorage implements IStorage {
     return next;
   }
 
-  async getSignalsPendingOutcomeResolution(beforeIso: string, limit = 100, userId = 1): Promise<Signal[]> {
+  async getSignalsPendingOutcomeResolution(
+    beforeIso: string,
+    limit = 100,
+    userId = 1,
+    options: { actionableOnly?: boolean; statuses?: string[]; strategies?: string[] } = {},
+  ): Promise<Signal[]> {
     const beforeMs = new Date(beforeIso).getTime();
+    const statuses = new Set((options.statuses ?? []).filter(Boolean));
+    const strategies = new Set((options.strategies ?? []).filter(Boolean));
     return Array.from(this.signals.values())
       .filter((signal) => {
         if (signal.userId !== userId) return false;
         if (signal.outcomeResolvedAt) return false;
+        if (
+          options.actionableOnly &&
+          signal.direction !== "bullish" &&
+          signal.direction !== "bearish" &&
+          !(signal.strategy === "options" && (signal.rawDirection === "bullish" || signal.rawDirection === "bearish"))
+        ) return false;
+        if (statuses.size > 0 && !statuses.has(signal.status)) return false;
+        if (strategies.size > 0 && !strategies.has(signal.strategy)) return false;
         const signalMs = new Date(signal.timestamp).getTime();
         return Number.isFinite(signalMs) && signalMs <= beforeMs;
       })
@@ -1132,6 +1261,580 @@ export class MemStorage implements IStorage {
     return deleted;
   }
 
+  private historicalBarCacheKey(
+    userId: number,
+    symbol: string,
+    timeframe: string,
+    timestamp: string,
+  ): string {
+    return `${userId}:${symbol}:${timeframe}:${timestamp}`;
+  }
+
+  private researchMarketBarKey(
+    userId: number,
+    symbol: string,
+    timeframe: string,
+    source: string,
+    timestamp: string,
+  ): string {
+    return `${userId}:${symbol}:${timeframe}:${source}:${timestamp}`;
+  }
+
+  private researchEventKey(
+    userId: number,
+    category: string,
+    provider: string,
+    subjectKey: string,
+    eventTime: string,
+  ): string {
+    return `${userId}:${category}:${provider}:${subjectKey}:${eventTime}`;
+  }
+
+  async getHistoricalBars(
+    userId: number,
+    symbol: string,
+    timeframe: string,
+    startIso: string,
+    endIso: string,
+  ): Promise<HistoricalBarCacheRow[]> {
+    return Array.from(this.historicalBarCache.values())
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          row.symbol === symbol &&
+          row.timeframe === timeframe &&
+          row.timestamp >= startIso &&
+          row.timestamp <= endIso,
+      )
+      .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+  }
+
+  async upsertHistoricalBars(
+    userId: number,
+    rows: Array<InsertHistoricalBarCache>,
+  ): Promise<number> {
+    let upserted = 0;
+    for (const row of rows) {
+      const key = this.historicalBarCacheKey(userId, row.symbol, row.timeframe, row.timestamp);
+      const existing = this.historicalBarCache.get(key);
+      this.historicalBarCache.set(key, {
+        id: existing?.id ?? this.historicalBarCacheId++,
+        userId,
+        symbol: row.symbol,
+        assetType: row.assetType ?? "stock",
+        timeframe: row.timeframe,
+        timestamp: row.timestamp,
+        open: row.open,
+        high: row.high,
+        low: row.low,
+        close: row.close,
+        volume: row.volume,
+        fetchedAt: row.fetchedAt,
+      });
+      upserted += 1;
+    }
+    return upserted;
+  }
+
+  async getResearchMarketBars(
+    userId: number,
+    params: {
+      symbol: string;
+      timeframe: string;
+      source?: string;
+      startIso: string;
+      endIso: string;
+    },
+  ): Promise<ResearchMarketBarRow[]> {
+    return Array.from(this.researchMarketBars.values())
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          row.symbol === params.symbol &&
+          row.timeframe === params.timeframe &&
+          (params.source == null || row.source === params.source) &&
+          row.timestamp >= params.startIso &&
+          row.timestamp <= params.endIso,
+      )
+      .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+  }
+
+  async upsertResearchMarketBars(
+    userId: number,
+    rows: Array<InsertResearchMarketBar>,
+  ): Promise<number> {
+    let upserted = 0;
+    for (const row of rows) {
+      const key = this.researchMarketBarKey(userId, row.symbol, row.timeframe, row.source, row.timestamp);
+      const existing = this.researchMarketBars.get(key);
+      this.researchMarketBars.set(key, {
+        id: existing?.id ?? this.researchMarketBarId++,
+        userId,
+        symbol: row.symbol,
+        assetType: row.assetType ?? "stock",
+        timeframe: row.timeframe,
+        source: row.source,
+        timestamp: row.timestamp,
+        open: row.open,
+        high: row.high,
+        low: row.low,
+        close: row.close,
+        volume: row.volume,
+        vwap: row.vwap ?? null,
+        tradeCount: row.tradeCount ?? null,
+        availableAt: row.availableAt,
+        fetchedAt: row.fetchedAt,
+        qualityFlagsJson: row.qualityFlagsJson ?? null,
+      });
+      upserted += 1;
+    }
+    return upserted;
+  }
+
+  async getResearchEvents(
+    userId: number,
+    params: {
+      category?: string;
+      subjectKey?: string;
+      provider?: string;
+      startIso?: string;
+      endIso?: string;
+      asOfIso?: string;
+    },
+  ): Promise<ResearchEventRow[]> {
+    return Array.from(this.researchEvents.values())
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          (params.category == null || row.category === params.category) &&
+          (params.subjectKey == null || row.subjectKey === params.subjectKey) &&
+          (params.provider == null || row.provider === params.provider) &&
+          (params.startIso == null || row.eventTime >= params.startIso) &&
+          (params.endIso == null || row.eventTime <= params.endIso) &&
+          (params.asOfIso == null || row.availableAt <= params.asOfIso),
+      )
+      .sort((a, b) => new Date(a.availableAt).getTime() - new Date(b.availableAt).getTime());
+  }
+
+  async upsertResearchEvents(
+    userId: number,
+    rows: Array<InsertResearchEvent>,
+  ): Promise<number> {
+    let upserted = 0;
+    for (const row of rows) {
+      const key = this.researchEventKey(userId, row.category, row.provider, row.subjectKey, row.eventTime);
+      const existing = this.researchEvents.get(key);
+      this.researchEvents.set(key, {
+        id: existing?.id ?? this.researchEventId++,
+        userId,
+        category: row.category,
+        provider: row.provider,
+        subjectKey: row.subjectKey,
+        sourceId: row.sourceId ?? null,
+        eventTime: row.eventTime,
+        availableAt: row.availableAt,
+        fetchedAt: row.fetchedAt,
+        payloadJson: row.payloadJson,
+        qualityFlagsJson: row.qualityFlagsJson ?? null,
+      });
+      upserted += 1;
+    }
+    return upserted;
+  }
+
+  async createStrategyExperiment(
+    userId: number,
+    experiment: Omit<InsertStrategyExperiment, "userId">,
+  ): Promise<StrategyExperimentRow> {
+    const row: StrategyExperimentRow = {
+      id: this.strategyExperimentId++,
+      userId,
+      name: experiment.name,
+      strategy: experiment.strategy,
+      configJson: experiment.configJson,
+      hypothesis: experiment.hypothesis ?? null,
+      status: experiment.status ?? "research_candidate",
+      createdAt: experiment.createdAt,
+      updatedAt: experiment.updatedAt,
+    };
+    this.strategyExperiments.set(row.id, row);
+    return row;
+  }
+
+  async saveStrategyTournamentRun(
+    userId: number,
+    run: Omit<InsertStrategyTournamentRun, "userId">,
+  ): Promise<StrategyTournamentRunRow> {
+    const row: StrategyTournamentRunRow = {
+      id: this.strategyTournamentRunId++,
+      userId,
+      name: run.name,
+      status: run.status,
+      configJson: run.configJson,
+      reportJson: run.reportJson ?? null,
+      failureReasonsJson: run.failureReasonsJson ?? null,
+      createdAt: run.createdAt,
+      completedAt: run.completedAt ?? null,
+    };
+    this.strategyTournamentRuns.set(row.id, row);
+    return row;
+  }
+
+  async listStrategyTournamentRuns(
+    userId: number,
+    options?: { limit?: number; status?: string },
+  ): Promise<StrategyTournamentRunRow[]> {
+    const limit = Math.max(1, options?.limit ?? 20);
+    return Array.from(this.strategyTournamentRuns.values())
+      .filter((row) => row.userId === userId && (options?.status == null || row.status === options.status))
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, limit);
+  }
+
+  async getStrategyTournamentRun(id: number, userId: number): Promise<StrategyTournamentRunRow | undefined> {
+    const row = this.strategyTournamentRuns.get(id);
+    return row?.userId === userId ? row : undefined;
+  }
+
+  async createStrategySweepRun(
+    userId: number,
+    run: Omit<InsertStrategySweepRun, "userId">,
+  ): Promise<StrategySweepRunRow> {
+    const row: StrategySweepRunRow = {
+      id: this.strategySweepRunId++,
+      userId,
+      name: run.name,
+      status: run.status,
+      strategy: run.strategy,
+      symbolsJson: run.symbolsJson,
+      startDate: run.startDate,
+      endDate: run.endDate,
+      configGridJson: run.configGridJson,
+      totalVariants: run.totalVariants,
+      completedVariants: run.completedVariants ?? 0,
+      failureReason: run.failureReason ?? null,
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+    };
+    this.strategySweepRuns.set(row.id, row);
+    return row;
+  }
+
+  async updateStrategySweepRun(
+    id: number,
+    updates: Partial<StrategySweepRunRow>,
+    userId: number,
+  ): Promise<StrategySweepRunRow | undefined> {
+    const existing = this.strategySweepRuns.get(id);
+    if (!existing || existing.userId !== userId) return undefined;
+    const next: StrategySweepRunRow = { ...existing, ...updates, id: existing.id, userId };
+    this.strategySweepRuns.set(id, next);
+    return next;
+  }
+
+  async listStrategySweepRuns(
+    userId: number,
+    options?: { limit?: number; status?: string },
+  ): Promise<StrategySweepRunRow[]> {
+    const limit = Math.max(1, options?.limit ?? 20);
+    return Array.from(this.strategySweepRuns.values())
+      .filter((row) => row.userId === userId && (options?.status == null || row.status === options.status))
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime() || b.id - a.id)
+      .slice(0, limit);
+  }
+
+  async listActiveStrategySweepRuns(options?: { statuses?: string[]; limit?: number }): Promise<StrategySweepRunRow[]> {
+    const statuses = new Set(options?.statuses ?? ["queued", "running", "cancel_requested"]);
+    const limit = Math.max(1, options?.limit ?? 500);
+    return Array.from(this.strategySweepRuns.values())
+      .filter((row) => statuses.has(row.status))
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() || a.id - b.id)
+      .slice(0, limit);
+  }
+
+  async getStrategySweepRun(id: number, userId: number): Promise<StrategySweepRunRow | undefined> {
+    const row = this.strategySweepRuns.get(id);
+    return row?.userId === userId ? row : undefined;
+  }
+
+  async createStrategySweepVariant(
+    userId: number,
+    variant: Omit<InsertStrategySweepVariant, "userId">,
+  ): Promise<StrategySweepVariantRow> {
+    const row: StrategySweepVariantRow = {
+      id: this.strategySweepVariantId++,
+      userId,
+      sweepRunId: variant.sweepRunId,
+      variantIndex: variant.variantIndex,
+      strategy: variant.strategy,
+      configJson: variant.configJson,
+      backtestRunId: variant.backtestRunId ?? null,
+      tournamentRunId: variant.tournamentRunId ?? null,
+      rank: variant.rank ?? null,
+      promotionDecision: variant.promotionDecision ?? "rejected",
+      failureReasonsJson: variant.failureReasonsJson ?? null,
+      aggregateMetricsJson: variant.aggregateMetricsJson ?? null,
+      macroRegimeMetricsJson: variant.macroRegimeMetricsJson ?? null,
+      status: variant.status ?? "queued",
+      errorMessage: variant.errorMessage ?? null,
+      createdAt: variant.createdAt,
+      updatedAt: variant.updatedAt,
+    };
+    this.strategySweepVariants.set(row.id, row);
+    return row;
+  }
+
+  async updateStrategySweepVariant(
+    id: number,
+    updates: Partial<StrategySweepVariantRow>,
+    userId: number,
+  ): Promise<StrategySweepVariantRow | undefined> {
+    const existing = this.strategySweepVariants.get(id);
+    if (!existing || existing.userId !== userId) return undefined;
+    const next: StrategySweepVariantRow = { ...existing, ...updates, id: existing.id, userId };
+    this.strategySweepVariants.set(id, next);
+    return next;
+  }
+
+  async listStrategySweepVariants(userId: number, sweepRunId: number): Promise<StrategySweepVariantRow[]> {
+    return Array.from(this.strategySweepVariants.values())
+      .filter((row) => row.userId === userId && row.sweepRunId === sweepRunId)
+      .sort((a, b) => a.variantIndex - b.variantIndex || a.id - b.id);
+  }
+
+  async saveExecutionCostProfile(
+    userId: number,
+    profile: Omit<InsertExecutionCostProfile, "userId">,
+  ): Promise<ExecutionCostProfileRow> {
+    const row: ExecutionCostProfileRow = {
+      id: this.executionCostProfileId++,
+      userId,
+      source: profile.source ?? "paper",
+      scopeType: profile.scopeType ?? "universe",
+      scopeKey: profile.scopeKey ?? "ALL",
+      sampleSize: profile.sampleSize ?? 0,
+      avgSlippageBps: profile.avgSlippageBps ?? 0,
+      p50SlippageBps: profile.p50SlippageBps ?? null,
+      p90SlippageBps: profile.p90SlippageBps ?? null,
+      p95SlippageBps: profile.p95SlippageBps ?? null,
+      estimatedSpreadBps: profile.estimatedSpreadBps ?? null,
+      rejectRate: profile.rejectRate ?? null,
+      missedRate: profile.missedRate ?? null,
+      generatedAt: profile.generatedAt,
+      payloadJson: profile.payloadJson,
+    };
+    this.executionCostProfiles.set(row.id, row);
+    return row;
+  }
+
+  async listExecutionCostProfiles(
+    userId: number,
+    options?: { source?: string; scopeType?: string; scopeKey?: string; asOfIso?: string; limit?: number },
+  ): Promise<ExecutionCostProfileRow[]> {
+    const limit = Math.max(1, options?.limit ?? 50);
+    return Array.from(this.executionCostProfiles.values())
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          (options?.source == null || row.source === options.source) &&
+          (options?.scopeType == null || row.scopeType === options.scopeType) &&
+          (options?.scopeKey == null || row.scopeKey === options.scopeKey) &&
+          (options?.asOfIso == null || row.generatedAt <= options.asOfIso),
+      )
+      .sort((a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime() || b.id - a.id)
+      .slice(0, limit);
+  }
+
+  async getLatestExecutionCostProfile(
+    userId: number,
+    options?: { source?: string; scopeType?: string; scopeKey?: string; asOfIso?: string },
+  ): Promise<ExecutionCostProfileRow | null> {
+    return (await this.listExecutionCostProfiles(userId, { ...options, limit: 1 }))[0] ?? null;
+  }
+
+  async upsertPaperOrderTelemetry(
+    userId: number,
+    entry: Omit<InsertPaperOrderTelemetry, "userId">,
+  ): Promise<PaperOrderTelemetryRow> {
+    const existing = entry.brokerOrderId
+      ? Array.from(this.paperOrderTelemetry.values()).find(
+          (row) => row.userId === userId && row.brokerOrderId === entry.brokerOrderId,
+        )
+      : undefined;
+    const row: PaperOrderTelemetryRow = {
+      id: existing?.id ?? this.paperOrderTelemetryId++,
+      userId,
+      brokerOrderId: entry.brokerOrderId ?? null,
+      clientOrderId: entry.clientOrderId ?? null,
+      signalTimestamp: entry.signalTimestamp ?? null,
+      submittedAt: entry.submittedAt ?? null,
+      acceptedAt: entry.acceptedAt ?? null,
+      filledAt: entry.filledAt ?? null,
+      canceledAt: entry.canceledAt ?? null,
+      rejectedAt: entry.rejectedAt ?? null,
+      symbol: entry.symbol,
+      side: entry.side,
+      requestedQty: entry.requestedQty ?? null,
+      filledQty: entry.filledQty ?? null,
+      requestedPrice: entry.requestedPrice ?? null,
+      notionalPrice: entry.notionalPrice ?? null,
+      avgFillPrice: entry.avgFillPrice ?? null,
+      orderType: entry.orderType ?? null,
+      timeInForce: entry.timeInForce ?? null,
+      status: entry.status,
+      rejectionReason: entry.rejectionReason ?? null,
+      cancelReason: entry.cancelReason ?? null,
+      relatedTradeId: entry.relatedTradeId ?? null,
+      strategy: entry.strategy ?? null,
+      configJson: entry.configJson ?? null,
+      activationId: entry.activationId ?? null,
+      macroRegime: entry.macroRegime ?? null,
+      eventContextJson: entry.eventContextJson ?? null,
+      rawBrokerPayloadJson: entry.rawBrokerPayloadJson,
+      createdAt: existing?.createdAt ?? entry.createdAt,
+      updatedAt: entry.updatedAt,
+    };
+    this.paperOrderTelemetry.set(row.id, row);
+    return row;
+  }
+
+  async listPaperOrderTelemetry(
+    userId: number,
+    options?: { symbol?: string; status?: string; asOfIso?: string; limit?: number },
+  ): Promise<PaperOrderTelemetryRow[]> {
+    const limit = Math.max(1, options?.limit ?? 500);
+    return Array.from(this.paperOrderTelemetry.values())
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          (options?.symbol == null || row.symbol === options.symbol) &&
+          (options?.status == null || row.status === options.status) &&
+          (options?.asOfIso == null || row.updatedAt <= options.asOfIso),
+      )
+      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime() || b.id - a.id)
+      .slice(0, limit);
+  }
+
+  async createBacktestRun(run: InsertBacktestRun, userId = 1): Promise<BacktestRunRow> {
+    const row: BacktestRunRow = {
+      id: this.backtestRunId++,
+      userId,
+      kind: run.kind,
+      status: run.status,
+      configJson: run.configJson,
+      resultJson: run.resultJson ?? null,
+      summaryJson: run.summaryJson ?? null,
+      progressJson: run.progressJson ?? null,
+      errorMessage: run.errorMessage ?? null,
+      createdAt: run.createdAt,
+      startedAt: run.startedAt ?? null,
+      completedAt: run.completedAt ?? null,
+      trainingGeneratedAt: run.trainingGeneratedAt ?? null,
+    };
+    this.backtestRuns.set(row.id, row);
+    return row;
+  }
+
+  async updateBacktestRun(
+    id: number,
+    updates: Partial<BacktestRunRow>,
+    userId = 1,
+  ): Promise<BacktestRunRow | undefined> {
+    const existing = this.backtestRuns.get(id);
+    if (!existing || existing.userId !== userId) return undefined;
+    const next: BacktestRunRow = { ...existing, ...updates };
+    this.backtestRuns.set(id, next);
+    return next;
+  }
+
+  async getBacktestRun(id: number, userId = 1): Promise<BacktestRunRow | undefined> {
+    const row = this.backtestRuns.get(id);
+    return row?.userId === userId ? row : undefined;
+  }
+
+  async getLatestBacktestRun(kind: BacktestRunKind, userId = 1): Promise<BacktestRunRow | undefined> {
+    return Array.from(this.backtestRuns.values())
+      .filter((row) => row.userId === userId && row.kind === kind)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0];
+  }
+
+  async listBacktestRuns(
+    userId: number,
+    options?: { kind?: BacktestRunKind; limit?: number },
+  ): Promise<BacktestRunRow[]> {
+    const limit = Math.max(1, options?.limit ?? 50);
+    return Array.from(this.backtestRuns.values())
+      .filter((row) => row.userId === userId && (!options?.kind || row.kind === options.kind))
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, limit);
+  }
+
+  async saveBacktestProgress(
+    runId: number,
+    progress: BacktestRunProgress,
+    userId = 1,
+  ): Promise<void> {
+    const existing = await this.getBacktestRun(runId, userId);
+    if (!existing) return;
+    await this.updateBacktestRun(
+      runId,
+      {
+        progressJson: JSON.stringify(progress),
+      },
+      userId,
+    );
+  }
+
+  async createBacktestTrainingExamples(
+    rows: Array<InsertBacktestTrainingExample>,
+    userId = 1,
+  ): Promise<number> {
+    for (const row of rows) {
+      const id = this.backtestTrainingExampleId++;
+      this.backtestTrainingExamples.set(id, {
+        id,
+        userId,
+        runId: row.runId,
+        source: row.source ?? "backtest",
+        quality: row.quality ?? "medium",
+        symbol: row.symbol,
+        strategy: row.strategy,
+        side: row.side,
+        outcome: row.outcome,
+        entryTime: row.entryTime,
+        exitTime: row.exitTime,
+        entryPrice: row.entryPrice,
+        exitPrice: row.exitPrice,
+        pnl: row.pnl,
+        holdBars: row.holdBars,
+        regime: row.regime,
+        mlProbability: row.mlProbability ?? null,
+        mlFeaturesJson: row.mlFeaturesJson,
+        nimSentimentScore: row.nimSentimentScore ?? 0,
+        nimMacroStance: row.nimMacroStance ?? 0,
+        nimSignalQuality: row.nimSignalQuality ?? 0.5,
+        nimAvailable: row.nimAvailable ?? 0,
+        createdAt: row.createdAt,
+      });
+    }
+    return rows.length;
+  }
+
+  async getBacktestTrainingExamples(
+    userId: number,
+    options?: { runId?: number; limit?: number },
+  ): Promise<BacktestTrainingExampleRow[]> {
+    const limit = Math.max(1, options?.limit ?? 5000);
+    return Array.from(this.backtestTrainingExamples.values())
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          (options?.runId == null || row.runId === options.runId),
+      )
+      .sort((a, b) => new Date(a.entryTime).getTime() - new Date(b.entryTime).getTime())
+      .slice(0, limit);
+  }
+
   async getRecentShadowEvaluations(limit = 250, userId = 1): Promise<ShadowEvaluationRow[]> {
     return Array.from(this.shadowEvaluations.values())
       .filter((row) => row.userId === userId)
@@ -1219,6 +1922,8 @@ export class MemStorage implements IStorage {
       liveModel: "heuristic-v1",
       shadowModel: "logistic-v1",
       shadowModeEnabled: 1,
+      gateMode: "rank",
+      mlRole: "sizer",
       promotedAt: null,
       updatedAt: new Date().toISOString(),
     };
@@ -1236,11 +1941,35 @@ export class MemStorage implements IStorage {
       liveModel: config.liveModel ?? current.liveModel,
       shadowModel: config.shadowModel ?? current.shadowModel,
       shadowModeEnabled: config.shadowModeEnabled ?? current.shadowModeEnabled,
+      gateMode: config.gateMode ?? current.gateMode,
+      mlRole: config.mlRole ?? current.mlRole,
       promotedAt: config.promotedAt ?? current.promotedAt,
       updatedAt: config.updatedAt ?? new Date().toISOString(),
     };
     this.mlRuntimeConfigByUser.set(userId, next);
     return next;
+  }
+
+  async createModelPromotion(promotion: InsertModelPromotion, userId = 1): Promise<ModelPromotionRow> {
+    const row: ModelPromotionRow = {
+      id: this.modelPromotionId++,
+      userId,
+      modelId: promotion.modelId,
+      promotedAt: promotion.promotedAt,
+      walkForwardRunId: promotion.walkForwardRunId ?? null,
+      winRate: promotion.winRate ?? null,
+      profitFactor: promotion.profitFactor ?? null,
+      maxDrawdown: promotion.maxDrawdown ?? null,
+    };
+    this.modelPromotions.set(row.id, row);
+    return row;
+  }
+
+  async getRecentModelPromotions(limit = 20, userId = 1): Promise<ModelPromotionRow[]> {
+    return Array.from(this.modelPromotions.values())
+      .filter((row) => row.userId === userId)
+      .sort((a, b) => b.promotedAt.localeCompare(a.promotedAt) || b.id - a.id)
+      .slice(0, Math.max(1, Math.min(100, Math.floor(limit))));
   }
 
   async getUserTuningConfig(userId = 1): Promise<UserTuningConfigRow | null> {
@@ -1365,6 +2094,633 @@ export class MemStorage implements IStorage {
         return Number.isFinite(rowMs) && rowMs >= sinceMs;
       })
       .sort((a, b) => new Date(b.actionAt ?? b.generatedAt).getTime() - new Date(a.actionAt ?? a.generatedAt).getTime());
+  }
+
+  // ============================================================
+  // STRATEGY ALLOCATION HISTORY
+  // ============================================================
+
+  private strategyAllocationHistory: StrategyAllocationHistoryRow[] = [];
+  private strategyAllocationHistoryId = 1;
+
+  async saveStrategyAllocationHistory(
+    userId: number,
+    entry: Omit<InsertStrategyAllocationHistory, "userId">,
+  ): Promise<StrategyAllocationHistoryRow> {
+    const row: StrategyAllocationHistoryRow = {
+      id: this.strategyAllocationHistoryId++,
+      userId,
+      timestamp: entry.timestamp,
+      regime: entry.regime,
+      volatility: entry.volatility,
+      trend: entry.trend,
+      allocationJson: entry.allocationJson,
+      rationale: entry.rationale ?? null,
+      confidence: entry.confidence,
+      sampleSize: entry.sampleSize,
+    };
+    this.strategyAllocationHistory.push(row);
+    return row;
+  }
+
+  async getLatestStrategyAllocationHistory(userId: number): Promise<StrategyAllocationHistoryRow | null> {
+    const rows = this.strategyAllocationHistory
+      .filter((row) => row.userId === userId)
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    return rows[0] ?? null;
+  }
+
+  async getStrategyAllocationHistory(
+    userId: number,
+    options?: { limit?: number; regime?: string },
+  ): Promise<StrategyAllocationHistoryRow[]> {
+    let rows = this.strategyAllocationHistory
+      .filter((row) => row.userId === userId);
+
+    if (options?.regime) {
+      rows = rows.filter((row) => row.regime === options.regime);
+    }
+
+    rows = rows.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+    if (options?.limit) {
+      rows = rows.slice(0, options.limit);
+    }
+
+    return rows;
+  }
+
+  // ============================================================
+  // ENSEMBLE PREDICTIONS
+  // ============================================================
+
+  private ensemblePredictions: EnsemblePredictionRow[] = [];
+  private ensemblePredictionId = 1;
+
+  async saveEnsemblePrediction(
+    userId: number,
+    entry: Omit<InsertEnsemblePrediction, "userId">,
+  ): Promise<EnsemblePredictionRow> {
+    const row: EnsemblePredictionRow = {
+      id: this.ensemblePredictionId++,
+      userId,
+      symbol: entry.symbol,
+      strategy: entry.strategy,
+      direction: entry.direction,
+      timestamp: entry.timestamp,
+      heuristicProbability: entry.heuristicProbability,
+      logisticProbability: entry.logisticProbability ?? null,
+      ensembleProbability: entry.ensembleProbability,
+      ensembleDecision: entry.ensembleDecision,
+      modelWeightsJson: entry.modelWeightsJson,
+      confidence: entry.confidence,
+      outcome: entry.outcome ?? null,
+      pnl: entry.pnl ?? null,
+      resolvedAt: entry.resolvedAt ?? null,
+    };
+    this.ensemblePredictions.push(row);
+    return row;
+  }
+
+  async getEnsemblePredictions(
+    userId: number,
+    options?: { symbol?: string; strategy?: string; direction?: string; limit?: number },
+  ): Promise<EnsemblePredictionRow[]> {
+    let rows = this.ensemblePredictions.filter((row) => row.userId === userId);
+
+    if (options?.symbol) {
+      rows = rows.filter((row) => row.symbol === options.symbol);
+    }
+    if (options?.strategy) {
+      rows = rows.filter((row) => row.strategy === options.strategy);
+    }
+    if (options?.direction) {
+      rows = rows.filter((row) => row.direction === options.direction);
+    }
+
+    rows = rows.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+    if (options?.limit) {
+      rows = rows.slice(0, options.limit);
+    }
+
+    return rows;
+  }
+
+  async resolveEnsemblePrediction(
+    id: number,
+    resolution: { outcome: "win" | "loss"; pnl: number; resolvedAt: string },
+    userId = 1,
+  ): Promise<void> {
+    const row = this.ensemblePredictions.find((r) => r.id === id && r.userId === userId);
+    if (row) {
+      row.outcome = resolution.outcome;
+      row.pnl = resolution.pnl;
+      row.resolvedAt = resolution.resolvedAt;
+    }
+  }
+
+  async updateEnsemblePrediction(
+    id: number,
+    updates: Partial<Omit<InsertEnsemblePrediction, "userId">>,
+    userId = 1,
+  ): Promise<void> {
+    const row = this.ensemblePredictions.find((r) => r.id === id && r.userId === userId);
+    if (row) {
+      Object.assign(row, updates);
+    }
+  }
+
+  // ============================================================
+  // MODEL PERFORMANCE HISTORY
+  // ============================================================
+
+  private modelPerformanceHistory: ModelPerformanceHistoryRow[] = [];
+  private modelPerformanceHistoryId = 1;
+
+  async saveModelPerformanceHistory(
+    userId: number,
+    entry: Omit<InsertModelPerformanceHistory, "userId">,
+  ): Promise<ModelPerformanceHistoryRow> {
+    const row: ModelPerformanceHistoryRow = {
+      id: this.modelPerformanceHistoryId++,
+      userId,
+      modelId: entry.modelId,
+      modelName: entry.modelName,
+      timestamp: entry.timestamp,
+      regime: entry.regime,
+      volatility: entry.volatility ?? "normal",
+      trend: entry.trend ?? "sideways",
+      winRate: entry.winRate,
+      profitFactor: entry.profitFactor,
+      expectancy: entry.expectancy,
+      sampleSize: entry.sampleSize,
+      sharpeRatio: entry.sharpeRatio ?? null,
+      maxDrawdown: entry.maxDrawdown ?? null,
+    };
+    this.modelPerformanceHistory.push(row);
+    return row;
+  }
+
+  async getModelPerformanceHistory(
+    userId: number,
+    options?: { modelId?: string; regime?: string; limit?: number },
+  ): Promise<ModelPerformanceHistoryRow[]> {
+    let rows = this.modelPerformanceHistory.filter((row) => row.userId === userId);
+
+    if (options?.modelId) {
+      rows = rows.filter((row) => row.modelId === options.modelId);
+    }
+    if (options?.regime) {
+      rows = rows.filter((row) => row.regime === options.regime);
+    }
+
+    rows = rows.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+    if (options?.limit) {
+      rows = rows.slice(0, options.limit);
+    }
+
+    return rows;
+  }
+
+  async getLatestModelPerformanceHistory(
+    userId: number,
+    modelId: string,
+  ): Promise<ModelPerformanceHistoryRow | null> {
+    const rows = this.modelPerformanceHistory
+      .filter((row) => row.userId === userId && row.modelId === modelId)
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    return rows[0] ?? null;
+  }
+
+  // ============================================================
+  // STRATEGY HEALTH METRICS
+  // ============================================================
+
+  private strategyHealthMetrics: StrategyHealthMetricsRow[] = [];
+  private strategyHealthMetricsId = 1;
+
+  async saveStrategyHealthMetrics(
+    userId: number,
+    entry: Omit<InsertStrategyHealthMetrics, "userId">,
+  ): Promise<StrategyHealthMetricsRow> {
+    const row: StrategyHealthMetricsRow = {
+      id: this.strategyHealthMetricsId++,
+      userId,
+      strategy: entry.strategy,
+      timestamp: entry.timestamp,
+      regime: entry.regime,
+      healthScore: entry.healthScore,
+      winRate: entry.winRate,
+      profitFactor: entry.profitFactor,
+      recentTrades: entry.recentTrades,
+      recentWinRate: entry.recentWinRate,
+      volatility: entry.volatility,
+      drawdown: entry.drawdown,
+      status: entry.status,
+      degradationReason: entry.degradationReason ?? null,
+    };
+    this.strategyHealthMetrics.push(row);
+    return row;
+  }
+
+  async getStrategyHealthMetrics(
+    userId: number,
+    options?: { strategy?: string; limit?: number },
+  ): Promise<StrategyHealthMetricsRow[]> {
+    let rows = this.strategyHealthMetrics.filter((row) => row.userId === userId);
+
+    if (options?.strategy) {
+      rows = rows.filter((row) => row.strategy === options.strategy);
+    }
+
+    rows = rows.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+    if (options?.limit) {
+      rows = rows.slice(0, options.limit);
+    }
+
+    return rows;
+  }
+
+  async getLatestStrategyHealthMetrics(
+    userId: number,
+    strategy: string,
+  ): Promise<StrategyHealthMetricsRow | null> {
+    const rows = this.strategyHealthMetrics
+      .filter((row) => row.userId === userId && row.strategy === strategy)
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    return rows[0] ?? null;
+  }
+
+  // ============================================================
+  // PORTFOLIO OPTIMIZATION HISTORY
+  // ============================================================
+
+  private portfolioOptimizationHistory: PortfolioOptimizationHistoryRow[] = [];
+  private portfolioOptimizationHistoryId = 1;
+
+  async savePortfolioOptimizationHistory(
+    userId: number,
+    entry: Omit<InsertPortfolioOptimizationHistory, "userId">,
+  ): Promise<PortfolioOptimizationHistoryRow> {
+    const row: PortfolioOptimizationHistoryRow = {
+      id: this.portfolioOptimizationHistoryId++,
+      userId,
+      timestamp: entry.timestamp,
+      method: entry.method,
+      regime: entry.regime,
+      portfolioValue: entry.portfolioValue,
+      cash: entry.cash,
+      allocationJson: entry.allocationJson,
+      riskMetricsJson: entry.riskMetricsJson,
+      expectedReturn: entry.expectedReturn,
+      expectedRisk: entry.expectedRisk,
+      sharpeRatio: entry.sharpeRatio,
+      rationale: entry.rationale ?? null,
+    };
+    this.portfolioOptimizationHistory.push(row);
+    return row;
+  }
+
+  async getPortfolioOptimizationHistory(
+    userId: number,
+    options?: { method?: string; limit?: number },
+  ): Promise<PortfolioOptimizationHistoryRow[]> {
+    let rows = this.portfolioOptimizationHistory.filter((row) => row.userId === userId);
+
+    if (options?.method) {
+      rows = rows.filter((row) => row.method === options.method);
+    }
+
+    rows = rows.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+    if (options?.limit) {
+      rows = rows.slice(0, options.limit);
+    }
+
+    return rows;
+  }
+
+  async getLatestPortfolioOptimizationHistory(
+    userId: number,
+  ): Promise<PortfolioOptimizationHistoryRow | null> {
+    const rows = this.portfolioOptimizationHistory
+      .filter((row) => row.userId === userId)
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    return rows[0] ?? null;
+  }
+
+  // ============================================================
+  // TRADE RATIONALE
+  // ============================================================
+
+  private tradeRationale: TradeRationaleRow[] = [];
+  private tradeRationaleId = 1;
+
+  async saveTradeRationale(
+    userId: number,
+    entry: Omit<InsertTradeRationale, "userId">,
+  ): Promise<TradeRationaleRow> {
+    const row: TradeRationaleRow = {
+      id: this.tradeRationaleId++,
+      userId,
+      tradeId: entry.tradeId ?? null,
+      symbol: entry.symbol,
+      strategy: entry.strategy,
+      direction: entry.direction,
+      timestamp: entry.timestamp,
+      regime: entry.regime,
+      signalStrength: entry.signalStrength,
+      mlProbability: entry.mlProbability,
+      ensembleDecision: entry.ensembleDecision,
+      strategyWeight: entry.strategyWeight,
+      modelContributionsJson: entry.modelContributionsJson,
+      riskFactorsJson: entry.riskFactorsJson,
+      rationale: entry.rationale,
+      confidence: entry.confidence,
+    };
+    this.tradeRationale.push(row);
+    return row;
+  }
+
+  async getTradeRationale(
+    userId: number,
+    options?: { tradeId?: number; symbol?: string; limit?: number },
+  ): Promise<TradeRationaleRow[]> {
+    let rows = this.tradeRationale.filter((row) => row.userId === userId);
+
+    if (options?.tradeId) {
+      rows = rows.filter((row) => row.tradeId === options.tradeId);
+    }
+    if (options?.symbol) {
+      rows = rows.filter((row) => row.symbol === options.symbol);
+    }
+
+    rows = rows.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+    if (options?.limit) {
+      rows = rows.slice(0, options.limit);
+    }
+
+    return rows;
+  }
+
+  async getTradeRationaleByTradeId(userId: number, tradeId: number): Promise<TradeRationaleRow | null> {
+    const row = this.tradeRationale.find((r) => r.userId === userId && r.tradeId === tradeId);
+    return row ?? null;
+  }
+
+  // ============================================================
+  // REGIME TRANSITION EVENTS
+  // ============================================================
+
+  private regimeTransitionEvents: RegimeTransitionEventRow[] = [];
+  private regimeTransitionEventId = 1;
+
+  async saveRegimeTransitionEvent(
+    userId: number,
+    entry: Omit<InsertRegimeTransitionEvent, "userId">,
+  ): Promise<RegimeTransitionEventRow> {
+    const row: RegimeTransitionEventRow = {
+      id: this.regimeTransitionEventId++,
+      userId,
+      timestamp: entry.timestamp,
+      fromRegime: entry.fromRegime,
+      toRegime: entry.toRegime,
+      fromVolatility: entry.fromVolatility,
+      toVolatility: entry.toVolatility,
+      fromTrend: entry.fromTrend,
+      toTrend: entry.toTrend,
+      confidence: entry.confidence,
+      detectionMethod: entry.detectionMethod,
+      impactJson: entry.impactJson,
+      rationale: entry.rationale ?? null,
+    };
+    this.regimeTransitionEvents.push(row);
+    return row;
+  }
+
+  async getRegimeTransitionEvents(
+    userId: number,
+    options?: { limit?: number },
+  ): Promise<RegimeTransitionEventRow[]> {
+    let rows = this.regimeTransitionEvents.filter((row) => row.userId === userId);
+
+    rows = rows.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+    if (options?.limit) {
+      rows = rows.slice(0, options.limit);
+    }
+
+    return rows;
+  }
+
+  async getLatestRegimeTransitionEvent(userId: number): Promise<RegimeTransitionEventRow | null> {
+    const rows = this.regimeTransitionEvents
+      .filter((row) => row.userId === userId)
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    return rows[0] ?? null;
+  }
+
+  async savePaperStrategyActivation(
+    userId: number,
+    entry: Omit<InsertPaperStrategyActivation, "userId">,
+  ): Promise<PaperStrategyActivationRow> {
+    const row: PaperStrategyActivationRow = {
+      id: this.paperStrategyActivationId++,
+      userId,
+      sourceTournamentRunId: entry.sourceTournamentRunId,
+      sourceBacktestRunId: entry.sourceBacktestRunId ?? null,
+      strategy: entry.strategy,
+      status: entry.status ?? "paper_active",
+      activatedAt: entry.activatedAt,
+      updatedAt: entry.updatedAt,
+      pausedAt: entry.pausedAt ?? null,
+      stoppedAt: entry.stoppedAt ?? null,
+      activationRationale: entry.activationRationale,
+      configSnapshotJson: entry.configSnapshotJson,
+      promotionGateSnapshotJson: entry.promotionGateSnapshotJson,
+      latestValidationStatus: entry.latestValidationStatus,
+      notes: entry.notes ?? null,
+    };
+    this.paperStrategyActivations.set(row.id, row);
+    return row;
+  }
+
+  async getPaperStrategyActivations(
+    userId: number,
+    options?: { status?: string; limit?: number },
+  ): Promise<PaperStrategyActivationRow[]> {
+    const limit = Math.max(1, options?.limit ?? 50);
+    return Array.from(this.paperStrategyActivations.values())
+      .filter((row) => row.userId === userId && (options?.status == null || row.status === options.status))
+      .sort((a, b) => new Date(b.activatedAt).getTime() - new Date(a.activatedAt).getTime() || b.id - a.id)
+      .slice(0, limit);
+  }
+
+  async getPaperStrategyActivation(
+    userId: number,
+    strategy: string,
+  ): Promise<PaperStrategyActivationRow | null> {
+    return Array.from(this.paperStrategyActivations.values())
+      .filter((row) => row.userId === userId && row.strategy === strategy)
+      .sort((a, b) => new Date(b.activatedAt).getTime() - new Date(a.activatedAt).getTime() || b.id - a.id)[0] ?? null;
+  }
+
+  async updatePaperStrategyActivation(
+    id: number,
+    updates: Partial<PaperStrategyActivationRow>,
+    userId: number,
+  ): Promise<PaperStrategyActivationRow | undefined> {
+    const existing = this.paperStrategyActivations.get(id);
+    if (!existing || existing.userId !== userId) return undefined;
+    const next: PaperStrategyActivationRow = { ...existing, ...updates, id: existing.id, userId };
+    this.paperStrategyActivations.set(id, next);
+    return next;
+  }
+
+  async deletePaperStrategyActivation(id: number, userId: number): Promise<boolean> {
+    const existing = this.paperStrategyActivations.get(id);
+    if (!existing || existing.userId !== userId) return false;
+    return this.paperStrategyActivations.delete(id);
+  }
+
+  async savePaperValidationReport(
+    userId: number,
+    report: Omit<InsertPaperValidationReport, "userId">,
+  ): Promise<PaperValidationReportRow> {
+    const row: PaperValidationReportRow = {
+      id: this.paperValidationReportId++,
+      userId,
+      activationId: report.activationId ?? null,
+      sourceTournamentRunId: report.sourceTournamentRunId ?? null,
+      sourceBacktestRunId: report.sourceBacktestRunId ?? null,
+      strategy: report.strategy,
+      status: report.status,
+      paperTradeCount: report.paperTradeCount ?? 0,
+      expectedExpectancy: report.expectedExpectancy ?? null,
+      paperExpectancy: report.paperExpectancy ?? null,
+      driftPct: report.driftPct ?? null,
+      reportJson: report.reportJson,
+      failureReasonsJson: report.failureReasonsJson,
+      generatedAt: report.generatedAt,
+    };
+    this.paperValidationReports.set(row.id, row);
+    return row;
+  }
+
+  async listPaperValidationReports(
+    userId: number,
+    options?: { activationId?: number; status?: string; limit?: number },
+  ): Promise<PaperValidationReportRow[]> {
+    const limit = Math.max(1, options?.limit ?? 50);
+    return Array.from(this.paperValidationReports.values())
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          (options?.activationId == null || row.activationId === options.activationId) &&
+          (options?.status == null || row.status === options.status),
+      )
+      .sort((a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime() || b.id - a.id)
+      .slice(0, limit);
+  }
+
+  async deleteResearchArtifacts(
+    userId: number,
+    ids: {
+      portfolioOptimizationHistoryIds?: number[];
+      paperValidationReportIds?: number[];
+      executionCostProfileIds?: number[];
+      paperOrderTelemetryIds?: number[];
+      strategySweepRunIds?: number[];
+      strategySweepVariantIds?: number[];
+      strategyTournamentRunIds?: number[];
+    },
+  ): Promise<{
+    portfolioOptimizationHistory: number;
+    paperValidationReports: number;
+    executionCostProfiles: number;
+    paperOrderTelemetry: number;
+    strategySweepRuns: number;
+    strategySweepVariants: number;
+    strategyTournamentRuns: number;
+  }> {
+    const uniqueIds = (values?: number[]) => Array.from(new Set(values ?? [])).filter((id) => Number.isInteger(id));
+    const counts = {
+      portfolioOptimizationHistory: 0,
+      paperValidationReports: 0,
+      executionCostProfiles: 0,
+      paperOrderTelemetry: 0,
+      strategySweepRuns: 0,
+      strategySweepVariants: 0,
+      strategyTournamentRuns: 0,
+    };
+
+    const portfolioIds = new Set(uniqueIds(ids.portfolioOptimizationHistoryIds));
+    if (portfolioIds.size > 0) {
+      const before = this.portfolioOptimizationHistory.length;
+      this.portfolioOptimizationHistory = this.portfolioOptimizationHistory.filter(
+        (row) => !(row.userId === userId && portfolioIds.has(row.id)),
+      );
+      counts.portfolioOptimizationHistory = before - this.portfolioOptimizationHistory.length;
+    }
+
+    for (const id of uniqueIds(ids.paperValidationReportIds)) {
+      const row = this.paperValidationReports.get(id);
+      if (row?.userId === userId && this.paperValidationReports.delete(id)) counts.paperValidationReports += 1;
+    }
+
+    for (const id of uniqueIds(ids.executionCostProfileIds)) {
+      const row = this.executionCostProfiles.get(id);
+      if (row?.userId === userId && this.executionCostProfiles.delete(id)) counts.executionCostProfiles += 1;
+    }
+
+    for (const id of uniqueIds(ids.paperOrderTelemetryIds)) {
+      const row = this.paperOrderTelemetry.get(id);
+      if (row?.userId === userId && this.paperOrderTelemetry.delete(id)) counts.paperOrderTelemetry += 1;
+    }
+
+    for (const id of uniqueIds(ids.strategySweepVariantIds)) {
+      const row = this.strategySweepVariants.get(id);
+      if (row?.userId === userId && this.strategySweepVariants.delete(id)) counts.strategySweepVariants += 1;
+    }
+
+    for (const id of uniqueIds(ids.strategySweepRunIds)) {
+      const row = this.strategySweepRuns.get(id);
+      if (row?.userId !== userId) continue;
+      for (const [variantId, variant] of Array.from(this.strategySweepVariants.entries())) {
+        if (variant.userId === userId && variant.sweepRunId === id && this.strategySweepVariants.delete(variantId)) {
+          counts.strategySweepVariants += 1;
+        }
+      }
+      if (this.strategySweepRuns.delete(id)) counts.strategySweepRuns += 1;
+    }
+
+    for (const id of uniqueIds(ids.strategyTournamentRunIds)) {
+      const row = this.strategyTournamentRuns.get(id);
+      if (row?.userId === userId && this.strategyTournamentRuns.delete(id)) counts.strategyTournamentRuns += 1;
+    }
+
+    return counts;
+  }
+
+  // ============================================================
+  // HELPER METHODS
+  // ============================================================
+
+  async getTradesByUser(userId: number, days?: number): Promise<Trade[]> {
+    let rows = Array.from(this.trades.values()).filter((row) => row.userId === userId);
+
+    if (days) {
+      const cutoffDate = new Date();
+      cutoffDate.setDate(cutoffDate.getDate() - days);
+      const cutoffIso = cutoffDate.toISOString();
+      rows = rows.filter((row) => row.timestamp >= cutoffIso);
+    }
+
+    return rows.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
   }
 }
 

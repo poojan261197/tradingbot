@@ -14,6 +14,8 @@ const NAV_ITEMS: TopNavItem[] = [
   { href: "#/", label: "Dashboard", key: "/" },
   { href: "#/analytics", label: "Analytics", key: "/analytics" },
   { href: "#/charts", label: "Charts", key: "/charts" },
+  { href: "#/research", label: "Research", key: "/research" },
+  { href: "#/backtest", label: "Backtest", key: "/backtest" },
 ];
 
 export function TopNav(props: {

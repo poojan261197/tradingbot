@@ -6,8 +6,10 @@ import { Toaster } from "@/components/ui/toaster";
 import Dashboard from "@/pages/dashboard";
 import AnalyticsPage from "@/pages/analytics";
 import ChartsPage from "@/pages/charts";
+import BacktestPage from "@/pages/backtest";
 import LoginPage from "@/pages/login";
 import NotFound from "@/pages/not-found";
+import { ExplainabilityDashboard } from "@/pages/explainability";
 import { useEffect, useState } from "react";
 import { AuthProvider, useAuth } from "./lib/auth";
 
@@ -39,6 +41,9 @@ function AppRouter() {
       <Route path="/" component={Dashboard} />
       <Route path="/analytics" component={AnalyticsPage} />
       <Route path="/charts" component={ChartsPage} />
+      <Route path="/research" component={BacktestPage} />
+      <Route path="/backtest" component={BacktestPage} />
+      <Route path="/explainability" component={ExplainabilityDashboard} />
       <Route component={NotFound} />
     </Switch>
   );

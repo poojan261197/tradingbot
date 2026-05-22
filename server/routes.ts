@@ -1,8 +1,10 @@
 import type { Express, Request } from "express";
 import { type Server } from "http";
 import { z } from "zod";
+import { spawn } from "child_process";
+import { join } from "path";
 import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
-import { isValidCalendarDayParam, torontoTodayYmd } from "@shared/toronto-time";
+import { isValidCalendarDayParam, torontoDayUtcRange, torontoTodayYmd } from "@shared/toronto-time";
 import { storage } from "./storage";
 import { attachChartWebSocket } from "./chart-ws";
 import {
@@ -30,6 +32,9 @@ import {
   labelPendingSignalOutcomes,
   trainSignalOpportunityModel,
 } from "./ml/signal-learning";
+import { buildSignalShadowReport } from "./ml/signal-shadow-report";
+import { buildSignalGateRecommendationReport } from "./ml/signal-gate-recommendations";
+import { getSignalShadowScheduler } from "./ml/signal-shadow-scheduler";
 import { summarizeShadowEvaluations } from "./ml/shadow-evaluation";
 import { buildDashboardMlPayload } from "./dashboard-ml-summary";
 import { buildAttributionReport } from "./analytics/strategy-attribution";
@@ -95,6 +100,86 @@ import {
   serializeUserTuningSettings,
   userTuningSettingsSchema,
 } from "./tuning-config";
+import { evaluateLiveReadiness } from "./backtest/readiness-evaluator";
+import { startBacktestRun, startWalkForwardRun, getBacktestJobStatus } from "./backtest/run-manager";
+import { generateTrainingDataFromRun } from "./backtest/training-generator";
+import { getBacktestAutomationStatus, queueBacktestAutomation, stopBacktestAutomation } from "./backtest/auto-runner";
+import type { BacktestRunKind } from "./backtest/types";
+import { runTournamentFromBacktestRun } from "./research/tournament-runner";
+import {
+  activatePaperStrategy,
+  PaperActivationError,
+  transitionPaperActivation,
+} from "./research/paper-activation";
+import {
+  backfillAlpacaResearchBars,
+  ResearchBackfillError,
+  RESEARCH_BAR_TIMEFRAMES,
+} from "./research/bar-backfill";
+import {
+  backfillFredMacroSnapshots,
+  MacroBackfillError,
+} from "./research/macro-backfill";
+import {
+  backfillResearchEvents,
+  EventBackfillError,
+} from "./research/event-backfill";
+import {
+  getActivePaperValidationSnapshot,
+  getPaperValidationHistory,
+  runPaperOutcomeValidation,
+} from "./research/paper-outcome-drift";
+import {
+  executionCostReportForUi,
+  readExecutionCostModelConfigFromEnv,
+  rebuildPaperExecutionCostProfiles,
+} from "./research/execution-cost-model";
+import {
+  latestOrderTelemetrySnapshot,
+  rebuildOrderTelemetryFromBroker,
+} from "./research/order-telemetry";
+import {
+  getLatestPaperPortfolioAllocationReport,
+  runPaperPortfolioAllocation,
+} from "./research/portfolio-allocation";
+import {
+  getLatestLiveReadinessReport,
+  runLiveReadinessReport,
+} from "./research/live-readiness";
+import {
+  getLatestDailyResearchReport,
+  runDailyResearchReport,
+} from "./research/daily-report";
+import {
+  getLatestDataQualityReport,
+  runDataQualityReport,
+} from "./research/data-quality";
+import {
+  buildEvidenceExportBundle,
+  renderEvidenceBundleMarkdown,
+} from "./research/evidence-export";
+import {
+  buildCandidateLeaderboard,
+  buildEvidenceDiffReport,
+} from "./research/evidence-diff";
+import {
+  runResearchCleanup,
+} from "./research/cleanup";
+import {
+  buildPreRestartCheckReport,
+} from "./ops/pre-restart-check";
+import {
+  serializeSweepRun,
+  SweepError,
+} from "./research/sweep-runner";
+import {
+  buildSweepResponse,
+  normalizeSweepStartError,
+  sweepJobManager,
+  SweepJobError,
+} from "./research/sweep-job-manager";
+import { NIM_MODELS, nimClient } from "./nim/nim-client";
+import { generateNimFeatures, getNimFeatureCacheStats } from "./nim/nim-feature-generator";
 
 const loginBodySchema = z.object({
   username: z.string().trim().min(1),
@@ -114,10 +199,27 @@ const mlBackfillBodySchema = z.object({
 
 const mlTrainBodySchema = z.object({
   persist: z.boolean().optional(),
+  backtestRunId: z.number().int().positive().optional(),
 });
 
 const signalOutcomeBackfillBodySchema = z.object({
   limit: z.number().int().positive().max(5000).optional(),
+  actionableOnly: z.boolean().optional(),
+  statuses: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+  strategies: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+});
+
+const signalShadowReportBodySchema = z.object({
+  limit: z.number().int().positive().max(50_000).optional(),
+  backfillLimit: z.number().int().min(0).max(5000).optional(),
+  actionableOnly: z.boolean().optional(),
+  statuses: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+  strategies: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+});
+
+const signalGateRecommendationQuerySchema = z.object({
+  limit: z.coerce.number().int().positive().max(50_000).optional(),
+  minClearSamples: z.coerce.number().int().positive().max(500).optional(),
 });
 
 const signalModelTrainBodySchema = z.object({
@@ -128,9 +230,62 @@ const canadaRunBodySchema = z.object({
   forceRefresh: z.boolean().optional(),
 });
 
-const mlPromoteBodySchema = z.object({
-  modelVersion: z.string().trim().optional(),
+const nimTestBodySchema = z.object({
+  symbol: z.string().trim().min(1).max(16),
 });
+
+const mlPromoteBodySchema = z.object({
+  modelId: z.string().trim().optional(),
+  modelVersion: z.string().trim().optional(),
+  walkForwardRunId: z.number().int().positive().optional(),
+  winRate: z.number().min(0).max(1).optional(),
+  profitFactor: z.number().min(0).optional(),
+  maxDrawdown: z.number().min(0).optional(),
+});
+
+async function resolvePromotionMetrics(params: {
+  userId: number;
+  walkForwardRunId?: number;
+  winRate?: number;
+  profitFactor?: number;
+  maxDrawdown?: number;
+}): Promise<{
+  walkForwardRunId: number | null;
+  winRate: number | null;
+  profitFactor: number | null;
+  maxDrawdown: number | null;
+}> {
+  const provided = {
+    walkForwardRunId: params.walkForwardRunId ?? null,
+    winRate: params.winRate ?? null,
+    profitFactor: params.profitFactor ?? null,
+    maxDrawdown: params.maxDrawdown ?? null,
+  };
+  if (
+    params.walkForwardRunId == null ||
+    (provided.winRate != null && provided.profitFactor != null && provided.maxDrawdown != null)
+  ) {
+    return provided;
+  }
+
+  const run = await storage.getBacktestRun(params.walkForwardRunId, params.userId);
+  const result = parseJsonColumn(run?.resultJson) as any;
+  const summary = result?.aggregateTestResult?.summary ?? result?.summary ?? parseJsonColumn(run?.summaryJson);
+  return {
+    walkForwardRunId: params.walkForwardRunId,
+    winRate: provided.winRate ?? nullableNumber(summary?.winRate),
+    profitFactor: provided.profitFactor ?? nullableNumber(summary?.profitFactor),
+    maxDrawdown:
+      provided.maxDrawdown ??
+      nullableNumber(summary?.maxDrawdownPct) ??
+      nullableNumber(summary?.maxDrawdown),
+  };
+}
+
+function nullableNumber(value: unknown): number | null {
+  const numberValue = Number(value);
+  return Number.isFinite(numberValue) ? numberValue : null;
+}
 
 const circuitBreakerManualBodySchema = z.object({
   reason: z.string().trim().optional(),
@@ -147,6 +302,236 @@ const weightDismissBodySchema = z.object({
   strategy: z.string().trim().min(1),
   recommendationId: z.string().trim().min(1),
   days: z.number().int().positive().max(365).optional(),
+});
+
+const backtestConfigSchema = z.object({
+  symbols: z.array(z.string().trim().min(1)).min(1).max(100),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  strategies: z.array(z.enum(["momentum", "mean_reversion", "mean_reversion_long", "sentiment", "options", "rayner_rsi_pullback"])).min(1),
+  useLatestModel: z.boolean().optional(),
+  mlThreshold: z.number().min(0).max(1).optional(),
+  strategyMlThresholds: z.object({
+    momentum: z.number().min(0).max(1).optional(),
+    mean_reversion: z.number().min(0).max(1).optional(),
+    sentiment: z.number().min(0).max(1).optional(),
+    options: z.number().min(0).max(1).optional(),
+    rayner_rsi_pullback: z.number().min(0).max(1).optional(),
+  }).optional(),
+  minSignalStrength: z.number().min(0).max(1).optional(),
+  slippagePct: z.number().min(0).max(0.1),
+  commissionPerTrade: z.number().min(0).max(1000),
+  initialCapital: z.number().min(1000).max(10_000_000),
+  maxOpenTrades: z.number().int().min(1).max(100),
+  stopLossPct: z.number().min(0.001).max(0.5),
+  takeProfitPct: z.number().min(0.001).max(1),
+  marketHoursOnly: z.boolean().optional(),
+  avoidOpenCloseMinutes: z.number().int().min(0).max(120).optional(),
+  stockEntryCutoffHourEt: z.number().int().min(0).max(23).optional(),
+  stockEntryCutoffMinuteEt: z.number().int().min(0).max(59).optional(),
+  minBarDollarVolume: z.number().min(0).max(1_000_000_000).optional(),
+  minAverageDailyDollarVolume: z.number().min(0).max(100_000_000_000).optional(),
+  maxParticipationPct: z.number().min(0.0001).max(1).optional(),
+  volumeSlippageFactor: z.number().min(0).max(0.1).optional(),
+  excludeHighVolatilityRegimes: z.boolean().optional(),
+  excludeBearishRegimes: z.boolean().optional(),
+  allowedRegimeTypes: z.array(z.enum(["trending", "ranging", "uncertain"])).optional(),
+  allowedRegimeTrends: z.array(z.enum(["bullish", "bearish", "sideways"])).optional(),
+  allowedRegimeVolatilities: z.array(z.enum(["high", "normal", "low"])).optional(),
+  raynerEntryRsi: z.number().min(1).max(99).optional(),
+  raynerExitRsi: z.number().min(1).max(99).optional(),
+  raynerMaxHoldDays: z.number().int().min(1).max(60).optional(),
+});
+
+const walkForwardConfigSchema = z.object({
+  totalStartDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  totalEndDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  trainWindowDays: z.number().int().min(10).max(1000),
+  testWindowDays: z.number().int().min(5).max(365),
+  stepDays: z.number().int().min(1).max(365),
+});
+
+const walkForwardBodySchema = z.object({
+  backtestConfig: backtestConfigSchema,
+  walkForwardConfig: walkForwardConfigSchema,
+});
+
+const promotionGatesBodySchema = z.object({
+  minTrades: z.number().int().nonnegative().optional(),
+  minWinRate: z.number().min(0).max(1).optional(),
+  minProfitFactor: z.number().nonnegative().optional(),
+  minExpectancy: z.number().optional(),
+  maxDrawdownPct: z.number().min(0).max(1).optional(),
+  minPositiveFoldRatio: z.number().min(0).max(1).optional(),
+  minPositiveFolds: z.number().int().nonnegative().optional(),
+  maxPaperBacktestDriftPct: z.number().min(0).optional(),
+  rejectNegativeRiskOff: z.boolean().optional(),
+  maxMacroProfitConcentrationPct: z.number().min(0).max(1).optional(),
+  minMacroRegimeExpectancy: z.number().optional(),
+  minMacroRegimeProfitFactor: z.number().nonnegative().optional(),
+  requireAllowedMacroRegime: z.boolean().optional(),
+  minEarningsWindowExpectancy: z.number().optional(),
+  maxMajorEventDayLoss: z.number().nonnegative().optional(),
+  avoidEarningsWindow: z.boolean().optional(),
+  allowedEventRiskLevels: z.array(z.enum(["none", "low", "medium", "high"])).optional(),
+  maxCalibratedSlippageBps: z.number().nonnegative().optional(),
+  rejectStaticCostFallback: z.boolean().optional(),
+  requirePositiveExpectancyAfterCosts: z.boolean().optional(),
+});
+
+const tournamentRunBodySchema = z.object({
+  runId: z.number().int().positive(),
+  name: z.string().trim().min(1).max(160).optional(),
+  gates: promotionGatesBodySchema.optional(),
+  persistExperiments: z.boolean().optional(),
+});
+
+const researchBackfillBarsBodySchema = z.object({
+  symbols: z.union([
+    z.string().trim().min(1),
+    z.array(z.string().trim().min(1)).min(1),
+  ]),
+  timeframe: z.enum(RESEARCH_BAR_TIMEFRAMES),
+  start: z.string().trim().min(1),
+  end: z.string().trim().min(1),
+  source: z.literal("alpaca").optional(),
+  failFast: z.boolean().optional(),
+});
+
+const researchBackfillMacroBodySchema = z.object({
+  start: z.string().trim().min(1),
+  end: z.string().trim().min(1),
+  source: z.literal("fred").optional(),
+});
+
+const researchBackfillEventsBodySchema = z.object({
+  symbols: z.union([
+    z.string().trim().min(1),
+    z.array(z.string().trim().min(1)).min(1),
+  ]).optional(),
+  start: z.string().trim().min(1),
+  end: z.string().trim().min(1),
+  sources: z.array(z.enum(["finnhub", "fmp", "manual"])).optional(),
+});
+
+const executionCostsRebuildBodySchema = z.object({
+  generatedAt: z.string().trim().min(1).optional(),
+});
+
+const orderTelemetryRebuildBodySchema = z.object({
+  limit: z.number().int().positive().max(500).optional(),
+  generatedAt: z.string().trim().min(1).optional(),
+});
+
+const paperValidationRunBodySchema = z.object({
+  activationId: z.number().int().positive().optional(),
+  gates: z.object({
+    minPaperTrades: z.number().int().nonnegative().optional(),
+    maxExpectancyDriftPct: z.number().nonnegative().optional(),
+    maxPaperDrawdownPct: z.number().min(0).max(1).optional(),
+    minPaperProfitFactor: z.number().nonnegative().optional(),
+    rejectWorseRiskOff: z.boolean().optional(),
+    rejectWorseMajorEventDay: z.boolean().optional(),
+    quarantine: z.boolean().optional(),
+  }).optional(),
+});
+
+const portfolioAllocationRunBodySchema = z.object({
+  mode: z.enum(["equal_weight", "expectancy_weighted", "inverse_drawdown_weighted", "capped_kelly"]).optional(),
+  generatedAt: z.string().trim().min(1).optional(),
+  caps: z.object({
+    maxWeightPerStrategy: z.number().min(0.01).max(1).optional(),
+    maxSymbolExposure: z.number().min(0.01).max(1).optional(),
+    maxTotalDrawdownPct: z.number().min(0).max(1).optional(),
+    maxCorrelatedAllocation: z.number().min(0.01).max(1).optional(),
+    maxMacroConcentration: z.number().min(0.01).max(1).optional(),
+    maxEventConcentration: z.number().min(0.01).max(1).optional(),
+    correlationThreshold: z.number().min(0).max(1).optional(),
+  }).optional(),
+});
+
+const liveReadinessRunBodySchema = z.object({
+  activationId: z.number().int().positive().optional(),
+  generatedAt: z.string().trim().min(1).optional(),
+  gates: z.object({
+    minPaperTrades: z.number().int().nonnegative().optional(),
+    minExecutionCostSamples: z.number().int().nonnegative().optional(),
+    minTelemetrySamples: z.number().int().nonnegative().optional(),
+    requireTelemetry: z.boolean().optional(),
+    requirePortfolioApproval: z.boolean().optional(),
+  }).optional(),
+});
+
+const dailyResearchReportRunBodySchema = z.object({
+  generatedAt: z.string().trim().min(1).optional(),
+  orderFetchLimit: z.number().int().positive().max(500).optional(),
+  rebuildOrderTelemetry: z.boolean().optional(),
+  signalOutcomeBackfillLimit: z.number().int().min(0).max(5000).optional(),
+});
+
+const dataQualityRunBodySchema = z.object({
+  symbols: z.union([
+    z.string().trim().min(1),
+    z.array(z.string().trim().min(1)).min(1),
+  ]).optional(),
+  timeframe: z.string().trim().min(1).optional(),
+  source: z.string().trim().min(1).optional(),
+  startIso: z.string().trim().min(1).optional(),
+  endIso: z.string().trim().min(1).optional(),
+  asOfIso: z.string().trim().min(1).optional(),
+  maxBarStalenessMinutes: z.number().positive().optional(),
+  maxMacroStalenessDays: z.number().positive().optional(),
+  maxExecutionCostProfileAgeDays: z.number().positive().optional(),
+  maxOrderTelemetryAgeDays: z.number().positive().optional(),
+  maxPriceJumpPct: z.number().positive().max(10).optional(),
+});
+
+const researchCleanupBodySchema = z.object({
+  dryRun: z.boolean().optional(),
+  apply: z.boolean().optional(),
+  archive: z.boolean().optional(),
+  generatedAt: z.string().trim().min(1).optional(),
+  confirmationText: z.string().trim().optional(),
+  policy: z.object({
+    dailyReportsDays: z.number().int().nonnegative().optional(),
+    dataQualityReportsDays: z.number().int().nonnegative().optional(),
+    liveReadinessReportsDays: z.number().int().nonnegative().optional(),
+    paperValidationReportsDays: z.number().int().nonnegative().optional(),
+    executionCostProfilesDays: z.number().int().nonnegative().optional(),
+    orderTelemetryDays: z.number().int().nonnegative().optional(),
+    sweepRunsDays: z.number().int().nonnegative().optional(),
+    tournamentRunsDays: z.number().int().nonnegative().optional(),
+    evidenceExportFilesDays: z.number().int().nonnegative().optional(),
+    keepMinimumPerType: z.number().int().nonnegative().optional(),
+    archiveBeforeDelete: z.boolean().optional(),
+    archiveDir: z.string().trim().min(1).optional(),
+    exportDir: z.string().trim().min(1).optional(),
+  }).optional(),
+});
+
+const researchSweepBodySchema = z.object({
+  name: z.string().trim().min(1).max(160).optional(),
+  strategy: z.enum(["momentum", "mean_reversion", "mean_reversion_long", "sentiment", "options", "rayner_rsi_pullback"]),
+  symbols: z.union([
+    z.string().trim().min(1),
+    z.array(z.string().trim().min(1)).min(1),
+  ]),
+  start: z.string().trim().min(1),
+  end: z.string().trim().min(1),
+  grid: z.record(z.array(z.union([z.number(), z.boolean()])).min(1)).optional(),
+  preset: z.enum(["small", "momentum_basic", "mean_reversion_guarded", "mean_reversion_long_guarded", "rayner_rsi_pullback"]).optional(),
+  maxVariants: z.number().int().positive().max(50).optional(),
+  gates: promotionGatesBodySchema.optional(),
+});
+
+const generateTrainingDataBodySchema = z.object({
+  runId: z.number().int().positive(),
+  opts: z.object({
+    source: z.literal("backtest"),
+    markAsBackfill: z.boolean(),
+    minHoldBars: z.number().int().min(1).max(500),
+    qualityThreshold: z.enum(["high", "medium", "low"]),
+  }),
 });
 
 const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
@@ -297,7 +682,8 @@ function mapStoredSentimentToResult(row: Awaited<ReturnType<typeof storage.getLa
     modelUsed:
       row.modelUsed === "claude" ||
       row.modelUsed === "finbert" ||
-      row.modelUsed === "ensemble"
+      row.modelUsed === "ensemble" ||
+      row.modelUsed === "nim"
         ? row.modelUsed
         : "keyword",
   };
@@ -476,6 +862,140 @@ function parseStrategyWeights(raw: string | null | undefined): Record<string, nu
   }
 }
 
+function sumNumeric(values: Array<number | null | undefined>): number {
+  const total = values.reduce<number>(
+    (acc, value) => acc + (Number.isFinite(Number(value)) ? Number(value) : 0),
+    0,
+  );
+  return Math.round(total * 100) / 100;
+}
+
+function safeRatioNumber(numerator: number, denominator: number): number {
+  if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator === 0) return 0;
+  return numerator / denominator;
+}
+
+function buildPnLSummary(trades: Awaited<ReturnType<typeof storage.getTradesForTorontoDay>>) {
+  const closed = trades.filter((trade) => trade.status === "closed" && trade.pnl != null);
+  const wins = closed.filter((trade) => Number(trade.pnl) > 0);
+  const losses = closed.filter((trade) => Number(trade.pnl) < 0);
+  const grossProfit = sumNumeric(wins.map((trade) => trade.pnl));
+  const grossLossAbs = Math.abs(sumNumeric(losses.map((trade) => trade.pnl)));
+  const sortedClosed = [...closed].sort((a, b) => new Date(a.closedAt ?? a.timestamp).getTime() - new Date(b.closedAt ?? b.timestamp).getTime());
+  let running = 0;
+  let peak = 0;
+  let maxDrawdownDollars = 0;
+  for (const trade of sortedClosed) {
+    running += Number(trade.pnl ?? 0);
+    peak = Math.max(peak, running);
+    maxDrawdownDollars = Math.max(maxDrawdownDollars, peak - running);
+  }
+
+  return {
+    totalTrades: trades.length,
+    openTrades: trades.filter((trade) => trade.status === "open").length,
+    closedTrades: closed.length,
+    wins: wins.length,
+    losses: losses.length,
+    winRate: closed.length > 0 ? Math.round((wins.length / closed.length) * 10_000) / 10_000 : null,
+    realizedPnl: sumNumeric(closed.map((trade) => trade.pnl)),
+    grossProfit,
+    grossLoss: -grossLossAbs,
+    profitFactor: grossLossAbs > 0 ? Math.round((grossProfit / grossLossAbs) * 10_000) / 10_000 : null,
+    maxDrawdownDollars: Math.round(maxDrawdownDollars * 100) / 100,
+  };
+}
+
+function buildSignalStatusSummary(signals: Awaited<ReturnType<typeof storage.getSignalsForTorontoDay>>) {
+  const emptyStatus = () => ({ total: 0, candidate: 0, executed: 0, filtered: 0, execution_blocked: 0 });
+  const summary = {
+    total: signals.length,
+    stock: emptyStatus(),
+    crypto: emptyStatus(),
+    byStrategy: {} as Record<string, ReturnType<typeof emptyStatus>>,
+    latestSignalAt: signals[0]?.timestamp ?? null,
+  };
+
+  for (const signal of signals) {
+    const kind = signal.symbol.includes("/") || signal.symbol.endsWith("USD") ? "crypto" : "stock";
+    const status = normalizeSignalStatus(signal.status, signal.reason);
+    summary[kind].total += 1;
+    summary[kind][status] += 1;
+    const strategySummary = summary.byStrategy[signal.strategy] ?? emptyStatus();
+    strategySummary.total += 1;
+    strategySummary[status] += 1;
+    summary.byStrategy[signal.strategy] = strategySummary;
+  }
+
+  return summary;
+}
+
+function buildShadowValidationSummary(
+  rows: Awaited<ReturnType<typeof storage.getRecentShadowEvaluations>>,
+  startIso: string,
+  endIso: string,
+) {
+  const dayRows = rows.filter((row) => row.entryTime >= startIso && row.entryTime < endIso);
+  const resolvedRows = dayRows.filter((row) => row.outcome != null);
+  const disagreements = dayRows.filter((row) => !row.agreedOnDecision);
+  const logisticTradeRows = dayRows.filter((row) => row.logisticDecision === "trade" || row.logisticDecision === "allow");
+  const logisticSkipRows = dayRows.filter((row) => row.logisticDecision === "skip" || row.logisticDecision === "block");
+  const logisticWinRows = resolvedRows.filter(
+    (row) => (row.logisticDecision === "trade" || row.logisticDecision === "allow") && row.outcome === "win",
+  );
+  const logisticResolvedTradeRows = resolvedRows.filter(
+    (row) => row.logisticDecision === "trade" || row.logisticDecision === "allow",
+  );
+
+  return {
+    total: dayRows.length,
+    resolved: resolvedRows.length,
+    agreementRate: dayRows.length > 0 ? Math.round(((dayRows.length - disagreements.length) / dayRows.length) * 10_000) / 10_000 : null,
+    disagreements: disagreements.length,
+    logisticTradeVotes: logisticTradeRows.length,
+    logisticSkipVotes: logisticSkipRows.length,
+    logisticAvgProbability:
+      dayRows.length > 0
+        ? Math.round(
+            safeRatioNumber(
+              dayRows.reduce((acc, row) => acc + Number(row.logisticProbability ?? 0), 0),
+              dayRows.filter((row) => row.logisticProbability != null).length,
+            ) * 10_000,
+          ) / 10_000
+        : null,
+    logisticResolvedTradeWinRate:
+      logisticResolvedTradeRows.length > 0
+        ? Math.round((logisticWinRows.length / logisticResolvedTradeRows.length) * 10_000) / 10_000
+        : null,
+    pendingRows: dayRows.length - resolvedRows.length,
+  };
+}
+
+function buildLiveValidationVerdict(params: {
+  engineStatus: "running" | "stopped" | "warming_up" | "error";
+  reconciliationStatus: "clean" | "diverged" | "error" | null;
+  signalSummary: ReturnType<typeof buildSignalStatusSummary>;
+  pnlSummary: ReturnType<typeof buildPnLSummary>;
+}) {
+  const issues: string[] = [];
+  if (params.engineStatus !== "running") issues.push(`engine_status_${params.engineStatus}`);
+  if (params.reconciliationStatus && params.reconciliationStatus !== "clean") {
+    issues.push(`reconciliation_${params.reconciliationStatus}`);
+  }
+  if (params.signalSummary.stock.total === 0) issues.push("no_stock_signals");
+  if (params.signalSummary.total === 0) issues.push("no_signals");
+  if (params.pnlSummary.maxDrawdownDollars > 750) issues.push("drawdown_watch");
+
+  return {
+    status: issues.length === 0 ? "healthy" : "watch",
+    issues,
+    nextAction:
+      issues.length === 0
+        ? "Continue paper trading and review after close."
+        : "Investigate listed issues before changing model or risk settings.",
+  };
+}
+
 async function buildShadowSummaryPayload(userId = 1) {
   const [resolvedTradeEvaluations, signalEvaluations, runtimeConfig] = await Promise.all([
     storage.getResolvedShadowEvaluations(150, userId),
@@ -597,6 +1117,35 @@ function mapDashboardAccountData(alpacaAccount: Awaited<ReturnType<typeof alpaca
   } : null;
 }
 
+const dashboardCryptoDustMaxMarketValueUsd = Number(process.env.CRYPTO_DUST_MAX_MARKET_VALUE_USD ?? "0.01");
+const dashboardCryptoDustCloseNotionalUsd = Number(process.env.CRYPTO_DUST_CLOSE_NOTIONAL_USD ?? "10");
+const DASHBOARD_CRYPTO_DUST_MAX_MARKET_VALUE_USD = Math.max(
+  Number.isFinite(dashboardCryptoDustMaxMarketValueUsd) ? dashboardCryptoDustMaxMarketValueUsd : 0.01,
+  Number.isFinite(dashboardCryptoDustCloseNotionalUsd) ? dashboardCryptoDustCloseNotionalUsd : 10,
+);
+
+function isDashboardCryptoDustPosition(position: alpaca.AlpacaPosition): boolean {
+  if (position.asset_class !== "crypto") return false;
+  const qty = Math.abs(Number.parseFloat(position.qty));
+  if (!(qty > 0)) return true;
+
+  const threshold = Number.isFinite(DASHBOARD_CRYPTO_DUST_MAX_MARKET_VALUE_USD)
+    ? Math.max(0, DASHBOARD_CRYPTO_DUST_MAX_MARKET_VALUE_USD)
+    : 10;
+  const marketValue = Math.abs(Number.parseFloat(position.market_value));
+  if (Number.isFinite(marketValue) && marketValue > 0) {
+    return marketValue <= threshold;
+  }
+
+  const costBasis = Math.abs(Number.parseFloat(position.cost_basis));
+  if (Number.isFinite(costBasis) && costBasis > 0) {
+    return costBasis <= threshold;
+  }
+
+  const currentPrice = Math.abs(Number.parseFloat(position.current_price));
+  return Number.isFinite(currentPrice) && currentPrice > 0 && qty * currentPrice <= threshold;
+}
+
 function applyDashboardAccountToPortfolio(
   portfolio: Awaited<ReturnType<typeof storage.getPortfolio>>,
   accountData: ReturnType<typeof mapDashboardAccountData>,
@@ -661,6 +1210,9 @@ async function buildDashboardPositionsPayload(userId: number) {
     storage.getPortfolio(userId),
   ]);
 
+  const visibleAlpacaPositions = alpacaPositions.filter(
+    (position) => !isDashboardCryptoDustPosition(position),
+  );
   const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
   const marketData = runtimeSnapshot?.marketData ?? { stocks: [], crypto: [] };
   const priceBySymbol = new Map(
@@ -677,9 +1229,9 @@ async function buildDashboardPositionsPayload(userId: number) {
       recentBotHistoryBySymbol.set(trade.symbol, trade);
     }
   }
-  const alpacaSymbols = new Set(alpacaPositions.map((p) => p.symbol));
+  const alpacaSymbols = new Set(visibleAlpacaPositions.map((p) => p.symbol));
 
-  const positions = alpacaPositions.map((pos) => {
+  const positions = visibleAlpacaPositions.map((pos) => {
     const bot = openBotBySymbol.get(pos.symbol);
     const priorBot = recentBotHistoryBySymbol.get(pos.symbol);
     const isBotLeg = bot != null;
@@ -900,6 +1452,35 @@ function getRuntimeSnapshotForUser(userId: number) {
   return getUserEngineSnapshot(userId);
 }
 
+function parseJsonColumn<T>(value: string | null | undefined): T | null {
+  if (!value) return null;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function buildBacktestStatusPayload(userId: number, kind?: BacktestRunKind) {
+  const active = getBacktestJobStatus(userId, kind);
+  if (active) {
+    return active;
+  }
+  const targetKind = kind ?? "backtest";
+  const latest = await storage.getLatestBacktestRun(targetKind, userId);
+  if (!latest) return null;
+  return {
+    runId: latest.id,
+    userId,
+    kind: latest.kind as BacktestRunKind,
+    status: latest.status,
+    progress: parseJsonColumn(latest.progressJson),
+    startedAt: latest.startedAt ?? latest.createdAt,
+    completedAt: latest.completedAt ?? null,
+    errorMessage: latest.errorMessage ?? null,
+  };
+}
+
 function getPrimaryRuntimeRegime(userId: number) {
   return getRuntimeSnapshotForUser(userId)?.primaryMarketRegime ?? null;
 }
@@ -1049,6 +1630,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           heapTotal: Math.round(memory.heapTotal / 1024 / 1024),
           rss: Math.round(memory.rss / 1024 / 1024),
         },
+        engine,
         engineStatus,
         lastReconciliation: mappedReconciliation,
         circuitBreakerStatus: circuitBreakerStatus.status,
@@ -1305,6 +1887,76 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.json({ ok: true });
   });
 
+  app.get("/api/admin/nim/status", async (_req, res) => {
+    const status = nimClient.getStatus();
+    res.json({
+      ...status,
+      cache_entries: getNimFeatureCacheStats(),
+      models: {
+        sentiment: NIM_MODELS.SENTIMENT,
+        reasoning: NIM_MODELS.REASONING,
+        general: NIM_MODELS.GENERAL,
+      },
+    });
+  });
+
+  app.post("/api/admin/nim/test", async (req, res) => {
+    const parsed = nimTestBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const userId = getRequestUserId(req);
+      const symbol = parsed.data.symbol.trim().toUpperCase();
+      const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+      const marketRow = [...(runtimeSnapshot?.marketData.stocks ?? []), ...(runtimeSnapshot?.marketData.crypto ?? [])]
+        .find((row) => row.symbol.toUpperCase() === symbol);
+      const macroRegime =
+        runtimeSnapshot?.marketIntelligence?.macro ??
+        (await withTimeout(getMarketIntelligenceSnapshot(userId).catch(() => null), 1_000, null))?.macro ??
+        null;
+      const spySeries = runtimeSnapshot?.historicalPriceSeries?.SPY ?? [];
+      const spyStart = spySeries.length >= 6 ? spySeries[spySeries.length - 6] : spySeries[0];
+      const spyEnd = spySeries[spySeries.length - 1];
+      const spyChange5dPct =
+        Number.isFinite(spyStart) && Number.isFinite(spyEnd) && spyStart && spyStart > 0
+          ? ((Number(spyEnd) - Number(spyStart)) / Number(spyStart)) * 100
+          : null;
+      const features = await generateNimFeatures(symbol, {
+        strategy: "admin_test",
+        rsi: Number(marketRow?.rsi ?? 50),
+        macd: Number((marketRow?.macd ?? 0) - (marketRow?.macdSignal ?? 0)),
+        volumeRatio: Number(marketRow?.volume ?? 0) / 50_000_000,
+        dayChange: Number(marketRow?.changePct ?? 0),
+        regime: runtimeSnapshot?.primaryMarketRegime ?? "admin_test",
+        macroRegime,
+        asOfDate: new Date().toISOString(),
+        spyChange5dPct,
+        vixLevel: null,
+        fedStance: macroRegime?.summary ?? null,
+      });
+
+      return res.json({
+        symbol,
+        features,
+        status: {
+          ...nimClient.getStatus(),
+          cache_entries: getNimFeatureCacheStats(),
+        },
+      });
+    } catch (err) {
+      console.error("[admin/nim/test]", err);
+      return res.status(500).json({
+        error: "NIM test failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
   app.get("/api/admin/tuning-config", async (req, res) => {
     const userId = getRequestUserId(req);
     const defaults = getDefaultUserTuningSettings();
@@ -1405,6 +2057,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const userId = getRequestUserId(req);
       const report = await trainLogisticModel(userId, {
         persist: parsed.data.persist !== false,
+        backtestRunId: parsed.data.backtestRunId,
       });
       clearUserRouteCaches(userId);
       refreshMlDashboardCache(userId, "admin/ml/train");
@@ -1431,6 +2084,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const userId = getRequestUserId(req);
       const report = await labelPendingSignalOutcomes(userId, {
         limit: parsed.data.limit,
+        actionableOnly: parsed.data.actionableOnly,
+        statuses: parsed.data.statuses,
+        strategies: parsed.data.strategies,
       });
       clearUserRouteCaches(userId);
       refreshMlDashboardCache(userId, "admin/ml/backfill-signal-outcomes");
@@ -1439,6 +2095,125 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("[admin/ml/backfill-signal-outcomes]", err);
       res.status(500).json({
         error: "Signal outcome labeling failed",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/research/signal-shadow/run", async (req, res) => {
+    const parsed = signalShadowReportBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const userId = getRequestUserId(req);
+      const statuses = parsed.data.statuses ?? ["execution_blocked", "candidate", "executed"];
+      const actionableOnly = parsed.data.actionableOnly ?? true;
+      let backfill: { scanned: number; resolved: number } | null = null;
+      if ((parsed.data.backfillLimit ?? 0) > 0) {
+        backfill = await labelPendingSignalOutcomes(userId, {
+          limit: parsed.data.backfillLimit,
+          actionableOnly,
+          statuses,
+          strategies: parsed.data.strategies,
+        });
+      }
+      const report = await buildSignalShadowReport(storage, userId, {
+        limit: parsed.data.limit,
+        actionableOnly,
+        statuses,
+        strategies: parsed.data.strategies,
+      });
+      res.json({ backfill, report });
+    } catch (err) {
+      console.error("[research/signal-shadow/run]", err);
+      res.status(500).json({
+        error: "Failed to build signal shadow report",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/research/signal-shadow/latest", async (req, res) => {
+    try {
+      const limit = parsePositiveIntQuery(req.query.limit, 2500) ?? 2500;
+      const statuses =
+        typeof req.query.statuses === "string" && req.query.statuses.trim().length > 0
+          ? req.query.statuses.split(",").map((value) => value.trim()).filter(Boolean)
+          : ["execution_blocked", "candidate", "executed", "filtered"];
+      const strategies =
+        typeof req.query.strategies === "string" && req.query.strategies.trim().length > 0
+          ? req.query.strategies.split(",").map((value) => value.trim()).filter(Boolean)
+          : undefined;
+      const actionableOnly = req.query.actionableOnly !== "false";
+      res.json(
+        await buildSignalShadowReport(storage, getRequestUserId(req), {
+          limit,
+          statuses,
+          strategies,
+          actionableOnly,
+        }),
+      );
+    } catch (err) {
+      console.error("[research/signal-shadow/latest]", err);
+      res.status(500).json({
+        error: "Failed to build signal shadow report",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/research/signal-gate-recommendations/latest", async (req, res) => {
+    const parsed = signalGateRecommendationQuerySchema.safeParse(req.query ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid query",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      res.json(
+        await buildSignalGateRecommendationReport(storage, getRequestUserId(req), {
+          limit: parsed.data.limit,
+          minClearSamples: parsed.data.minClearSamples,
+        }),
+      );
+    } catch (err) {
+      console.error("[research/signal-gate-recommendations/latest]", err);
+      res.status(500).json({
+        error: "Failed to build signal gate recommendations",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/research/signal-shadow/scheduler", async (req, res) => {
+    try {
+      const scheduler = getSignalShadowScheduler(storage);
+      res.json(await scheduler.getFreshnessStatus(getRequestUserId(req)));
+    } catch (err) {
+      console.error("[research/signal-shadow/scheduler]", err);
+      res.status(500).json({
+        error: "Failed to load signal shadow scheduler status",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/research/signal-shadow/scheduler/run", async (req, res) => {
+    try {
+      const scheduler = getSignalShadowScheduler(storage);
+      const state = await scheduler.runOnce("manual");
+      const freshness = await scheduler.getFreshnessStatus(getRequestUserId(req));
+      res.json({ state, freshness });
+    } catch (err) {
+      console.error("[research/signal-shadow/scheduler/run]", err);
+      res.status(500).json({
+        error: "Failed to run signal shadow scheduler",
         message: (err as Error).message,
       });
     }
@@ -1470,6 +2245,64 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  app.get("/api/admin/ml/runtime-config", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const runtimeConfig = await storage.getMlRuntimeConfig(userId);
+      const [liveModelArtifact, shadowModelArtifact, latestModelArtifact] = await Promise.all([
+        runtimeConfig.liveModel.startsWith("logistic-")
+          ? storage.getMlModel(runtimeConfig.liveModel, userId)
+          : Promise.resolve(null),
+        runtimeConfig.shadowModel?.startsWith("logistic-")
+          ? storage.getMlModel(runtimeConfig.shadowModel, userId)
+          : Promise.resolve(null),
+        storage.getLatestMlModel(userId),
+      ]);
+
+      res.json({
+        live_model: runtimeConfig.liveModel,
+        shadow_model: runtimeConfig.shadowModel,
+        shadow_mode_enabled: runtimeConfig.shadowModeEnabled === 1,
+        gate_mode: runtimeConfig.gateMode ?? "rank",
+        ml_role: runtimeConfig.mlRole ?? "sizer",
+        promoted_at: runtimeConfig.promotedAt ?? null,
+        updated_at: runtimeConfig.updatedAt,
+        artifacts: {
+          live: liveModelArtifact
+            ? {
+                version: liveModelArtifact.version,
+                trained_at: liveModelArtifact.trainedAt,
+                holdout_auc: liveModelArtifact.holdoutAuc,
+                holdout_brier: liveModelArtifact.holdoutBrier,
+              }
+            : null,
+          shadow: shadowModelArtifact
+            ? {
+                version: shadowModelArtifact.version,
+                trained_at: shadowModelArtifact.trainedAt,
+                holdout_auc: shadowModelArtifact.holdoutAuc,
+                holdout_brier: shadowModelArtifact.holdoutBrier,
+              }
+            : null,
+          latest: latestModelArtifact
+            ? {
+                version: latestModelArtifact.version,
+                trained_at: latestModelArtifact.trainedAt,
+                holdout_auc: latestModelArtifact.holdoutAuc,
+                holdout_brier: latestModelArtifact.holdoutBrier,
+              }
+            : null,
+        },
+      });
+    } catch (err) {
+      console.error("[admin/ml/runtime-config]", err);
+      res.status(500).json({
+        error: "Failed to load ML runtime config",
+        message: (err as Error).message,
+      });
+    }
+  });
+
   app.post("/api/admin/ml/promote", async (req, res) => {
     const parsed = mlPromoteBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -1480,41 +2313,107 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
+      const userId = getRequestUserId(req);
       const [shadowSummary, runtimeConfig] = await Promise.all([
-        buildShadowSummaryPayload(getRequestUserId(req)),
-        storage.getMlRuntimeConfig(getRequestUserId(req)),
+        buildShadowSummaryPayload(userId),
+        storage.getMlRuntimeConfig(userId),
       ]);
       const targetModel =
+        parsed.data.modelId ||
         parsed.data.modelVersion ||
         runtimeConfig.shadowModel ||
-        "logistic-v1";
-      const trainedModel = await storage.getMlModel(targetModel, getRequestUserId(req));
-      if (!trainedModel) {
+        "heuristic-v1";
+      const isHeuristicModel = targetModel === "heuristic-v1";
+      const trainedModel = isHeuristicModel
+        ? null
+        : await storage.getMlModel(targetModel, userId);
+      if (!isHeuristicModel && !trainedModel) {
         return res.status(400).json({
           error: "Promotion failed",
           message: `No trained ${targetModel} model is available to promote.`,
         });
       }
-      if (!shadowSummary.promotionGate.canPromote) {
+      if (!isHeuristicModel && !shadowSummary.promotionGate.canPromote) {
         return res.status(400).json({
           error: "Promotion gate not met",
           shadowSummary,
         });
       }
 
+      const promotedAt = new Date().toISOString();
+      const metrics = await resolvePromotionMetrics({
+        userId,
+        walkForwardRunId: parsed.data.walkForwardRunId,
+        winRate: parsed.data.winRate,
+        profitFactor: parsed.data.profitFactor,
+        maxDrawdown: parsed.data.maxDrawdown,
+      });
       const updated = await storage.saveMlRuntimeConfig({
         liveModel: targetModel,
-        shadowModel: runtimeConfig.liveModel,
+        shadowModel:
+          isHeuristicModel
+            ? runtimeConfig.shadowModel ?? "logistic-v2"
+            : runtimeConfig.liveModel,
         shadowModeEnabled: 1,
-        promotedAt: new Date().toISOString(),
-      }, getRequestUserId(req));
-      res.json({ ok: true, runtimeConfig: updated, shadowSummary });
+        mlRole: isHeuristicModel ? "gate" : runtimeConfig.mlRole,
+        promotedAt,
+      }, userId);
+      const promotion = await storage.createModelPromotion({
+        modelId: targetModel,
+        promotedAt,
+        walkForwardRunId: metrics.walkForwardRunId,
+        winRate: metrics.winRate,
+        profitFactor: metrics.profitFactor,
+        maxDrawdown: metrics.maxDrawdown,
+      }, userId);
+      clearUserRouteCaches(userId);
+      refreshMlDashboardCache(userId, "admin/ml/promote");
+      res.json({ ok: true, runtimeConfig: updated, promotion, shadowSummary });
     } catch (err) {
       console.error("[admin/ml/promote]", err);
       res.status(500).json({
         error: "Promotion failed",
         message: (err as Error).message,
       });
+    }
+  });
+
+  app.get("/api/admin/ml/lightgbm-evaluate", requireAuth, async (req, res) => {
+    try {
+        const dataset = (req.query["dataset"] as string | undefined) ?? "run37_42_unique";
+        const allowedDatasets = new Set(["run37", "run42", "run37_42_unique", "nim_all_unique"]);
+        if (!allowedDatasets.has(dataset)) {
+          return res.status(400).json({ error: "Invalid dataset. Use: run37, run42, run37_42_unique, nim_all_unique" });
+        }
+        const sidecarDir = join(process.cwd(), "server", "ml", "python-sidecar");
+        const dbPath = join(process.cwd(), "data", "trading-agent.db");
+        const python = process.platform === "win32" ? join(sidecarDir, ".venv", "Scripts", "python.exe") : join(sidecarDir, ".venv", "bin", "python");
+        const scriptPath = join(sidecarDir, "evaluate_lightgbm.py");
+
+        const output = await new Promise<string>((resolve, reject) => {
+          const proc = spawn(python, [scriptPath, "--db", dbPath, "--dataset", dataset], {
+            cwd: sidecarDir,
+            timeout: 120_000,
+          });
+          const chunks: Buffer[] = [];
+          const errChunks: Buffer[] = [];
+          proc.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+          proc.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+          proc.on("close", (code) => {
+            if (code !== 0) {
+              reject(new Error(`LightGBM evaluate exited ${code}: ${Buffer.concat(errChunks).toString().slice(0, 500)}`));
+            } else {
+              resolve(Buffer.concat(chunks).toString());
+            }
+          });
+          proc.on("error", reject);
+        });
+
+        const report = JSON.parse(output) as Record<string, unknown>;
+        res.json({ ok: true, dataset, report });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: "LightGBM evaluate failed", message: msg });
     }
   });
 
@@ -1885,6 +2784,660 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       res.status(500).json({
         error: "Failed to build daily report",
         message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/admin/live-validation/daily", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const calendarDay = resolveQueryCalendarDay(req.query.date ?? req.query.day);
+      const { startIso, endIso } = torontoDayUtcRange(calendarDay);
+      const [
+        trades,
+        signals,
+        runtimeConfig,
+        recentShadowRows,
+        latestReconciliation,
+        circuitBreakerStatus,
+        marketClock,
+      ] = await Promise.all([
+        storage.getTradesForTorontoDay(calendarDay, userId),
+        storage.getSignalsForTorontoDay(calendarDay, 100000, userId),
+        storage.getMlRuntimeConfig(userId),
+        storage.getRecentShadowEvaluations(5000, userId),
+        storage.getLatestReconciliation(userId),
+        buildCircuitBreakerPayload(userId),
+        withTimeout(alpaca.getMarketClock(userId).catch(() => null), 1_500, null),
+      ]);
+
+      const engine = getUserEngine(userId);
+      const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+      const mappedReconciliation = mapReconciliationEntry(latestReconciliation);
+      const engineStatus: "running" | "stopped" | "warming_up" | "error" =
+        !engine.running
+          ? "stopped"
+          : mappedReconciliation?.status === "error"
+            ? "error"
+            : runtimeSnapshot?.entryGuard.status === "warming_up"
+              ? "warming_up"
+              : "running";
+      const pnlSummary = buildPnLSummary(trades);
+      const signalSummary = buildSignalStatusSummary(signals);
+      const shadowValidation = buildShadowValidationSummary(recentShadowRows, startIso, endIso);
+
+      res.json({
+        date: calendarDay,
+        generatedAt: new Date().toISOString(),
+        runtime: {
+          liveModel: runtimeConfig.liveModel,
+          shadowModel: runtimeConfig.shadowModel,
+          shadowModeEnabled: !!runtimeConfig.shadowModeEnabled,
+          gateMode: runtimeConfig.gateMode,
+          mlRole: runtimeConfig.mlRole,
+          nimLiveSignalFeatures: (process.env.NIM_LIVE_SIGNAL_FEATURES ?? "false").trim().toLowerCase() === "true",
+        },
+        health: {
+          engineStatus,
+          engine,
+          marketStatus: marketClock ? (marketClock.is_open ? "open" : "closed") : "unknown",
+          isMarketOpen: marketClock?.is_open ?? null,
+          nextClose: marketClock?.next_close ?? null,
+          circuitBreakerStatus: circuitBreakerStatus.status,
+          reconciliation: mappedReconciliation,
+          wsStatus: runtimeSnapshot?.wsStatus ?? getMarketDataStreamHealth(),
+        },
+        pnl: pnlSummary,
+        signals: signalSummary,
+        shadowValidation,
+        openTrades: trades
+          .filter((trade) => trade.status === "open")
+          .map((trade) => ({
+            id: trade.id,
+            symbol: trade.symbol,
+            side: trade.side,
+            strategy: trade.strategy,
+            quantity: trade.quantity,
+            entryPrice: trade.entryPrice,
+            timestamp: trade.timestamp,
+          })),
+        verdict: buildLiveValidationVerdict({
+          engineStatus,
+          reconciliationStatus: mappedReconciliation?.status ?? null,
+          signalSummary,
+          pnlSummary,
+        }),
+      });
+    } catch (err) {
+      console.error("[admin/live-validation/daily]", err);
+      res.status(500).json({
+        error: "Failed to build live validation report",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/backtest/run", async (req, res) => {
+    const parsed = backtestConfigSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const result = await startBacktestRun(getRequestUserId(req), parsed.data);
+      res.json({
+        ok: true,
+        kind: "backtest",
+        runId: result.runId,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to start backtest",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/backtest/status", async (req, res) => {
+    try {
+      const kind =
+        req.query.kind === "walk_forward" || req.query.kind === "backtest"
+          ? (req.query.kind as BacktestRunKind)
+          : undefined;
+      res.json(await buildBacktestStatusPayload(getRequestUserId(req), kind));
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to load backtest status",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/backtest/results", async (req, res) => {
+    try {
+      const latest = await storage.getLatestBacktestRun("backtest", getRequestUserId(req));
+      res.json({
+        run: latest,
+        summary: parseJsonColumn(latest?.summaryJson),
+        result: parseJsonColumn(latest?.resultJson),
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to load latest backtest result",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/api/backtest/walk-forward", async (req, res) => {
+    const parsed = walkForwardBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const result = await startWalkForwardRun(
+        getRequestUserId(req),
+        parsed.data.backtestConfig,
+        parsed.data.walkForwardConfig,
+      );
+      res.json({
+        ok: true,
+        kind: "walk_forward",
+        runId: result.runId,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to start walk-forward run",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/backtest/walk-forward/results", async (req, res) => {
+    try {
+      const latest = await storage.getLatestBacktestRun("walk_forward", getRequestUserId(req));
+      res.json({
+        run: latest,
+        summary: parseJsonColumn(latest?.summaryJson),
+        result: parseJsonColumn(latest?.resultJson),
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to load walk-forward results",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/api/backtest/generate-training-data", async (req, res) => {
+    const parsed = generateTrainingDataBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const payload = await generateTrainingDataFromRun(
+        parsed.data.runId,
+        getRequestUserId(req),
+        parsed.data.opts,
+      );
+      res.json(payload);
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to generate training data",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/backtest/history", async (req, res) => {
+    try {
+      const kind =
+        req.query.kind === "walk_forward" || req.query.kind === "backtest"
+          ? (req.query.kind as BacktestRunKind)
+          : undefined;
+      const limit = parsePositiveIntQuery(req.query.limit, 20) ?? 20;
+      const runs = await storage.listBacktestRuns(getRequestUserId(req), { kind, limit });
+      res.json(
+        runs.map((run) => ({
+          ...run,
+          summary: parseJsonColumn(run.summaryJson),
+          progress: parseJsonColumn(run.progressJson),
+        })),
+      );
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to load backtest history",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/api/research/tournament", async (req, res) => {
+    const parsed = tournamentRunBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const payload = await runTournamentFromBacktestRun(
+        storage,
+        getRequestUserId(req),
+        parsed.data,
+      );
+      res.json({
+        ok: true,
+        ...payload,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to run strategy tournament",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/research/tournament/history", async (req, res) => {
+    try {
+      const limit = parsePositiveIntQuery(req.query.limit, 20) ?? 20;
+      const status = typeof req.query.status === "string" && req.query.status.trim()
+        ? req.query.status.trim()
+        : undefined;
+      const runs = await storage.listStrategyTournamentRuns(getRequestUserId(req), { limit, status });
+      res.json(
+        runs.map((run) => ({
+          ...run,
+          config: parseJsonColumn(run.configJson),
+          report: parseJsonColumn(run.reportJson),
+          failureReasons: parseJsonColumn(run.failureReasonsJson),
+        })),
+      );
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to load strategy tournament history",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/ops/pre-restart-check", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const report = await buildPreRestartCheckReport(storage, {
+        userId,
+        getBrokerPositions: alpaca.getPositions,
+      });
+      res.json(report);
+    } catch (err) {
+      console.error("[ops/pre-restart-check]", err);
+      res.status(500).json({
+        error: "Failed to run pre-restart check",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/research/data/backfill-bars", async (req, res) => {
+    const parsed = researchBackfillBarsBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    const symbols = Array.isArray(parsed.data.symbols)
+      ? parsed.data.symbols
+      : parsed.data.symbols.split(",").map((symbol) => symbol.trim()).filter(Boolean);
+
+    try {
+      const report = await backfillAlpacaResearchBars(storage, {
+        userId: getRequestUserId(req),
+        symbols,
+        timeframe: parsed.data.timeframe,
+        start: parsed.data.start,
+        end: parsed.data.end,
+        source: parsed.data.source ?? "alpaca",
+        failFast: parsed.data.failFast,
+      });
+      res.json({
+        ok: report.failed.length === 0,
+        report,
+      });
+    } catch (error) {
+      if (error instanceof ResearchBackfillError) {
+        return res.status(error.statusCode).json({
+          error: error.message,
+        });
+      }
+      res.status(500).json({
+        error: "Failed to backfill research market bars",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/api/research/data/backfill-macro", async (req, res) => {
+    const parsed = researchBackfillMacroBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const report = await backfillFredMacroSnapshots(storage, {
+        userId: getRequestUserId(req),
+        start: parsed.data.start,
+        end: parsed.data.end,
+        source: parsed.data.source ?? "fred",
+      });
+      res.json({
+        ok: true,
+        report,
+      });
+    } catch (error) {
+      if (error instanceof MacroBackfillError) {
+        return res.status(error.statusCode).json({
+          error: error.message,
+        });
+      }
+      res.status(500).json({
+        error: "Failed to backfill FRED macro snapshots",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/api/research/data/backfill-events", async (req, res) => {
+    const parsed = researchBackfillEventsBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    const symbols = parsed.data.symbols == null
+      ? []
+      : Array.isArray(parsed.data.symbols)
+        ? parsed.data.symbols
+        : parsed.data.symbols.split(",").map((symbol) => symbol.trim()).filter(Boolean);
+
+    try {
+      const report = await backfillResearchEvents(storage, {
+        userId: getRequestUserId(req),
+        start: parsed.data.start,
+        end: parsed.data.end,
+        symbols,
+        sources: parsed.data.sources,
+      });
+      res.json({
+        ok: report.errors.length === 0,
+        report,
+      });
+    } catch (error) {
+      if (error instanceof EventBackfillError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      res.status(500).json({
+        error: "Failed to backfill research events",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/api/research/execution-costs/rebuild", async (req, res) => {
+    const parsed = executionCostsRebuildBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const report = await rebuildPaperExecutionCostProfiles(storage, getRequestUserId(req), {
+        generatedAt: parsed.data.generatedAt,
+      });
+      const latestProfile = await storage.getLatestExecutionCostProfile(getRequestUserId(req), {
+        source: "paper",
+        scopeType: "universe",
+        scopeKey: "ALL",
+      });
+      res.json({
+        ok: true,
+        report,
+        model: executionCostReportForUi({
+          config: readExecutionCostModelConfigFromEnv(),
+          latestProfile,
+        }),
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to rebuild paper execution cost profiles",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/research/execution-costs/latest", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const profiles = await storage.listExecutionCostProfiles(userId, { source: "paper", limit: 20 });
+      const latestProfile = await storage.getLatestExecutionCostProfile(userId, {
+        source: "paper",
+        scopeType: "universe",
+        scopeKey: "ALL",
+      });
+      res.json({
+        ok: true,
+        model: executionCostReportForUi({
+          config: readExecutionCostModelConfigFromEnv(),
+          latestProfile,
+        }),
+        latestProfile,
+        profiles,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to load execution cost profiles",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/api/research/order-telemetry/rebuild", async (req, res) => {
+    const parsed = orderTelemetryRebuildBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const report = await rebuildOrderTelemetryFromBroker(storage, getRequestUserId(req), {
+        fetchOrders: alpaca.getOrders,
+        limit: parsed.data.limit,
+        generatedAt: parsed.data.generatedAt,
+      });
+      res.json({ ok: true, report });
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to rebuild paper order telemetry",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/research/order-telemetry/latest", async (req, res) => {
+    try {
+      const snapshot = await latestOrderTelemetrySnapshot(storage, getRequestUserId(req), {
+        limit: parsePositiveIntQuery(req.query.limit, 500) ?? 500,
+      });
+      res.json({ ok: true, ...snapshot });
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to load paper order telemetry",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/api/research/sweeps", async (req, res) => {
+    const parsed = researchSweepBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    const symbols = Array.isArray(parsed.data.symbols)
+      ? parsed.data.symbols
+      : parsed.data.symbols.split(",").map((symbol) => symbol.trim()).filter(Boolean);
+
+    try {
+      const job = await sweepJobManager.start(storage, {
+        userId: getRequestUserId(req),
+        name: parsed.data.name,
+        strategy: parsed.data.strategy,
+        symbols,
+        start: parsed.data.start,
+        end: parsed.data.end,
+        grid: parsed.data.grid,
+        preset: parsed.data.preset,
+        maxVariants: parsed.data.maxVariants,
+        gates: parsed.data.gates,
+      });
+      res.json({
+        ok: true,
+        sweepRunId: job.sweepRunId,
+        jobId: job.jobId,
+        status: job.status,
+        job,
+      });
+    } catch (error) {
+      const normalized = normalizeSweepStartError(error);
+      if (normalized instanceof SweepError || normalized instanceof SweepJobError) {
+        return res.status(normalized.statusCode).json({ error: normalized.message });
+      }
+      res.status(500).json({
+        error: "Failed to start strategy sweep",
+        message: normalized instanceof Error ? normalized.message : String(normalized),
+      });
+    }
+  });
+
+  app.get("/api/research/sweeps/history", async (req, res) => {
+    try {
+      const limit = parsePositiveIntQuery(req.query.limit, 20) ?? 20;
+      const runs = await storage.listStrategySweepRuns(getRequestUserId(req), { limit });
+      res.json(runs.map((run) => serializeSweepRun(run)));
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to load sweep history",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/research/sweeps/:id", async (req, res) => {
+    try {
+      const sweepId = Number(req.params.id);
+      if (!Number.isInteger(sweepId) || sweepId <= 0) {
+        return res.status(400).json({ error: "Invalid sweep id" });
+      }
+      const userId = getRequestUserId(req);
+      res.json(await buildSweepResponse(storage, userId, sweepId));
+    } catch (error) {
+      if (error instanceof SweepJobError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      res.status(500).json({
+        error: "Failed to load sweep",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/api/research/sweeps/:id/cancel", async (req, res) => {
+    try {
+      const sweepId = Number(req.params.id);
+      if (!Number.isInteger(sweepId) || sweepId <= 0) {
+        return res.status(400).json({ error: "Invalid sweep id" });
+      }
+      const userId = getRequestUserId(req);
+      const job = await sweepJobManager.cancel(storage, userId, sweepId);
+      res.json({
+        ok: true,
+        sweep: await buildSweepResponse(storage, userId, sweepId, job),
+      });
+    } catch (error) {
+      if (error instanceof SweepJobError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      res.status(500).json({
+        error: "Failed to cancel sweep",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/backtest/readiness", async (req, res) => {
+    try {
+      res.json(await evaluateLiveReadiness(getRequestUserId(req)));
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to evaluate live readiness",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/api/backtest/auto/status", async (_req, res) => {
+    res.json(getBacktestAutomationStatus());
+  });
+
+  app.post("/api/backtest/auto/start", async (req, res) => {
+    try {
+      res.json(
+        await queueBacktestAutomation({
+          userId: getRequestUserId(req),
+          force: req.body?.force === true,
+          reason: "manual",
+        }),
+      );
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to start automatic backtest pipeline",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/api/backtest/auto/stop", async (req, res) => {
+    try {
+      res.json(stopBacktestAutomation(getRequestUserId(req)));
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to stop automatic backtest pipeline",
+        message: error instanceof Error ? error.message : String(error),
       });
     }
   });
@@ -2418,6 +3971,1057 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     } catch (err) {
       console.error("[sentiment] Check failed:", err);
       res.status(500).json({ error: "Failed to check sentiment" });
+    }
+  });
+
+  // ============================================================
+  // STRATEGY ALLOCATION ENDPOINTS
+  // ============================================================
+
+  // Get current strategy allocation
+  app.get("/api/portfolio/strategy-allocation", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const allocation = await storage.getLatestStrategyAllocationHistory(userId);
+
+      if (!allocation) {
+        return res.json({
+          allocations: {},
+          regime: "unknown",
+          volatility: "normal",
+          trend: "sideways",
+          confidence: 0,
+          sampleSize: 0,
+          timestamp: new Date().toISOString(),
+          rationale: "No allocation history available",
+        });
+      }
+
+      const allocations = JSON.parse(allocation.allocationJson);
+
+      res.json({
+        allocations,
+        regime: allocation.regime,
+        volatility: allocation.volatility,
+        trend: allocation.trend,
+        confidence: allocation.confidence,
+        sampleSize: allocation.sampleSize,
+        timestamp: allocation.timestamp,
+        rationale: allocation.rationale,
+      });
+    } catch (err) {
+      console.error("[portfolio] Failed to get strategy allocation:", err);
+      res.status(500).json({ error: "Failed to get strategy allocation" });
+    }
+  });
+
+  // Get strategy allocation history
+  app.get("/api/portfolio/strategy-allocation/history", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const limit = parseInt(req.query.limit as string) || 30;
+      const regime = req.query.regime as string | undefined;
+
+      const history = await storage.getStrategyAllocationHistory(userId, {
+        limit,
+        regime,
+      });
+
+      res.json({
+        history: history.map((h) => ({
+          id: h.id,
+          timestamp: h.timestamp,
+          regime: h.regime,
+          volatility: h.volatility,
+          trend: h.trend,
+          allocations: JSON.parse(h.allocationJson),
+          rationale: h.rationale,
+          confidence: h.confidence,
+          sampleSize: h.sampleSize,
+        })),
+      });
+    } catch (err) {
+      console.error("[portfolio] Failed to get allocation history:", err);
+      res.status(500).json({ error: "Failed to get allocation history" });
+    }
+  });
+
+  // ============================================================
+  // ENSEMBLE PREDICTIONS ENDPOINTS
+  // ============================================================
+
+  // Get ensemble predictions
+  app.get("/api/ensemble/predictions", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const symbol = req.query.symbol as string | undefined;
+      const strategy = req.query.strategy as string | undefined;
+      const limit = parseInt(req.query.limit as string) || 50;
+
+      const predictions = await storage.getEnsemblePredictions(userId, {
+        symbol,
+        strategy,
+        limit,
+      });
+
+      res.json({
+        predictions: predictions.map((p) => ({
+          id: p.id,
+          symbol: p.symbol,
+          strategy: p.strategy,
+          direction: p.direction,
+          timestamp: p.timestamp,
+          heuristicProbability: p.heuristicProbability,
+          logisticProbability: p.logisticProbability,
+          ensembleProbability: p.ensembleProbability,
+          ensembleDecision: p.ensembleDecision,
+          modelWeights: JSON.parse(p.modelWeightsJson),
+          confidence: p.confidence,
+          outcome: p.outcome,
+          pnl: p.pnl,
+          resolvedAt: p.resolvedAt,
+        })),
+      });
+    } catch (err) {
+      console.error("[ensemble] Failed to get predictions:", err);
+      res.status(500).json({ error: "Failed to get ensemble predictions" });
+    }
+  });
+
+  // Get ensemble performance metrics
+  app.get("/api/ensemble/performance", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const days = parseInt(req.query.days as string) || 30;
+
+      const predictions = await storage.getEnsemblePredictions(userId, { limit: 1000 });
+
+      const cutoffDate = new Date();
+      cutoffDate.setDate(cutoffDate.getDate() - days);
+      const cutoffIso = cutoffDate.toISOString();
+
+      const recentPredictions = predictions.filter((p) => p.timestamp >= cutoffIso);
+      const resolvedPredictions = recentPredictions.filter((p) => p.outcome);
+
+      const totalPredictions = recentPredictions.length;
+      const wins = resolvedPredictions.filter((p) => p.outcome === "win").length;
+      const winRate = resolvedPredictions.length > 0 ? wins / resolvedPredictions.length : 0;
+
+      const avgProbability =
+        recentPredictions.length > 0
+          ? recentPredictions.reduce((sum, p) => sum + p.ensembleProbability, 0) / recentPredictions.length
+          : 0;
+
+      const winPredictions = resolvedPredictions.filter((p) => p.outcome === "win");
+      const avgWinProbability =
+        winPredictions.length > 0
+          ? winPredictions.reduce((sum, p) => sum + p.ensembleProbability, 0) / winPredictions.length
+          : 0;
+
+      const lossPredictions = resolvedPredictions.filter((p) => p.outcome === "loss");
+      const avgLossProbability =
+        lossPredictions.length > 0
+          ? lossPredictions.reduce((sum, p) => sum + p.ensembleProbability, 0) / lossPredictions.length
+          : 0;
+
+      const calibration = Math.abs(avgProbability - winRate);
+
+      res.json({
+        totalPredictions,
+        resolvedPredictions: resolvedPredictions.length,
+        winRate,
+        avgProbability,
+        avgWinProbability,
+        avgLossProbability,
+        calibration,
+      });
+    } catch (err) {
+      console.error("[ensemble] Failed to get performance:", err);
+      res.status(500).json({ error: "Failed to get ensemble performance" });
+    }
+  });
+
+  // ============================================================
+  // MODEL PERFORMANCE HISTORY ENDPOINTS
+  // ============================================================
+
+  // Get model performance history
+  app.get("/api/models/performance", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const modelId = req.query.modelId as string | undefined;
+      const regime = req.query.regime as string | undefined;
+      const limit = parseInt(req.query.limit as string) || 50;
+
+      const history = await storage.getModelPerformanceHistory(userId, {
+        modelId,
+        regime,
+        limit,
+      });
+
+      res.json({
+        history: history.map((h) => ({
+          id: h.id,
+          modelId: h.modelId,
+          modelName: h.modelName,
+          timestamp: h.timestamp,
+          regime: h.regime,
+          winRate: h.winRate,
+          profitFactor: h.profitFactor,
+          expectancy: h.expectancy,
+          sampleSize: h.sampleSize,
+          sharpeRatio: h.sharpeRatio,
+          maxDrawdown: h.maxDrawdown,
+        })),
+      });
+    } catch (err) {
+      console.error("[models] Failed to get performance history:", err);
+      res.status(500).json({ error: "Failed to get model performance history" });
+    }
+  });
+
+  // ============================================================
+  // STRATEGY HEALTH METRICS ENDPOINTS
+  // ============================================================
+
+  // Get strategy health metrics
+  app.get("/api/strategy/health", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const strategy = req.query.strategy as string | undefined;
+      const limit = parseInt(req.query.limit as string) || 50;
+
+      const metrics = await storage.getStrategyHealthMetrics(userId, {
+        strategy,
+        limit,
+      });
+
+      res.json({
+        metrics: metrics.map((m) => ({
+          id: m.id,
+          strategy: m.strategy,
+          timestamp: m.timestamp,
+          regime: m.regime,
+          healthScore: m.healthScore,
+          winRate: m.winRate,
+          profitFactor: m.profitFactor,
+          recentTrades: m.recentTrades,
+          recentWinRate: m.recentWinRate,
+          volatility: m.volatility,
+          drawdown: m.drawdown,
+          status: m.status,
+          degradationReason: m.degradationReason,
+        })),
+      });
+    } catch (err) {
+      console.error("[strategy] Failed to get health metrics:", err);
+      res.status(500).json({ error: "Failed to get strategy health metrics" });
+    }
+  });
+
+  // ============================================================
+  // PORTFOLIO OPTIMIZATION HISTORY ENDPOINTS
+  // ============================================================
+
+  // Get portfolio optimization history
+  app.get("/api/portfolio/optimization", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const method = req.query.method as string | undefined;
+      const limit = parseInt(req.query.limit as string) || 30;
+
+      const history = await storage.getPortfolioOptimizationHistory(userId, {
+        method,
+        limit,
+      });
+
+      res.json({
+        history: history.map((h) => ({
+          id: h.id,
+          timestamp: h.timestamp,
+          method: h.method,
+          regime: h.regime,
+          portfolioValue: h.portfolioValue,
+          cash: h.cash,
+          allocation: JSON.parse(h.allocationJson),
+          riskMetrics: JSON.parse(h.riskMetricsJson),
+          expectedReturn: h.expectedReturn,
+          expectedRisk: h.expectedRisk,
+          sharpeRatio: h.sharpeRatio,
+          rationale: h.rationale,
+        })),
+      });
+    } catch (err) {
+      console.error("[portfolio] Failed to get optimization history:", err);
+      res.status(500).json({ error: "Failed to get optimization history" });
+    }
+  });
+
+  // ============================================================
+  // TRADE RATIONALE ENDPOINTS
+  // ============================================================
+
+  // Get trade rationale
+  app.get("/api/trades/rationale", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const tradeId = req.query.tradeId ? parseInt(req.query.tradeId as string) : undefined;
+      const symbol = req.query.symbol as string | undefined;
+      const limit = parseInt(req.query.limit as string) || 50;
+
+      const rationales = await storage.getTradeRationale(userId, {
+        tradeId,
+        symbol,
+        limit,
+      });
+
+      res.json({
+        rationales: rationales.map((r) => ({
+          id: r.id,
+          tradeId: r.tradeId,
+          symbol: r.symbol,
+          strategy: r.strategy,
+          direction: r.direction,
+          timestamp: r.timestamp,
+          regime: r.regime,
+          signalStrength: r.signalStrength,
+          mlProbability: r.mlProbability,
+          ensembleDecision: r.ensembleDecision,
+          strategyWeight: r.strategyWeight,
+          modelContributions: JSON.parse(r.modelContributionsJson),
+          riskFactors: JSON.parse(r.riskFactorsJson),
+          rationale: r.rationale,
+          confidence: r.confidence,
+        })),
+      });
+    } catch (err) {
+      console.error("[trades] Failed to get trade rationale:", err);
+      res.status(500).json({ error: "Failed to get trade rationale" });
+    }
+  });
+
+  // Get rationale for specific trade
+  app.get("/api/trades/:tradeId/rationale", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const tradeId = parseInt(req.params.tradeId);
+
+      if (isNaN(tradeId)) {
+        return res.status(400).json({ error: "Invalid trade ID" });
+      }
+
+      const rationale = await storage.getTradeRationaleByTradeId(userId, tradeId);
+
+      if (!rationale) {
+        return res.status(404).json({ error: "Rationale not found" });
+      }
+
+      res.json({
+        id: rationale.id,
+        tradeId: rationale.tradeId,
+        symbol: rationale.symbol,
+        strategy: rationale.strategy,
+        direction: rationale.direction,
+        timestamp: rationale.timestamp,
+        regime: rationale.regime,
+        signalStrength: rationale.signalStrength,
+        mlProbability: rationale.mlProbability,
+        ensembleDecision: rationale.ensembleDecision,
+        strategyWeight: rationale.strategyWeight,
+        modelContributions: JSON.parse(rationale.modelContributionsJson),
+        riskFactors: JSON.parse(rationale.riskFactorsJson),
+        rationale: rationale.rationale,
+        confidence: rationale.confidence,
+      });
+    } catch (err) {
+      console.error("[trades] Failed to get trade rationale:", err);
+      res.status(500).json({ error: "Failed to get trade rationale" });
+    }
+  });
+
+  // ============================================================
+  // REGIME TRANSITION EVENTS ENDPOINTS
+  // ============================================================
+
+  // Get regime transition events
+  app.get("/api/regime/transitions", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const limit = parseInt(req.query.limit as string) || 30;
+
+      const events = await storage.getRegimeTransitionEvents(userId, { limit });
+
+      res.json({
+        events: events.map((e) => ({
+          id: e.id,
+          timestamp: e.timestamp,
+          fromRegime: e.fromRegime,
+          toRegime: e.toRegime,
+          fromVolatility: e.fromVolatility,
+          toVolatility: e.toVolatility,
+          fromTrend: e.fromTrend,
+          toTrend: e.toTrend,
+          confidence: e.confidence,
+          detectionMethod: e.detectionMethod,
+          impact: JSON.parse(e.impactJson),
+          rationale: e.rationale,
+        })),
+      });
+    } catch (err) {
+      console.error("[regime] Failed to get transition events:", err);
+      res.status(500).json({ error: "Failed to get regime transition events" });
+    }
+  });
+
+  // ============================================================
+  // EXPLAINABILITY DASHBOARD ENDPOINT
+  // ============================================================
+
+  // Get comprehensive explainability data
+  app.get("/api/explainability/dashboard", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+
+      // Get strategy allocation
+      const allocation = await storage.getLatestStrategyAllocationHistory(userId);
+      const allocations = allocation ? JSON.parse(allocation.allocationJson) : {};
+
+      // Get ensemble performance
+      const ensemblePredictions = await storage.getEnsemblePredictions(userId, { limit: 100 });
+      const resolvedEnsemble = ensemblePredictions.filter((p) => p.outcome);
+      const ensembleWins = resolvedEnsemble.filter((p) => p.outcome === "win").length;
+      const ensembleWinRate = resolvedEnsemble.length > 0 ? ensembleWins / resolvedEnsemble.length : 0;
+
+      // Get strategy health
+      const strategyHealth = await storage.getStrategyHealthMetrics(userId, { limit: 20 });
+      const healthByStrategy = new Map<string, any>();
+      for (const h of strategyHealth) {
+        if (!healthByStrategy.has(h.strategy)) {
+          healthByStrategy.set(h.strategy, []);
+        }
+        healthByStrategy.get(h.strategy)!.push(h);
+      }
+
+      // Get recent trade rationales
+      const recentRationales = await storage.getTradeRationale(userId, { limit: 10 });
+
+      // Get model performance
+      const modelPerformance = await storage.getModelPerformanceHistory(userId, { limit: 20 });
+
+      // Get regime transitions
+      const regimeTransitions = await storage.getRegimeTransitionEvents(userId, { limit: 10 });
+
+      res.json({
+        strategyAllocation: allocation ? {
+          allocations,
+          regime: allocation.regime,
+          volatility: allocation.volatility,
+          trend: allocation.trend,
+          confidence: allocation.confidence,
+          sampleSize: allocation.sampleSize,
+          timestamp: allocation.timestamp,
+          rationale: allocation.rationale,
+        } : null,
+        ensemblePerformance: {
+          totalPredictions: ensemblePredictions.length,
+          resolvedPredictions: resolvedEnsemble.length,
+          winRate: ensembleWinRate,
+        },
+        strategyHealth: Object.fromEntries(
+          Array.from(healthByStrategy.entries()).map(([strategy, metrics]) => [
+            strategy,
+            metrics[metrics.length - 1],
+          ]),
+        ),
+        recentRationales: recentRationales.map((r) => ({
+          id: r.id,
+          tradeId: r.tradeId,
+          symbol: r.symbol,
+          strategy: r.strategy,
+          direction: r.direction,
+          timestamp: r.timestamp,
+          rationale: r.rationale,
+          confidence: r.confidence,
+        })),
+        modelPerformance: modelPerformance.map((m) => ({
+          modelId: m.modelId,
+          modelName: m.modelName,
+          winRate: m.winRate,
+          profitFactor: m.profitFactor,
+          sampleSize: m.sampleSize,
+          timestamp: m.timestamp,
+        })),
+        regimeTransitions: regimeTransitions.map((e) => ({
+          timestamp: e.timestamp,
+          fromRegime: e.fromRegime,
+          toRegime: e.toRegime,
+          confidence: e.confidence,
+          rationale: e.rationale,
+        })),
+      });
+    } catch (err) {
+      console.error("[explainability] Failed to get dashboard data:", err);
+      res.status(500).json({ error: "Failed to get explainability dashboard data" });
+    }
+  });
+
+  // ============================================================
+  // PORTFOLIO OPTIMIZATION ENDPOINTS
+  // ============================================================
+
+  // Get Kelly sizing recommendation
+  app.get("/api/portfolio/kelly-sizing", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const days = parseInt(req.query.days as string) || 90;
+
+      // Get market regime from engine snapshot
+      const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+      const marketRegime = runtimeSnapshot?.primaryMarketRegime ?? null;
+
+      const { getPositionSize, calculateKellySizing } = await import("./portfolio/kelly-sizer");
+
+      const portfolio = await storage.getPortfolio(userId);
+      const result = await getPositionSize(userId, portfolio.totalValue, marketRegime, days);
+
+      res.json({
+        positionValue: result.positionValue,
+        positionPct: result.positionPct,
+        kelly: result.kellyResult,
+      });
+    } catch (err) {
+      console.error("[portfolio] Failed to get Kelly sizing:", err);
+      res.status(500).json({ error: "Failed to get Kelly sizing" });
+    }
+  });
+
+  // Get risk parity allocation
+  app.get("/api/portfolio/risk-parity", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const days = parseInt(req.query.days as string) || 90;
+
+      // Get market regime from engine snapshot
+      const runtimeSnapshot = getRuntimeSnapshotForUser(userId);
+      const marketRegime = runtimeSnapshot?.primaryMarketRegime ?? null;
+
+      const { calculateRiskParityAllocation } = await import("./portfolio/risk-parity");
+
+      const result = await calculateRiskParityAllocation(userId, marketRegime, days);
+
+      res.json(result);
+    } catch (err) {
+      console.error("[portfolio] Failed to get risk parity:", err);
+      res.status(500).json({ error: "Failed to get risk parity allocation" });
+    }
+  });
+
+  // Get diversification status
+  app.get("/api/portfolio/diversification", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+
+      const { getDiversificationRecommendations } = await import("./portfolio/diversification");
+
+      const portfolio = await storage.getPortfolio(userId);
+      const result = await getDiversificationRecommendations(userId, portfolio.totalValue);
+
+      res.json(result);
+    } catch (err) {
+      console.error("[portfolio] Failed to get diversification:", err);
+      res.status(500).json({ error: "Failed to get diversification status" });
+    }
+  });
+
+  // Check diversification for a potential trade
+  app.post("/api/portfolio/diversification/check", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+
+      const { checkDiversification } = await import("./portfolio/diversification");
+
+      const bodySchema = z.object({
+        symbol: z.string(),
+        positionValue: z.number(),
+        portfolioValue: z.number(),
+        constraints: z.record(z.string(), z.number()).optional(),
+      });
+
+      const parsed = bodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: "Invalid body",
+          details: parsed.error.flatten(),
+        });
+      }
+
+      const { symbol, positionValue, portfolioValue, constraints } = parsed.data;
+
+      const result = await checkDiversification(
+        userId,
+        symbol,
+        positionValue,
+        portfolioValue,
+        constraints,
+      );
+
+      res.json(result);
+    } catch (err) {
+      console.error("[portfolio] Failed to check diversification:", err);
+      res.status(500).json({ error: "Failed to check diversification" });
+    }
+  });
+
+  // ============================================================
+  // PAPER STRATEGY ACTIVATION ENDPOINTS
+  // ============================================================
+
+  // Activate a strategy for paper trading
+  app.post("/api/research/paper-activations", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+
+      const bodySchema = z.object({
+        tournamentRunId: z.number().int().positive(),
+        strategy: z.string().trim().min(1),
+        notes: z.string().trim().max(2000).optional(),
+      });
+
+      const parsed = bodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: "Invalid body",
+          details: parsed.error.flatten(),
+        });
+      }
+
+      const result = await activatePaperStrategy(storage, userId, parsed.data);
+      res.json({
+        ok: true,
+        reused: result.reused,
+        activation: result.activation,
+      });
+    } catch (err) {
+      if (err instanceof PaperActivationError) {
+        return res.status(err.statusCode).json({
+          error: err.message,
+          details: err.details,
+        });
+      }
+      res.status(500).json({
+        error: "Failed to activate strategy for paper trading",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  // Get paper strategy activations
+  app.get("/api/research/paper-activations", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const statusSchema = z
+        .enum(["paper_active", "paused", "stopped", "failed_validation"])
+        .optional();
+      const parsedStatus = statusSchema.safeParse(req.query.status === undefined ? undefined : String(req.query.status));
+      if (!parsedStatus.success) {
+        return res.status(400).json({
+          error: "Invalid paper activation status",
+          details: parsedStatus.error.flatten(),
+        });
+      }
+      const status = parsedStatus.data;
+      const limit = parsePositiveIntQuery(req.query.limit, 50) ?? 50;
+
+      const activations = await storage.getPaperStrategyActivations(userId, {
+        status,
+        limit,
+      });
+
+      res.json({
+        activations: activations.map(activation => ({
+          id: activation.id,
+          sourceTournamentRunId: activation.sourceTournamentRunId,
+          sourceBacktestRunId: activation.sourceBacktestRunId,
+          strategy: activation.strategy,
+          status: activation.status,
+          activatedAt: activation.activatedAt,
+          updatedAt: activation.updatedAt,
+          pausedAt: activation.pausedAt,
+          stoppedAt: activation.stoppedAt,
+          activationRationale: activation.activationRationale,
+          latestValidationStatus: activation.latestValidationStatus,
+        })),
+      });
+    } catch (err) {
+      console.error("[research/paper-activations] Failed to get activations:", err);
+      res.status(500).json({
+        error: "Failed to get paper strategy activations",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  // Pause a paper strategy activation
+  app.post("/api/research/paper-activations/:id/pause", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const activationId = Number(req.params.id);
+      if (!Number.isInteger(activationId) || activationId <= 0) {
+        return res.status(400).json({
+          error: "Invalid activation ID",
+        });
+      }
+
+      const activation = await transitionPaperActivation(storage, userId, activationId, "paused");
+      res.json({
+        ok: true,
+        activation,
+      });
+    } catch (err) {
+      if (err instanceof PaperActivationError) {
+        return res.status(err.statusCode).json({
+          error: err.message,
+          details: err.details,
+        });
+      }
+      res.status(500).json({
+        error: "Failed to pause paper strategy activation",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  // Stop a paper strategy activation
+  app.post("/api/research/paper-activations/:id/stop", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const activationId = Number(req.params.id);
+      if (!Number.isInteger(activationId) || activationId <= 0) {
+        return res.status(400).json({
+          error: "Invalid activation ID",
+        });
+      }
+
+      const activation = await transitionPaperActivation(storage, userId, activationId, "stopped");
+      res.json({
+        ok: true,
+        activation,
+      });
+    } catch (err) {
+      if (err instanceof PaperActivationError) {
+        return res.status(err.statusCode).json({
+          error: err.message,
+          details: err.details,
+        });
+      }
+      res.status(500).json({
+        error: "Failed to stop paper strategy activation",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/research/paper-validation/run", async (req, res) => {
+    const parsed = paperValidationRunBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      const result = await runPaperOutcomeValidation(storage, getRequestUserId(req), parsed.data);
+      res.json({
+        ok: true,
+        reports: result.reports,
+        parsedReports: result.parsedReports,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to run paper validation",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get("/api/research/paper-validation/history", async (req, res) => {
+    try {
+      const limit = parsePositiveIntQuery(req.query.limit, 20) ?? 20;
+      const activationId = req.query.activationId == null ? undefined : Number(req.query.activationId);
+      if (activationId != null && (!Number.isInteger(activationId) || activationId <= 0)) {
+        return res.status(400).json({ error: "Invalid activationId" });
+      }
+      const status = typeof req.query.status === "string" && req.query.status.trim()
+        ? req.query.status.trim()
+        : undefined;
+      const reports = await getPaperValidationHistory(storage, getRequestUserId(req), {
+        limit,
+        activationId,
+        status,
+      });
+      res.json({ reports });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to load paper validation history",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get("/api/research/paper-validation/active", async (req, res) => {
+    try {
+      res.json(await getActivePaperValidationSnapshot(storage, getRequestUserId(req)));
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to load active paper validation",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post("/api/research/portfolio-allocation/run", async (req, res) => {
+    const parsed = portfolioAllocationRunBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      const result = await runPaperPortfolioAllocation(storage, getRequestUserId(req), parsed.data);
+      res.json({
+        ok: true,
+        row: result.row,
+        report: result.report,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to run paper portfolio allocation",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get("/api/research/portfolio-allocation/latest", async (req, res) => {
+    try {
+      const latest = await getLatestPaperPortfolioAllocationReport(storage, getRequestUserId(req));
+      res.json({
+        ok: true,
+        latest,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to load paper portfolio allocation",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post("/api/research/live-readiness/run", async (req, res) => {
+    const parsed = liveReadinessRunBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      const result = await runLiveReadinessReport(storage, getRequestUserId(req), parsed.data);
+      res.json({
+        ok: true,
+        row: result.row,
+        report: result.report,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to run live-readiness governance report",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get("/api/research/live-readiness/latest", async (req, res) => {
+    try {
+      const latest = await getLatestLiveReadinessReport(storage, getRequestUserId(req));
+      res.json({
+        ok: true,
+        latest,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to load live-readiness governance report",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post("/api/research/daily-report/run", async (req, res) => {
+    const parsed = dailyResearchReportRunBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      const result = await runDailyResearchReport(storage, getRequestUserId(req), {
+        generatedAt: parsed.data.generatedAt,
+        orderFetchLimit: parsed.data.orderFetchLimit,
+        fetchOrders: parsed.data.rebuildOrderTelemetry === false ? undefined : alpaca.getOrders,
+        signalOutcomeBackfillLimit: parsed.data.signalOutcomeBackfillLimit,
+      });
+      res.json({
+        ok: true,
+        row: result.row,
+        report: result.report,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to run daily research report",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get("/api/research/daily-report/latest", async (req, res) => {
+    try {
+      const latest = await getLatestDailyResearchReport(storage, getRequestUserId(req));
+      res.json({
+        ok: true,
+        latest,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to load daily research report",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post("/api/research/data-quality/run", async (req, res) => {
+    const parsed = dataQualityRunBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+    const symbols = Array.isArray(parsed.data.symbols)
+      ? parsed.data.symbols
+      : parsed.data.symbols?.split(",").map((symbol) => symbol.trim()).filter(Boolean);
+    try {
+      const result = await runDataQualityReport(storage, getRequestUserId(req), {
+        ...parsed.data,
+        symbols,
+      });
+      res.json({
+        ok: true,
+        row: result.row,
+        report: result.report,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to run research data quality report",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get("/api/research/data-quality/latest", async (req, res) => {
+    try {
+      const latest = await getLatestDataQualityReport(storage, getRequestUserId(req));
+      res.json({
+        ok: true,
+        latest,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to load research data quality report",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get("/api/research/evidence-export/latest", async (req, res) => {
+    try {
+      const format = typeof req.query.format === "string" ? req.query.format.toLowerCase() : "json";
+      const bundle = await buildEvidenceExportBundle(storage, getRequestUserId(req));
+      if (format === "markdown" || format === "md") {
+        res.type("text/markdown").send(renderEvidenceBundleMarkdown(bundle));
+        return;
+      }
+      res.json({
+        ok: true,
+        bundle,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to export research evidence bundle",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get("/api/research/evidence-diff/latest", async (req, res) => {
+    try {
+      const diff = await buildEvidenceDiffReport(storage, getRequestUserId(req));
+      res.json({
+        ok: true,
+        diff,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to compare research evidence",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get("/api/research/candidate-leaderboard", async (req, res) => {
+    try {
+      const leaderboard = await buildCandidateLeaderboard(storage, getRequestUserId(req));
+      res.json({
+        ok: true,
+        leaderboard,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to build research candidate leaderboard",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post("/api/research/cleanup/run", async (req, res) => {
+    const parsed = researchCleanupBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+    if (parsed.data.apply === true && parsed.data.confirmationText !== "APPLY CLEANUP") {
+      return res.status(400).json({
+        error: "Cleanup apply requires confirmationText='APPLY CLEANUP'.",
+      });
+    }
+    try {
+      const report = await runResearchCleanup(storage, getRequestUserId(req), {
+        dryRun: parsed.data.apply === true ? false : parsed.data.dryRun ?? true,
+        apply: parsed.data.apply === true,
+        archive: parsed.data.archive,
+        generatedAt: parsed.data.generatedAt,
+        policy: parsed.data.policy,
+      });
+      res.json({
+        ok: true,
+        report,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: "Failed to run research cleanup",
+        message: err instanceof Error ? err.message : String(err),
+      });
     }
   });
 }

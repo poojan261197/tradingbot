@@ -48,7 +48,7 @@ interface BucketAccumulator {
 
 const DAILY_LOOKBACK_BUFFER_DAYS = 45;
 const MIN_REGIME_BARS = 20;
-const STRATEGY_ORDER = ["momentum", "mean_reversion", "sentiment", "options"];
+const STRATEGY_ORDER = ["momentum", "mean_reversion", "mean_reversion_long", "sentiment", "options", "rayner_rsi_pullback"];
 const REGIME_ORDER: AttributionRegime[] = ["trending", "ranging", "volatile", "unknown"];
 
 export async function buildAttributionReport(
@@ -349,6 +349,7 @@ function compareRegime(a: AttributionRegime, b: AttributionRegime): number {
 
 function toStrategyLabel(strategy: string): string {
   if (strategy === "mean_reversion") return "Mean reversion";
+  if (strategy === "mean_reversion_long") return "Mean reversion long";
   if (strategy === "momentum") return "Momentum";
   if (strategy === "sentiment") return "Sentiment";
   if (strategy === "options") return "Options";

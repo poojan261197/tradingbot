@@ -2,12 +2,16 @@ import "dotenv/config";
 import "./file-logger";
 import { formatTorontoLogTimestamp } from "@shared/toronto-time";
 import express, { type Request, Response, NextFunction } from "express";
-import { initStorage } from "./storage";
+import { initStorage, storage } from "./storage";
 import { alignCircuitBreakerTenantIfEngineIdle } from "./trading-engine";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
 import { createServer } from "http";
+import { networkInterfaces } from "os";
 import { startAllActiveUserEnginesOnBoot } from "./engine-manager";
+import { reconcileInterruptedBacktestRunsOnBoot, startBacktestAutomationIfEnabled } from "./backtest/auto-runner";
+import { recoverStrategySweepsOnBoot } from "./research/sweep-recovery";
+import { startSignalShadowScheduler } from "./ml/signal-shadow-scheduler";
 
 const app = express();
 const httpServer = createServer(app);
@@ -30,6 +34,17 @@ app.use(express.urlencoded({ extended: false }));
 
 export function log(message: string, source = "express") {
   console.log(`${formatTorontoLogTimestamp()} [${source}] ${message}`);
+}
+
+function getLanUrls(port: number): string[] {
+  const urls: string[] = [];
+  for (const iface of Object.values(networkInterfaces())) {
+    for (const entry of iface ?? []) {
+      if (entry.family !== "IPv4" || entry.internal) continue;
+      urls.push(`http://${entry.address}:${port}`);
+    }
+  }
+  return urls;
 }
 
 process.on("exit", (code) => {
@@ -152,6 +167,40 @@ app.use((req, res, next) => {
   });
   httpServer.listen(port, host, async () => {
     log(`serving on http://${host}:${port}`);
+    if (host === "0.0.0.0" || host === "::") {
+      for (const url of getLanUrls(port)) {
+        log(`LAN access: ${url}`);
+      }
+    }
+    try {
+      await reconcileInterruptedBacktestRunsOnBoot(log);
+    } catch (error) {
+      log(
+        `Backtest run reconciliation failed: ${error instanceof Error ? error.message : String(error)}`,
+        "backtest-auto",
+      );
+    }
+    try {
+      await recoverStrategySweepsOnBoot(storage, log);
+    } catch (error) {
+      log(
+        `Sweep recovery failed: ${error instanceof Error ? error.message : String(error)}`,
+        "research",
+      );
+    }
+    startBacktestAutomationIfEnabled(log);
+    try {
+      startSignalShadowScheduler(storage, log);
+    } catch (error) {
+      log(
+        `Signal shadow scheduler failed to start: ${error instanceof Error ? error.message : String(error)}`,
+        "research",
+      );
+    }
+    if (process.env.TRADEBOT_SKIP_ENGINE_BOOT === "1") {
+      log("[ENGINE MANAGER] Engine boot skipped by TRADEBOT_SKIP_ENGINE_BOOT=1", "lifecycle");
+      return;
+    }
     try {
       await startAllActiveUserEnginesOnBoot();
     } catch (error) {

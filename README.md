@@ -27,6 +27,9 @@ For Oracle Cloud Free Tier deployment, use the production runbook in
 The repo includes Oracle-ready PM2, nginx, environment, bootstrap, deploy, and SQLite backup templates under
 [`deploy/oracle`](deploy/oracle).
 
+For the research-first strategy validation workflow, see
+[`docs/research-validation-suite.md`](docs/research-validation-suite.md).
+
 ### First-user setup
 
 `create-user.ts` will prompt for:
@@ -87,6 +90,10 @@ Copy `.env.example` to `.env` and adjust as needed.
 | `HOST` | Bind address, default `127.0.0.1` |
 
 The preferred credential path is now per-user Alpaca keys stored on the authenticated user record. The `.env` Alpaca vars remain as a fallback for older runtime paths and local development.
+
+For the LAN backtest workspace, run `npm run dev:backtest`. It binds the app to `0.0.0.0:5001`, opens the client at `#/backtest`, skips live engine boot, and starts the automatic backtest pipeline when the market is closed.
+
+Backtest automation defaults to a broader selective replay profile: up to `80` symbols, `365` calendar days, and `120/30/30` walk-forward train/test/step windows. Momentum and mean-reversion are enabled, high-volatility and bearish regimes are skipped, entries require bullish/normal regimes, global ML probability defaults to `0.75`, strategy overrides default to `momentum:0.75,mean_reversion:0.75`, and minimum signal strength defaults to `0.50`. Completed runs with an identical config are reused on restart by default. Override with `BACKTEST_AUTO_MAX_SYMBOLS`, `BACKTEST_AUTO_LOOKBACK_DAYS`, `BACKTEST_AUTO_WALK_FORWARD_TRAIN_DAYS`, `BACKTEST_AUTO_WALK_FORWARD_TEST_DAYS`, `BACKTEST_AUTO_WALK_FORWARD_STEP_DAYS`, `BACKTEST_AUTO_STRATEGIES`, `BACKTEST_AUTO_ML_THRESHOLD`, `BACKTEST_AUTO_STRATEGY_ML_THRESHOLDS`, `BACKTEST_AUTO_MIN_SIGNAL_STRENGTH`, `BACKTEST_AUTO_ALLOWED_REGIME_TYPES`, `BACKTEST_AUTO_ALLOWED_REGIME_TRENDS`, `BACKTEST_AUTO_ALLOWED_REGIME_VOLATILITIES`, `BACKTEST_AUTO_EXCLUDE_HIGH_VOLATILITY_REGIMES`, `BACKTEST_AUTO_EXCLUDE_BEARISH_REGIMES`, and `BACKTEST_AUTO_REUSE_COMPLETED`.
 
 ---
 
@@ -296,6 +303,7 @@ The app opens two Alpaca stream sessions: one for stocks and one for crypto. Do 
 | `BREAKER_RESET_COOLDOWN_MINUTES` | Legacy/manual-reset knob; runtime now defaults this to `0` so reset resumes immediately |
 | `STARTUP_WARMUP_SECONDS` | Startup safe-mode delay before new entries |
 | `RESTART_ENTRY_BLOCK_MINUTES` | Extra restart entry block window |
+| `ENGINE_TICK_INTERVAL_MS` | Trading-engine loop interval; overlapping ticks are skipped |
 | `ML_PREDICTION_THRESHOLD` | Minimum ML probability to allow a trade |
 | `ML_EXPLORATION_RATE` | Fraction of logistic-skipped trades allowed through for data collection |
 | `ML_UNCERTAIN_EXPLORATION_RATE` | Higher exploration rate used while regime is uncertain |

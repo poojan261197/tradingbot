@@ -19,8 +19,8 @@ export default function LoginPage() {
     setIsSubmitting(true);
     try {
       await login({ username, password });
-    } catch {
-      setError("Invalid credentials");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Sign in failed");
     } finally {
       setIsSubmitting(false);
     }

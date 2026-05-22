@@ -82,6 +82,16 @@ export const userTuningSettingsSchema = z.object({
   cryptoMomentumMinMlProbability: z.number().min(0).max(1),
   stockEntryCutoffHour: z.number().int().min(0).max(23),
   stockEntryCutoffMinute: z.number().int().min(0).max(59),
+  raynerRsiPullbackEnabled: z.boolean(),
+  raynerRsiPullbackSymbols: z.string(),
+  raynerRsiPullbackEntryRsi: z.number().min(1).max(99),
+  raynerRsiPullbackExitRsi: z.number().min(1).max(99),
+  raynerRsiPullbackMaxHoldDays: z.number().int().min(1).max(60),
+  raynerRsiPullbackMaxOpen: z.number().int().min(1).max(50),
+  raynerRsiPullbackMaxEntriesPerDay: z.number().int().min(1).max(50),
+  raynerRsiPullbackEntryWindowMinutes: z.number().int().min(1).max(390),
+  raynerRsiPullbackAllowOvernight: z.boolean(),
+  raynerRsiPullbackHardStopPct: z.number().min(0.01).max(0.8),
   symbolCooldownMinutes: z.number().int().min(0).max(24 * 60),
   optionsTradingEnabled: z.boolean(),
   preferListedOptions: z.boolean(),
@@ -244,6 +254,39 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       min: 0,
       max: 59,
     }),
+    raynerRsiPullbackEnabled: parseBooleanEnv("RAYNER_RSI_PULLBACK_ENABLED", true),
+    raynerRsiPullbackSymbols:
+      process.env.RAYNER_RSI_PULLBACK_SYMBOLS?.trim() ||
+      "SPY,QQQ,IWM,DIA,XLK,XLF,XLE,XLI,XLV,XLY,XLP,SMH,EWC",
+    raynerRsiPullbackEntryRsi: parseFloatEnv("RAYNER_RSI_PULLBACK_ENTRY_RSI", 30, {
+      min: 1,
+      max: 99,
+    }),
+    raynerRsiPullbackExitRsi: parseFloatEnv("RAYNER_RSI_PULLBACK_EXIT_RSI", 40, {
+      min: 1,
+      max: 99,
+    }),
+    raynerRsiPullbackMaxHoldDays: parseIntEnv("RAYNER_RSI_PULLBACK_MAX_HOLD_DAYS", 10, {
+      min: 1,
+      max: 60,
+    }),
+    raynerRsiPullbackMaxOpen: parseIntEnv("RAYNER_RSI_PULLBACK_MAX_OPEN", 2, {
+      min: 1,
+      max: 50,
+    }),
+    raynerRsiPullbackMaxEntriesPerDay: parseIntEnv("RAYNER_RSI_PULLBACK_MAX_ENTRIES_PER_DAY", 1, {
+      min: 1,
+      max: 50,
+    }),
+    raynerRsiPullbackEntryWindowMinutes: parseIntEnv("RAYNER_RSI_PULLBACK_ENTRY_WINDOW_MINUTES", 120, {
+      min: 1,
+      max: 390,
+    }),
+    raynerRsiPullbackAllowOvernight: parseBooleanEnv("RAYNER_RSI_PULLBACK_ALLOW_OVERNIGHT", true),
+    raynerRsiPullbackHardStopPct: parseFloatEnv("RAYNER_RSI_PULLBACK_HARD_STOP_PCT", 0.12, {
+      min: 0.01,
+      max: 0.8,
+    }),
     symbolCooldownMinutes: parseIntEnv("SYMBOL_COOLDOWN_MINUTES", 30, { min: 0, max: 24 * 60 }),
     optionsTradingEnabled: parseBooleanEnv("OPTIONS_TRADING", false),
     preferListedOptions: parseBooleanEnv("PREFER_LISTED_OPTIONS", true),
@@ -297,7 +340,7 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       min: 1,
       max: 20,
     }),
-    circuitBreakerMaxManualResetsPerDay: parseIntEnv("CIRCUIT_BREAKER_MAX_MANUAL_RESETS_PER_DAY", 2, {
+    circuitBreakerMaxManualResetsPerDay: parseIntEnv("CIRCUIT_BREAKER_MAX_MANUAL_RESETS_PER_DAY", 5, {
       min: 0,
       max: 20,
     }),
@@ -437,6 +480,16 @@ export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void
   process.env.CRYPTO_MOMENTUM_MIN_ML_PROBABILITY = String(settings.cryptoMomentumMinMlProbability);
   process.env.STOCK_ENTRY_CUTOFF_HOUR = String(settings.stockEntryCutoffHour);
   process.env.STOCK_ENTRY_CUTOFF_MINUTE = String(settings.stockEntryCutoffMinute);
+  process.env.RAYNER_RSI_PULLBACK_ENABLED = settings.raynerRsiPullbackEnabled ? "true" : "false";
+  process.env.RAYNER_RSI_PULLBACK_SYMBOLS = settings.raynerRsiPullbackSymbols;
+  process.env.RAYNER_RSI_PULLBACK_ENTRY_RSI = String(settings.raynerRsiPullbackEntryRsi);
+  process.env.RAYNER_RSI_PULLBACK_EXIT_RSI = String(settings.raynerRsiPullbackExitRsi);
+  process.env.RAYNER_RSI_PULLBACK_MAX_HOLD_DAYS = String(settings.raynerRsiPullbackMaxHoldDays);
+  process.env.RAYNER_RSI_PULLBACK_MAX_OPEN = String(settings.raynerRsiPullbackMaxOpen);
+  process.env.RAYNER_RSI_PULLBACK_MAX_ENTRIES_PER_DAY = String(settings.raynerRsiPullbackMaxEntriesPerDay);
+  process.env.RAYNER_RSI_PULLBACK_ENTRY_WINDOW_MINUTES = String(settings.raynerRsiPullbackEntryWindowMinutes);
+  process.env.RAYNER_RSI_PULLBACK_ALLOW_OVERNIGHT = settings.raynerRsiPullbackAllowOvernight ? "true" : "false";
+  process.env.RAYNER_RSI_PULLBACK_HARD_STOP_PCT = String(settings.raynerRsiPullbackHardStopPct);
   process.env.SYMBOL_COOLDOWN_MINUTES = String(settings.symbolCooldownMinutes);
   process.env.OPTIONS_TRADING = settings.optionsTradingEnabled ? "true" : "false";
   process.env.PREFER_LISTED_OPTIONS = settings.preferListedOptions ? "true" : "false";

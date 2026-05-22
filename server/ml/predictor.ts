@@ -1,6 +1,12 @@
 import type { MlModelRow } from "@shared/schema";
 import type { MlFeatureVector } from "./feature-engineering";
 
+const NIM_FEATURE_KEYS = [
+  "nim_sentiment_score",
+  "nim_macro_stance",
+  "nim_signal_quality",
+] as const;
+
 const ML_PREDICTION_THRESHOLD = clamp(
   Number(process.env.ML_PREDICTION_THRESHOLD ?? "0.65"),
   0.5,
@@ -13,6 +19,10 @@ export interface MlPrediction {
   threshold: number;
   decision: "allow" | "block";
   score: number;
+  rawProbability?: number;
+  percentile?: number;
+  gateMode?: "threshold" | "rank";
+  confidenceMultiplier: number;
   summary: string;
   model: "heuristic-v1" | "logistic-v1" | "logistic-v2";
 }
@@ -21,7 +31,7 @@ export function predictSignalProbability(features: MlFeatureVector): MlPredictio
   const strategyBias =
     features.strategy === "momentum"
       ? 0.08
-      : features.strategy === "mean_reversion"
+      : features.strategy === "mean_reversion" || features.strategy === "mean_reversion_long"
         ? 0.04
         : features.strategy === "sentiment"
           ? 0.06
@@ -56,6 +66,7 @@ export function predictSignalProbability(features: MlFeatureVector): MlPredictio
     threshold: ML_PREDICTION_THRESHOLD,
     decision,
     score: round(score),
+    confidenceMultiplier: 1,
     summary:
       decision === "allow"
         ? `ML supports trade (${round(probability * 100, 1)}%)`
@@ -76,6 +87,8 @@ export function predictSignalProbabilityFromModel(
       string,
       { mean: number; stdDev: number }
     >;
+    const metadata = parseModelMetadata(model);
+    const nimFeatureScaler = metadata?.nimFeatureScaler;
     if (!Array.isArray(featureNames) || !Array.isArray(coefficients) || featureNames.length !== coefficients.length) {
       return null;
     }
@@ -84,30 +97,85 @@ export function predictSignalProbabilityFromModel(
     for (let index = 0; index < featureNames.length; index++) {
       const featureName = featureNames[index]!;
       const coefficient = Number(coefficients[index] ?? 0);
-      const rawValue = Number(features[featureName] ?? 0);
+      const rawValue = applyNimFeatureScaler(
+        String(featureName),
+        Number(features[featureName] ?? 0),
+        nimFeatureScaler,
+      );
       const stats = normalization[featureName] ?? { mean: 0, stdDev: 1 };
       const normalized = stats.stdDev > 0 ? (rawValue - stats.mean) / stats.stdDev : rawValue - stats.mean;
       score += normalized * coefficient;
     }
 
-    const probability = sigmoid(score);
+    const rawProbability = sigmoid(score);
+    const platt = metadata?.plattScaler;
+    const plattSlope = Number(platt?.slope);
+    const plattIntercept = Number(platt?.intercept);
+    const probability = Number.isFinite(plattSlope) && Number.isFinite(plattIntercept)
+      ? sigmoid(plattSlope * score + plattIntercept)
+      : rawProbability;
+    const threshold = resolveModelDecisionThreshold(model);
     const confidence = clamp(0.5 + Math.abs(probability - 0.5) * 1.5, 0, 1);
-    const decision: "allow" | "block" = probability >= ML_PREDICTION_THRESHOLD ? "allow" : "block";
+    const decision: "allow" | "block" = probability >= threshold ? "allow" : "block";
+    const confidenceMultiplier = resolveConfidenceMultiplier(probability);
     return {
       probability: round(probability, 4),
       confidence: round(confidence, 4),
-      threshold: ML_PREDICTION_THRESHOLD,
+      threshold: round(threshold, 4),
       decision,
       score: round(score, 4),
+      rawProbability: round(rawProbability, 4),
+      confidenceMultiplier,
       summary:
         decision === "allow"
-          ? `Logistic model supports trade (${round(probability * 100, 1)}%)`
-          : `Logistic model would skip (${round(probability * 100, 1)}%)`,
+          ? `Logistic model supports trade (${round(probability * 100, 1)}%, size x${confidenceMultiplier.toFixed(1)})`
+          : `Logistic model would skip (${round(probability * 100, 1)}%, size x${confidenceMultiplier.toFixed(1)})`,
       model: model.version as "logistic-v1" | "logistic-v2",
     };
   } catch {
     return null;
   }
+}
+
+function resolveModelDecisionThreshold(model: MlModelRow): number {
+  const metadata = parseModelMetadata(model);
+  const threshold = Number(metadata?.decisionThreshold);
+  if (Number.isFinite(threshold) && threshold > 0 && threshold < 1) {
+    return clamp(threshold, 0.05, 0.99);
+  }
+  return ML_PREDICTION_THRESHOLD;
+}
+
+function resolveConfidenceMultiplier(probability: number): number {
+  if (probability < 0.45) return 0.5;
+  if (probability > 0.52) return 1.5;
+  return 1;
+}
+
+function parseModelMetadata(model: MlModelRow): {
+  decisionThreshold?: unknown;
+  nimFeatureScaler?: Record<string, { min: number; max: number }>;
+  plattScaler?: { slope?: number; intercept?: number };
+} | null {
+  try {
+    return model.metadataJson ? JSON.parse(model.metadataJson) : null;
+  } catch {
+    return null;
+  }
+}
+
+function applyNimFeatureScaler(
+  featureName: string,
+  rawValue: number,
+  scaler: Record<string, { min: number; max: number }> | null | undefined,
+): number {
+  if (!Number.isFinite(rawValue) || !NIM_FEATURE_KEYS.includes(featureName as never)) {
+    return Number.isFinite(rawValue) ? rawValue : 0;
+  }
+  const stats = scaler?.[featureName];
+  if (!stats || !Number.isFinite(stats.min) || !Number.isFinite(stats.max)) return rawValue;
+  const range = stats.max - stats.min;
+  return range > 1e-9 ? clamp((rawValue - stats.min) / range, 0, 1) : 0;
 }
 
 function sigmoid(value: number): number {

@@ -1,5 +1,12 @@
 import { storage } from "./storage";
-import type { Trade, InsertTrade, InsertSignal, MlRuntimeConfigRow } from "@shared/schema";
+import type {
+  Trade,
+  InsertTrade,
+  InsertSignal,
+  MlRuntimeConfigRow,
+  HistoricalBarCacheRow,
+  InsertHistoricalBarCache,
+} from "@shared/schema";
 import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
 import {
   computeTradingViewIndicatorSnapshot,
@@ -31,7 +38,7 @@ import {
   CircuitBreaker,
   getCircuitBreakerConfig,
 } from "./risk/circuit-breaker";
-import { buildFeatureVector, type MlFeatureVector } from "./ml/feature-engineering";
+import { buildFeatureVectorWithNim, type MlFeatureVector } from "./ml/feature-engineering";
 import {
   predictSignalProbability,
   predictSignalProbabilityFromModel,
@@ -51,6 +58,31 @@ import {
   getMarketIntelligenceSnapshot,
   type MarketIntelligenceSnapshot,
 } from "./data/market-intelligence";
+import {
+  assessConfiguredStrategyGate,
+  createGateCounters,
+  incrementGateCounter,
+  isSymbolExcluded,
+  type GateCounters,
+} from "./strategy-gates";
+import {
+  generateEnsemblePrediction,
+  getEnsemblePredictionForSignal,
+} from "./portfolio/ensemble-predictor";
+import {
+  processTradeOutcome,
+} from "./learning/online-learning";
+import {
+  updateStrategyHealthMetrics,
+} from "./monitoring/strategy-health";
+import {
+  calculateStrategyAllocations,
+} from "./portfolio/strategy-allocator";
+import {
+  assessPaperStrategyExecution,
+  loadPaperExecutionGate,
+  type PaperExecutionGateSnapshot,
+} from "./research/paper-execution-gate";
 
 function parseEnvCommaList(key: string, fallback: string[]): string[] {
   const raw = process.env[key];
@@ -113,6 +145,15 @@ function parseEnvInt(
   if (bounds?.min != null) v = Math.max(bounds.min, v);
   if (bounds?.max != null) v = Math.min(bounds.max, v);
   return v;
+}
+
+function parseEnvBool(key: string, fallback: boolean): boolean {
+  const raw = process.env[key];
+  if (raw == null || raw.trim() === "") return fallback;
+  const normalized = raw.trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(normalized)) return true;
+  if (["0", "false", "no", "off"].includes(normalized)) return false;
+  return fallback;
 }
 
 // ============================================================
@@ -270,6 +311,81 @@ const OPTIONS_TRADING_CONFIG_ENABLED =
 const OPTIONS_TRADING_ENABLED = OPTIONS_MASTER_ENABLED && OPTIONS_TRADING_CONFIG_ENABLED;
 const PREFER_LISTED_OPTIONS =
   process.env.PREFER_LISTED_OPTIONS !== "0" && process.env.PREFER_LISTED_OPTIONS !== "false";
+export const RAYNER_RSI_PULLBACK_STRATEGY = "rayner_rsi_pullback";
+const RAYNER_RSI_PULLBACK_DEFAULT_SYMBOLS = [
+  "SPY",
+  "QQQ",
+  "IWM",
+  "DIA",
+  "XLK",
+  "XLF",
+  "XLE",
+  "XLI",
+  "XLV",
+  "XLY",
+  "XLP",
+  "SMH",
+  "EWC",
+];
+const RAYNER_RSI_PULLBACK_ENABLED = parseEnvBool("RAYNER_RSI_PULLBACK_ENABLED", true);
+const RAYNER_RSI_PULLBACK_SYMBOLS = parseSymbolList(
+  [process.env.RAYNER_RSI_PULLBACK_SYMBOLS],
+  RAYNER_RSI_PULLBACK_DEFAULT_SYMBOLS,
+  "stock",
+);
+const RAYNER_RSI_PULLBACK_ENTRY_RSI = parseEnvFloat("RAYNER_RSI_PULLBACK_ENTRY_RSI", 30, {
+  min: 1,
+  max: 99,
+});
+const RAYNER_RSI_PULLBACK_EXIT_RSI = parseEnvFloat("RAYNER_RSI_PULLBACK_EXIT_RSI", 40, {
+  min: 1,
+  max: 99,
+});
+const RAYNER_RSI_PULLBACK_RSI_PERIOD = parseEnvInt("RAYNER_RSI_PULLBACK_RSI_PERIOD", 10, {
+  min: 2,
+  max: 50,
+});
+const RAYNER_RSI_PULLBACK_SMA_PERIOD = parseEnvInt("RAYNER_RSI_PULLBACK_SMA_PERIOD", 200, {
+  min: 20,
+  max: 400,
+});
+const RAYNER_RSI_PULLBACK_MAX_HOLD_DAYS = parseEnvInt("RAYNER_RSI_PULLBACK_MAX_HOLD_DAYS", 10, {
+  min: 1,
+  max: 60,
+});
+const RAYNER_RSI_PULLBACK_MAX_OPEN = parseEnvInt("RAYNER_RSI_PULLBACK_MAX_OPEN", 2, {
+  min: 1,
+  max: 50,
+});
+const RAYNER_RSI_PULLBACK_MAX_ENTRIES_PER_DAY = parseEnvInt(
+  "RAYNER_RSI_PULLBACK_MAX_ENTRIES_PER_DAY",
+  1,
+  { min: 1, max: 50 },
+);
+const RAYNER_RSI_PULLBACK_ENTRY_WINDOW_MINUTES = parseEnvInt(
+  "RAYNER_RSI_PULLBACK_ENTRY_WINDOW_MINUTES",
+  120,
+  { min: 1, max: 390 },
+);
+const RAYNER_RSI_PULLBACK_DAILY_CACHE_MS = parseEnvInt(
+  "RAYNER_RSI_PULLBACK_DAILY_CACHE_MS",
+  15 * 60_000,
+  { min: 60_000, max: 24 * 60 * 60_000 },
+);
+const RAYNER_RSI_PULLBACK_LOOKBACK_CALENDAR_DAYS = parseEnvInt(
+  "RAYNER_RSI_PULLBACK_LOOKBACK_CALENDAR_DAYS",
+  430,
+  { min: 260, max: 1500 },
+);
+const RAYNER_RSI_PULLBACK_HARD_STOP_PCT = parseEnvFloat(
+  "RAYNER_RSI_PULLBACK_HARD_STOP_PCT",
+  0.12,
+  { min: 0.01, max: 0.8 },
+);
+const RAYNER_RSI_PULLBACK_ALLOW_OVERNIGHT = parseEnvBool(
+  "RAYNER_RSI_PULLBACK_ALLOW_OVERNIGHT",
+  true,
+);
 const CONTRACT_DAILY_MAX = parseEnvInt("CONTRACT_DAILY_MAX", 1, {
   min: 1,
   max: 20,
@@ -337,6 +453,18 @@ const RECONCILIATION_QTY_TOLERANCE = parseEnvFloat("RECONCILIATION_QTY_TOLERANCE
   min: 0,
   max: 1,
 });
+const CRYPTO_DUST_MAX_QTY = parseEnvFloat("CRYPTO_DUST_MAX_QTY", 0.00000001, {
+  min: 0,
+  max: 0.01,
+});
+const CRYPTO_DUST_MAX_MARKET_VALUE_USD = parseEnvFloat("CRYPTO_DUST_MAX_MARKET_VALUE_USD", 0.01, {
+  min: 0,
+  max: 10,
+});
+const CRYPTO_DUST_CLOSE_NOTIONAL_USD = parseEnvFloat("CRYPTO_DUST_CLOSE_NOTIONAL_USD", 10, {
+  min: 0,
+  max: 100,
+});
 const RECOVERY_CLOSE_GRACE_SECONDS = parseEnvInt("RECOVERY_CLOSE_GRACE_SECONDS", 600, {
   min: 0,
   max: 3600,
@@ -386,10 +514,27 @@ const REGIME_REFRESH_MINUTES = parseEnvInt("REGIME_REFRESH_MINUTES", 15, {
   min: 5,
   max: 120,
 });
+const ENGINE_TICK_INTERVAL_MS = parseEnvInt("ENGINE_TICK_INTERVAL_MS", 30_000, {
+  min: 10_000,
+  max: 5 * 60_000,
+});
 let activeTradingEngineUserId = 1;
 
 function currentEngineUserId(): number {
   return activeTradingEngineUserId;
+}
+
+async function loadCurrentPaperExecutionGate(): Promise<PaperExecutionGateSnapshot> {
+  try {
+    return await loadPaperExecutionGate(storage, currentEngineUserId());
+  } catch (error) {
+    return {
+      allowed: false,
+      reason: `Paper activation gate failed closed: ${error instanceof Error ? error.message : String(error)}`,
+      activeStrategies: [],
+      activeActivations: [],
+    };
+  }
 }
 
 const circuitBreaker = new CircuitBreaker(
@@ -456,6 +601,38 @@ const lastRegimeDebugAtBySymbol = new Map<string, number>();
 // Marks (premium per share) for open option legs — refreshed each engine tick
 let cachedOptionMarks: Record<string, number> = {};
 const activeTradeSubmissionLocks = new Set<string>();
+const raynerDailyBarsCache = new Map<string, { bars: RaynerDailyBar[]; fetchedAtMs: number }>();
+const raynerSignalLogKeys = new Set<string>();
+const RAYNER_MARKET_SYMBOL = "SPY";
+
+type RaynerDailyBar = {
+  t: string;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+};
+
+type RaynerRsiCandidate = {
+  symbol: string;
+  signalDate: string;
+  rsi: number;
+  ownClose: number;
+  ownSma: number;
+  spyClose: number;
+  spySma: number;
+  strength: number;
+  reason: string;
+};
+
+function isRaynerRsiPullbackTrade(trade: Pick<Trade, "strategy">): boolean {
+  return trade.strategy === RAYNER_RSI_PULLBACK_STRATEGY;
+}
+
+function shouldEodFlattenTrade(trade: Pick<Trade, "strategy">): boolean {
+  return !(RAYNER_RSI_PULLBACK_ALLOW_OVERNIGHT && isRaynerRsiPullbackTrade(trade));
+}
 
 async function refreshOpenOptionMarks(): Promise<void> {
   const open = await storage.getOpenTrades(currentEngineUserId());
@@ -475,6 +652,418 @@ async function refreshOpenOptionMarks(): Promise<void> {
   } catch (e) {
     console.error("[options] contract snapshot refresh failed:", e);
   }
+}
+
+function raynerCacheStartIso(now = new Date()): string {
+  return new Date(now.getTime() - RAYNER_RSI_PULLBACK_LOOKBACK_CALENDAR_DAYS * 24 * 60 * 60 * 1000)
+    .toISOString();
+}
+
+function mapRaynerCacheRows(rows: HistoricalBarCacheRow[]): RaynerDailyBar[] {
+  return rows.map((row) => ({
+    t: row.timestamp,
+    o: Number(row.open),
+    h: Number(row.high),
+    l: Number(row.low),
+    c: Number(row.close),
+    v: Number(row.volume),
+  }));
+}
+
+function mapRaynerStockBars(symbol: string, bars: alpaca.StockBar[], fetchedAt: string): InsertHistoricalBarCache[] {
+  return bars.map((bar) => ({
+    userId: currentEngineUserId(),
+    symbol,
+    assetType: "stock",
+    timeframe: "1Day",
+    timestamp: bar.t,
+    open: bar.o,
+    high: bar.h,
+    low: bar.l,
+    close: bar.c,
+    volume: bar.v ?? 0,
+    fetchedAt,
+  }));
+}
+
+function normalizeRaynerBars(bars: alpaca.StockBar[]): RaynerDailyBar[] {
+  return bars
+    .map((bar) => ({
+      t: bar.t,
+      o: bar.o,
+      h: bar.h,
+      l: bar.l,
+      c: bar.c,
+      v: bar.v ?? 0,
+    }))
+    .sort((left, right) => new Date(left.t).getTime() - new Date(right.t).getTime());
+}
+
+function latestRaynerCompletedBars(bars: RaynerDailyBar[]): RaynerDailyBar[] {
+  const sorted = [...bars].sort((left, right) => new Date(left.t).getTime() - new Date(right.t).getTime());
+  if (!(cachedMarketClock?.is_open ?? false)) return sorted;
+  const today = nyCalendarYmd();
+  return sorted.filter((bar) => bar.t.slice(0, 10) < today);
+}
+
+function calculateWilderRsiSeries(prices: number[], period: number): Array<number | null> {
+  const values: Array<number | null> = Array(prices.length).fill(null);
+  if (prices.length < period + 1) return values;
+
+  let avgGain = 0;
+  let avgLoss = 0;
+  for (let i = 1; i <= period; i += 1) {
+    const diff = prices[i] - prices[i - 1];
+    if (diff >= 0) avgGain += diff;
+    else avgLoss -= diff;
+  }
+  avgGain /= period;
+  avgLoss /= period;
+  values[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+
+  for (let i = period + 1; i < prices.length; i += 1) {
+    const diff = prices[i] - prices[i - 1];
+    const gain = diff > 0 ? diff : 0;
+    const loss = diff < 0 ? -diff : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+    values[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  }
+
+  return values;
+}
+
+function latestWilderRsi(prices: number[], period: number): number | null {
+  const series = calculateWilderRsiSeries(prices, period);
+  return series[series.length - 1] ?? null;
+}
+
+function isRaynerEntryWindowActive(date: Date = new Date()): boolean {
+  const sessionOpenMinutes = 9 * 60 + 30;
+  const minutesSinceOpen = getTorontoMinutesSinceMidnight(date) - sessionOpenMinutes;
+  return minutesSinceOpen >= 0 && minutesSinceOpen <= RAYNER_RSI_PULLBACK_ENTRY_WINDOW_MINUTES;
+}
+
+async function loadRaynerDailyBars(symbol: string): Promise<RaynerDailyBar[]> {
+  const normalized = symbol.trim().toUpperCase();
+  const cached = raynerDailyBarsCache.get(normalized);
+  if (cached && Date.now() - cached.fetchedAtMs < RAYNER_RSI_PULLBACK_DAILY_CACHE_MS) {
+    return cached.bars;
+  }
+
+  const endIso = new Date().toISOString();
+  const startIso = raynerCacheStartIso();
+  const minBars = RAYNER_RSI_PULLBACK_SMA_PERIOD + RAYNER_RSI_PULLBACK_RSI_PERIOD + 2;
+  const cachedRows = await storage.getHistoricalBars(
+    currentEngineUserId(),
+    normalized,
+    "1Day",
+    startIso,
+    endIso,
+  );
+  const latestCached = cachedRows[cachedRows.length - 1];
+  const latestFetchedAtMs = latestCached ? new Date(latestCached.fetchedAt).getTime() : 0;
+  if (
+    cachedRows.length >= minBars &&
+    Number.isFinite(latestFetchedAtMs) &&
+    Date.now() - latestFetchedAtMs < RAYNER_RSI_PULLBACK_DAILY_CACHE_MS
+  ) {
+    const bars = mapRaynerCacheRows(cachedRows);
+    raynerDailyBarsCache.set(normalized, { bars, fetchedAtMs: Date.now() });
+    return bars;
+  }
+
+  try {
+    const fetched = await alpaca.getStockBarsRange(
+      [normalized],
+      "1Day",
+      startIso,
+      endIso,
+      currentEngineUserId(),
+    );
+    const stockBars = fetched.get(normalized) ?? [];
+    if (stockBars.length > 0) {
+      const fetchedAt = new Date().toISOString();
+      await storage.upsertHistoricalBars(
+        currentEngineUserId(),
+        mapRaynerStockBars(normalized, stockBars, fetchedAt),
+      );
+      const bars = normalizeRaynerBars(stockBars);
+      raynerDailyBarsCache.set(normalized, { bars, fetchedAtMs: Date.now() });
+      return bars;
+    }
+  } catch (error) {
+    console.warn(
+      `[RAYNER RSI] Failed to fetch daily bars for ${normalized}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+
+  const bars = mapRaynerCacheRows(cachedRows);
+  if (bars.length > 0) {
+    raynerDailyBarsCache.set(normalized, { bars, fetchedAtMs: Date.now() });
+  }
+  return bars;
+}
+
+function buildRaynerFallbackPriceData(symbol: string, bars: RaynerDailyBar[]): PriceData | null {
+  const completed = latestRaynerCompletedBars(bars);
+  const latest = completed[completed.length - 1];
+  const previous = completed[completed.length - 2];
+  if (!latest || latest.c <= 0) return null;
+  const closes = completed.map((bar) => bar.c);
+  const prevClose = previous?.c ?? latest.o ?? latest.c;
+  const change = latest.c - prevClose;
+  const rsi =
+    latestWilderRsi(closes, RAYNER_RSI_PULLBACK_RSI_PERIOD) ??
+    calculateRSI(closes, RAYNER_RSI_PULLBACK_RSI_PERIOD);
+  return {
+    symbol,
+    price: round2(latest.c),
+    change: round2(change),
+    changePct: prevClose > 0 ? round2((change / prevClose) * 100) : 0,
+    volume: latest.v,
+    high: round2(latest.h),
+    low: round2(latest.l),
+    open: round2(latest.o),
+    prevClose: round2(prevClose),
+    rsi: round2(rsi),
+    macd: round2(calculateMACD(closes).macd),
+    macdSignal: round2(calculateMACD(closes).signal),
+    sma20: round2(calculateSMA(closes, 20)),
+    sma50: round2(calculateSMA(closes, 50)),
+    bollingerUpper: round2(calculateBollinger(closes, 20).upper),
+    bollingerLower: round2(calculateBollinger(closes, 20).lower),
+    atr: round2(calculateATR(closes)),
+    bid: 0,
+    ask: 0,
+  };
+}
+
+async function getRaynerExecutionPriceData(symbol: string, bars: RaynerDailyBar[]): Promise<PriceData | null> {
+  const cached = cachedStockData[symbol];
+  if (cached?.price && cached.price > 0) return cached;
+
+  try {
+    const snapshots = await alpaca.getStockSnapshots([symbol], currentEngineUserId());
+    const snap = snapshots[symbol];
+    const livePrice = snap?.latestTrade?.p || snap?.dailyBar?.c || 0;
+    if (livePrice > 0) {
+      const fallback = buildRaynerFallbackPriceData(symbol, bars);
+      const prevClose = snap?.prevDailyBar?.c || fallback?.prevClose || livePrice;
+      const change = livePrice - prevClose;
+      return {
+        ...(fallback ?? syntheticPriceFromMark(symbol, livePrice)),
+        price: round2(livePrice),
+        change: round2(change),
+        changePct: prevClose > 0 ? round2((change / prevClose) * 100) : 0,
+        volume: snap?.dailyBar?.v || fallback?.volume || 0,
+        high: snap?.dailyBar?.h || fallback?.high || livePrice,
+        low: snap?.dailyBar?.l || fallback?.low || livePrice,
+        open: snap?.dailyBar?.o || fallback?.open || livePrice,
+        prevClose: round2(prevClose),
+        bid: snap?.latestQuote?.bp || 0,
+        ask: snap?.latestQuote?.ap || 0,
+      };
+    }
+  } catch (error) {
+    console.warn(
+      `[RAYNER RSI] Snapshot fetch failed for ${symbol}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+
+  return buildRaynerFallbackPriceData(symbol, bars);
+}
+
+function buildRaynerRsiCandidate(
+  symbol: string,
+  symbolBars: RaynerDailyBar[],
+  spyBars: RaynerDailyBar[],
+): RaynerRsiCandidate | null {
+  const completed = latestRaynerCompletedBars(symbolBars);
+  const spyCompleted = latestRaynerCompletedBars(spyBars);
+  const minBars = RAYNER_RSI_PULLBACK_SMA_PERIOD + RAYNER_RSI_PULLBACK_RSI_PERIOD + 2;
+  if (completed.length < minBars || spyCompleted.length < RAYNER_RSI_PULLBACK_SMA_PERIOD) return null;
+
+  const latest = completed[completed.length - 1]!;
+  const signalDate = latest.t.slice(0, 10);
+  const latestMs = new Date(latest.t).getTime();
+  if (!Number.isFinite(latestMs) || Date.now() - latestMs > 10 * 24 * 60 * 60_000) return null;
+
+  const closes = completed.map((bar) => bar.c);
+  const spyCloses = spyCompleted.map((bar) => bar.c);
+  const ownClose = closes[closes.length - 1]!;
+  const spyClose = spyCloses[spyCloses.length - 1]!;
+  const ownSma = calculateSMA(closes, RAYNER_RSI_PULLBACK_SMA_PERIOD);
+  const spySma = calculateSMA(spyCloses, RAYNER_RSI_PULLBACK_SMA_PERIOD);
+  if (!(spyClose > spySma) || !(ownClose > ownSma)) return null;
+
+  const rsi = latestWilderRsi(closes, RAYNER_RSI_PULLBACK_RSI_PERIOD);
+  if (rsi == null || !(rsi < RAYNER_RSI_PULLBACK_ENTRY_RSI)) return null;
+
+  const rsiDepth = clampNumber((RAYNER_RSI_PULLBACK_ENTRY_RSI - rsi) / RAYNER_RSI_PULLBACK_ENTRY_RSI, 0, 1);
+  const trendBuffer = clampNumber(Math.min(ownClose / ownSma - 1, spyClose / spySma - 1) / 0.05, 0, 1);
+  const strength = clampNumber(0.55 + rsiDepth * 0.2 + trendBuffer * 0.08, 0.55, 0.83);
+  const reason =
+    `Rayner RSI pullback: ${symbol} RSI(${RAYNER_RSI_PULLBACK_RSI_PERIOD}) ${rsi.toFixed(1)} ` +
+    `< ${RAYNER_RSI_PULLBACK_ENTRY_RSI}; ${symbol} close ${ownClose.toFixed(2)} > ` +
+    `SMA${RAYNER_RSI_PULLBACK_SMA_PERIOD} ${ownSma.toFixed(2)}; SPY close ${spyClose.toFixed(2)} > ` +
+    `SMA${RAYNER_RSI_PULLBACK_SMA_PERIOD} ${spySma.toFixed(2)}. Exit on RSI>${RAYNER_RSI_PULLBACK_EXIT_RSI} ` +
+    `or ${RAYNER_RSI_PULLBACK_MAX_HOLD_DAYS} trading days.`;
+
+  return {
+    symbol,
+    signalDate,
+    rsi,
+    ownClose,
+    ownSma,
+    spyClose,
+    spySma,
+    strength,
+    reason,
+  };
+}
+
+async function persistRaynerSignalOnce(
+  candidate: RaynerRsiCandidate,
+  status: "candidate" | "filtered" | "execution_blocked",
+  reason: string,
+): Promise<void> {
+  const key = `${candidate.signalDate}:${candidate.symbol}:${status}:${reason.slice(0, 80)}`;
+  if (raynerSignalLogKeys.has(key)) return;
+  raynerSignalLogKeys.add(key);
+  if (raynerSignalLogKeys.size > 5000) {
+    const oldest = raynerSignalLogKeys.values().next().value;
+    if (oldest) raynerSignalLogKeys.delete(oldest);
+  }
+
+  const signal: StrategySignal = {
+    symbol: candidate.symbol,
+    assetType: "stock",
+    referencePrice: candidate.ownClose,
+    direction: "bullish",
+    strength: candidate.strength,
+    strategy: RAYNER_RSI_PULLBACK_STRATEGY,
+    reason: candidate.reason,
+  };
+  await storage.createSignal({
+    symbol: candidate.symbol,
+    strategy: RAYNER_RSI_PULLBACK_STRATEGY,
+    ...buildSignalPersistenceMetadata(signal),
+    reason,
+    ...buildSignalSnapshotFields(signal, status),
+    timestamp: new Date().toISOString(),
+  }, currentEngineUserId());
+}
+
+async function evaluateAndExecuteRaynerRsiPullbacks(params: {
+  openBotCount: number;
+  todayTrades: Trade[];
+  entryGuardAllowed: boolean;
+  paperExecutionGate: PaperExecutionGateSnapshot;
+}): Promise<number> {
+  if (!RAYNER_RSI_PULLBACK_ENABLED) return params.openBotCount;
+  if (!(cachedMarketClock?.is_open ?? false)) return params.openBotCount;
+
+  let openBotCount = params.openBotCount;
+  const openTrades = await storage.getOpenTrades(currentEngineUserId());
+  const openRaynerTrades = openTrades.filter(isRaynerRsiPullbackTrade);
+  const todayRaynerTrades = params.todayTrades.filter(isRaynerRsiPullbackTrade);
+  const raynerOpenSymbols = new Set(openRaynerTrades.map((trade) => normalizeBrokerSymbol(trade.symbol)));
+  const allOpenSymbols = new Set(openTrades.map((trade) => normalizeBrokerSymbol(trade.symbol)));
+
+  if (openRaynerTrades.length >= RAYNER_RSI_PULLBACK_MAX_OPEN) return openBotCount;
+  if (todayRaynerTrades.length >= RAYNER_RSI_PULLBACK_MAX_ENTRIES_PER_DAY) return openBotCount;
+
+  const spyBars = await loadRaynerDailyBars(RAYNER_MARKET_SYMBOL);
+  const symbols = Array.from(new Set([RAYNER_MARKET_SYMBOL, ...RAYNER_RSI_PULLBACK_SYMBOLS]))
+    .filter((symbol) => !isSymbolExcluded(symbol));
+  const candidates: Array<{ candidate: RaynerRsiCandidate; bars: RaynerDailyBar[] }> = [];
+
+  for (const symbol of symbols) {
+    const normalized = normalizeBrokerSymbol(symbol);
+    if (raynerOpenSymbols.has(normalized) || allOpenSymbols.has(normalized)) continue;
+    const bars = symbol === RAYNER_MARKET_SYMBOL ? spyBars : await loadRaynerDailyBars(symbol);
+    const candidate = buildRaynerRsiCandidate(symbol, bars, spyBars);
+    if (candidate) candidates.push({ candidate, bars });
+  }
+
+  candidates.sort((left, right) => left.candidate.rsi - right.candidate.rsi);
+  for (const { candidate, bars } of candidates) {
+    if (openBotCount >= MAX_OPEN_TRADES) {
+      await persistRaynerSignalOnce(
+        candidate,
+        "execution_blocked",
+        `EXECUTION BLOCKED: Max open trade cap ${MAX_OPEN_TRADES} reached. ${candidate.reason}`,
+      );
+      break;
+    }
+    if (openRaynerTrades.length >= RAYNER_RSI_PULLBACK_MAX_OPEN) break;
+    if (todayRaynerTrades.length >= RAYNER_RSI_PULLBACK_MAX_ENTRIES_PER_DAY) break;
+    if (!params.entryGuardAllowed) {
+      await persistRaynerSignalOnce(
+        candidate,
+        "execution_blocked",
+        `EXECUTION BLOCKED: Entry guard active. ${candidate.reason}`,
+      );
+      continue;
+    }
+    const paperStrategyDecision = assessPaperStrategyExecution(
+      params.paperExecutionGate,
+      RAYNER_RSI_PULLBACK_STRATEGY,
+    );
+    if (!paperStrategyDecision.allowed) {
+      await persistRaynerSignalOnce(
+        candidate,
+        "execution_blocked",
+        `EXECUTION BLOCKED: ${paperStrategyDecision.reason}. ${candidate.reason}`,
+      );
+      continue;
+    }
+    if (!isRaynerEntryWindowActive() || isAfterStockEntryCutoff() || isPreCloseEodWindow()) {
+      await persistRaynerSignalOnce(
+        candidate,
+        "filtered",
+        `FILTERED: Rayner daily entry window is closed. ${candidate.reason}`,
+      );
+      continue;
+    }
+
+    const priceData = await getRaynerExecutionPriceData(candidate.symbol, bars);
+    if (!priceData || !(priceData.price > 0)) {
+      await persistRaynerSignalOnce(
+        candidate,
+        "execution_blocked",
+        `EXECUTION BLOCKED: No executable price available. ${candidate.reason}`,
+      );
+      continue;
+    }
+
+    const signal: StrategySignal = {
+      symbol: candidate.symbol,
+      assetType: "stock",
+      referencePrice: priceData.price,
+      direction: "bullish",
+      strength: candidate.strength,
+      strategy: RAYNER_RSI_PULLBACK_STRATEGY,
+      reason: candidate.reason,
+    };
+    const created = await executeTrade(signal, priceData, {
+      minEffectiveConfidenceOverride: TRADE_MIN_EFFECTIVE_CONFIDENCE,
+      minSignalStrengthOverride: 0.5,
+      paperExecutionGate: params.paperExecutionGate,
+    });
+    if (created) {
+      openBotCount += 1;
+      openRaynerTrades.push(created);
+      todayRaynerTrades.push(created);
+    }
+  }
+
+  return openBotCount;
 }
 
 function midFromTick(tick: alpacaMarketStream.StreamTick): number | undefined {
@@ -547,9 +1136,48 @@ async function persistPrimaryMarketRegime(): Promise<void> {
   const primaryRegime = getPrimaryMarketRegime();
   if (isInsufficientRegimeSnapshot(primaryRegime)) return;
   const validPrimaryRegime = primaryRegime as MarketRegimeSnapshot;
+
+  // Detect regime transition
+  const previousRegime = persistedPrimaryRegimeFallback;
+  let regimeChanged = false;
+  if (previousRegime) {
+    regimeChanged =
+      previousRegime.regime !== validPrimaryRegime.regime ||
+      previousRegime.volatility !== validPrimaryRegime.volatility ||
+      previousRegime.trend !== validPrimaryRegime.trend;
+  }
+
   persistedPrimaryRegimeFallback = validPrimaryRegime;
   try {
     await storage.upsertRegimeState(currentEngineUserId(), validPrimaryRegime);
+
+    // Save regime transition event if regime changed
+    if (regimeChanged && previousRegime) {
+      void storage.saveRegimeTransitionEvent(currentEngineUserId(), {
+        timestamp: new Date().toISOString(),
+        fromRegime: previousRegime.regime,
+        toRegime: validPrimaryRegime.regime,
+        fromVolatility: previousRegime.volatility,
+        toVolatility: validPrimaryRegime.volatility,
+        fromTrend: previousRegime.trend,
+        toTrend: validPrimaryRegime.trend,
+        confidence: validPrimaryRegime.confidence ?? 0.5,
+        detectionMethod: "intraday_refresh",
+        impactJson: JSON.stringify({
+          symbol: validPrimaryRegime.symbol,
+          adx: validPrimaryRegime.adx,
+          atrPct: validPrimaryRegime.atrPercent,
+        }),
+        rationale: `Regime transition from ${previousRegime.summary} to ${validPrimaryRegime.summary}`,
+      }).catch((error) => {
+        console.warn(
+          `[REGIME] Failed to save regime transition event: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+      console.log(
+        `[REGIME] Regime transition detected: ${previousRegime.summary} -> ${validPrimaryRegime.summary}`,
+      );
+    }
   } catch (error) {
     console.warn(
       `[REGIME] Failed to persist primary regime: ${error instanceof Error ? error.message : String(error)}`,
@@ -1179,6 +1807,10 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
 function floorToDecimals(value: number, decimals: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
   const factor = 10 ** decimals;
@@ -1296,6 +1928,40 @@ function resolveTradeTypeFromBrokerPosition(position: alpaca.AlpacaPosition): "o
   return "stock";
 }
 
+function isTrackedTradeCrypto(
+  trade: Pick<Trade, "symbol" | "type">,
+  brokerAssetClass?: string | null,
+): boolean {
+  return trade.type === "crypto" || brokerAssetClass === "crypto" || trade.symbol.includes("/");
+}
+
+function isCryptoDustPosition(position: alpaca.AlpacaPosition | null | undefined): boolean {
+  if (!position || position.asset_class !== "crypto") return false;
+  const qty = Math.abs(parseFloat(position.qty));
+  if (!(qty > 0)) return true;
+
+  const dustNotionalThreshold = Math.max(
+    CRYPTO_DUST_MAX_MARKET_VALUE_USD,
+    CRYPTO_DUST_CLOSE_NOTIONAL_USD,
+  );
+
+  const marketValue = Math.abs(parseFloat(position.market_value));
+  if (Number.isFinite(marketValue) && marketValue > 0) {
+    return marketValue <= dustNotionalThreshold;
+  }
+
+  const costBasis = Math.abs(parseFloat(position.cost_basis));
+  if (Number.isFinite(costBasis) && costBasis > 0) {
+    return costBasis <= dustNotionalThreshold;
+  }
+
+  const currentPrice = Math.abs(parseFloat(position.current_price));
+  const estimatedMarketValue =
+    Number.isFinite(currentPrice) && currentPrice > 0 ? qty * currentPrice : 0;
+
+  return qty <= CRYPTO_DUST_MAX_QTY || estimatedMarketValue <= dustNotionalThreshold;
+}
+
 function resolveRegimeGuardLabel(
   marketRegime: MarketRegimeSnapshot | null | undefined,
 ): "trending" | "ranging" | "uncertain" | "insufficient_data" {
@@ -1307,6 +1973,7 @@ function resolveRegimeGuardLabel(
 function wouldRouteSignalToListedOptions(signal: StrategySignal): boolean {
   return (
     OPTIONS_TRADING_ENABLED &&
+    signal.strategy !== RAYNER_RSI_PULLBACK_STRATEGY &&
     !signal.symbol.includes("/") &&
     WATCHLIST_STOCKS.includes(signal.symbol) &&
     (signal.strategy === "options" || PREFER_LISTED_OPTIONS)
@@ -1316,6 +1983,7 @@ function wouldRouteSignalToListedOptions(signal: StrategySignal): boolean {
 function wouldRouteSignalToListedOptionsWithoutMasterLock(signal: StrategySignal): boolean {
   return (
     OPTIONS_TRADING_CONFIG_ENABLED &&
+    signal.strategy !== RAYNER_RSI_PULLBACK_STRATEGY &&
     !signal.symbol.includes("/") &&
     WATCHLIST_STOCKS.includes(signal.symbol) &&
     (signal.strategy === "options" || PREFER_LISTED_OPTIONS)
@@ -1338,8 +2006,9 @@ async function importRecoveredBrokerPosition(
   }
 
   const nowIso = new Date().toISOString();
+  const tradeSymbol = resolveCanonicalTradeSymbolFromBrokerPosition(position);
   const imported = await storage.createTrade({
-    symbol: position.symbol,
+    symbol: tradeSymbol,
     side: position.side === "short" ? "sell" : "buy",
     type: resolveTradeTypeFromBrokerPosition(position),
     strategy: priorTrade?.strategy ?? "existing",
@@ -1753,6 +2422,28 @@ export function meanReversionStrategy(data: PriceData): StrategySignal {
   };
 }
 
+export function meanReversionLongStrategy(data: PriceData): StrategySignal {
+  const signal = meanReversionStrategy(data);
+  if (signal.direction !== "bullish") {
+    return {
+      ...signal,
+      direction: "neutral",
+      strength: 0,
+      strategy: "mean_reversion_long",
+      reason: signal.reason
+        ? `${signal.reason}; long-only variant blocks bearish/short mean reversion`
+        : "Long-only variant blocks bearish/short mean reversion",
+    };
+  }
+  return {
+    ...signal,
+    strategy: "mean_reversion_long",
+    reason: signal.reason
+      ? `${signal.reason}; long-only mean reversion`
+      : "Long-only mean reversion",
+  };
+}
+
 export function sentimentStrategy(data: PriceData): StrategySignal {
   let score = 0;
   const reasons: string[] = [];
@@ -1868,6 +2559,8 @@ export function buildStrategySignalForPriceData(
       return momentumStrategy(data);
     case "mean_reversion":
       return meanReversionStrategy(data);
+    case "mean_reversion_long":
+      return meanReversionLongStrategy(data);
     case "sentiment":
       return sentimentStrategy(data);
     case "options":
@@ -1931,7 +2624,11 @@ async function updateStrategyWeights(strategy: string, reward: number) {
 async function executeTrade(
   signal: StrategySignal,
   priceData: PriceData,
-  params: { minEffectiveConfidenceOverride?: number; minSignalStrengthOverride?: number } = {},
+  params: {
+    minEffectiveConfidenceOverride?: number;
+    minSignalStrengthOverride?: number;
+    paperExecutionGate?: PaperExecutionGateSnapshot;
+  } = {},
 ) {
   const minSignalStrength = params.minSignalStrengthOverride ?? TRADE_MIN_SIGNAL_STRENGTH;
   if (signal.direction === "neutral" || signal.strength < minSignalStrength) return null;
@@ -1955,6 +2652,23 @@ async function executeTrade(
       timestamp: new Date().toISOString(),
     }, currentEngineUserId());
     maybeLogEntryGuard(entryGuard);
+    return null;
+  }
+
+  const paperExecutionGate = params.paperExecutionGate ?? await loadCurrentPaperExecutionGate();
+  const paperStrategyDecision = assessPaperStrategyExecution(paperExecutionGate, signal.strategy);
+  if (!paperStrategyDecision.allowed) {
+    await storage.createSignal({
+      symbol: signal.symbol,
+      strategy: signal.strategy,
+      ...buildSignalPersistenceMetadata(signal),
+      reason: appendRegimeContext(
+        `EXECUTION BLOCKED: ${paperStrategyDecision.reason}. ${signal.reason}`,
+        marketRegime,
+      ),
+      ...buildSignalSnapshotFields(signal, "execution_blocked"),
+      timestamp: new Date().toISOString(),
+    }, currentEngineUserId());
     return null;
   }
 
@@ -2176,6 +2890,11 @@ async function executeTrade(
       correlationRisk.sizeMultiplier < 1 && correlationRisk.reason
         ? ` [${correlationRisk.reason}; size x${correlationRisk.sizeMultiplier.toFixed(2)}]`
         : "";
+    const mlSizeMultiplier = clampNumber(signal.mlPrediction?.confidenceMultiplier ?? 1, 0.5, 1.5);
+    const mlSizingNote =
+      mlSizeMultiplier !== 1
+        ? ` [ML size x${mlSizeMultiplier.toFixed(1)}]`
+        : "";
     const maxBudget =
       buyingPower *
       MAX_POSITION_SIZE *
@@ -2184,7 +2903,8 @@ async function executeTrade(
       regimeSizeMultiplier *
       correlationRisk.sizeMultiplier *
       sectorRoomMultiplier *
-      kellyMultiplier;
+      kellyMultiplier *
+      mlSizeMultiplier;
 
     const side = signal.direction === "bullish" ? "buy" : "sell";
     const isCrypto = signal.symbol.includes("/");
@@ -2202,6 +2922,7 @@ async function executeTrade(
 
     const tryListedOptions =
       OPTIONS_TRADING_ENABLED &&
+      signal.strategy !== RAYNER_RSI_PULLBACK_STRATEGY &&
       (signal.strategy === "options" || PREFER_LISTED_OPTIONS) &&
       !isCrypto &&
       WATCHLIST_STOCKS.includes(signal.symbol);
@@ -2366,7 +3087,7 @@ async function executeTrade(
 
     try {
       console.log(
-        `[TRADE] Submitting ${orderSide} ${quantity} ${orderSymbol} @ ~$${entryUnitPrice} (${signal.strategy}, conf=${effectiveConfidence.toFixed(2)}, type=${tradeType})`,
+        `[TRADE] Submitting ${orderSide} ${quantity} ${orderSymbol} @ ~$${entryUnitPrice} (${signal.strategy}, conf=${effectiveConfidence.toFixed(2)}, mlSize=${mlSizeMultiplier.toFixed(1)}, type=${tradeType})`,
       );
 
       await alpaca.cancelOppositeSideOpenOrders(orderSymbol, orderSide, currentEngineUserId());
@@ -2396,6 +3117,8 @@ async function executeTrade(
           : {
               ...signal.mlFeatures,
               explorationTrade: signal.explorationTrade ? 1 : 0,
+              ml_confidence_multiplier: mlSizeMultiplier,
+              ml_role_sizer: mlSizeMultiplier !== 1 ? 1 : 0,
             };
 
       const trade: InsertTrade = {
@@ -2408,7 +3131,7 @@ async function executeTrade(
         exitPrice: null,
         pnl: null,
         status: "open",
-        signal: `${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}`,
+        signal: `${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}${mlSizingNote}`,
         confidence: effectiveConfidence,
         ...mlTelemetry,
         mlFeaturesJson: serializeMlFeatures(tradeFeatures),
@@ -2439,18 +3162,90 @@ async function executeTrade(
           `[TRADE] ${orderSymbol} order ${order.id} was accepted after the daily cap window closed; inserted tracking row to avoid orphaning the broker position`,
         );
       }
+      void storage.upsertPaperOrderTelemetry(currentEngineUserId(), {
+        brokerOrderId: order.id,
+        clientOrderId: order.client_order_id ?? null,
+        signalTimestamp: created.timestamp,
+        submittedAt: order.submitted_at ?? order.created_at ?? created.timestamp,
+        acceptedAt: order.accepted_at ?? null,
+        filledAt: order.filled_at ?? null,
+        canceledAt: order.canceled_at ?? null,
+        rejectedAt: order.failed_at ?? null,
+        symbol: orderSymbol,
+        side: orderSide,
+        requestedQty: quantity,
+        filledQty: Number.parseFloat(order.filled_qty ?? "") || 0,
+        requestedPrice: limitPrice ?? priceData.price,
+        notionalPrice: priceData.price,
+        avgFillPrice: Number.parseFloat(order.filled_avg_price ?? "") || null,
+        orderType,
+        timeInForce: isCrypto ? "gtc" : "day",
+        status: order.status,
+        rejectionReason: order.reject_reason ?? null,
+        cancelReason: order.cancel_reason ?? null,
+        relatedTradeId: created.id,
+        strategy: created.strategy,
+        configJson: JSON.stringify({ tradeType, effectiveConfidence, mlSizeMultiplier }),
+        activationId: null,
+        macroRegime: marketRegime?.regime ?? "unknown",
+        eventContextJson: null,
+        rawBrokerPayloadJson: JSON.stringify(order),
+        createdAt: order.created_at ?? created.timestamp,
+        updatedAt: new Date().toISOString(),
+      }).catch((error) => {
+        console.warn(
+          `[telemetry] failed to attach order ${order.id} to trade ${created.id}:`,
+          error instanceof Error ? error.message : String(error),
+        );
+      });
       if (signal.shadowEvaluationId != null) {
         await storage.updateShadowEvaluation(signal.shadowEvaluationId, {
           tradeId: created.id,
         }, currentEngineUserId());
       }
 
+      // Save trade rationale for explainability
+      // This is fire-and-forget and won't block trade execution
+      void storage.saveTradeRationale(currentEngineUserId(), {
+        tradeId: created.id,
+        symbol: created.symbol,
+        strategy: created.strategy,
+        direction: created.side,
+        timestamp: created.timestamp,
+        regime: marketRegime?.regime ?? "unknown",
+        signalStrength: effectiveConfidence,
+        mlProbability: signal.mlPrediction?.probability ?? 0.5,
+        ensembleDecision: "allow",
+        strategyWeight,
+        modelContributionsJson: JSON.stringify({
+          heuristic: signal.mlPrediction?.probability ?? 0.5,
+          logistic: signal.mlPrediction?.probability ?? 0.5,
+        }),
+        riskFactorsJson: JSON.stringify({
+          effectiveConfidence,
+          regimeSizeMultiplier,
+          correlationRiskMultiplier: correlationRisk.sizeMultiplier,
+          sectorRoomMultiplier,
+          kellyMultiplier,
+          mlSizeMultiplier,
+          sentimentScore,
+          sentimentConfidence,
+        }),
+        rationale: `Entry: ${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}${mlSizingNote}`,
+        confidence: created.confidence,
+      }).catch((error) => {
+        console.warn(
+          `[RATIONALE] Failed to save trade rationale for ${created.symbol}:`,
+          error instanceof Error ? error.message : String(error),
+        );
+      });
+
       try {
         await storage.createSignal({
           symbol: signal.symbol,
           strategy: signal.strategy,
           ...buildSignalPersistenceMetadata(signal),
-          reason: `EXECUTED: ${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote} (Order ID: ${order.id}; ${orderSymbol})${marketRegime ? ` [Regime: ${marketRegime.summary}]` : ""}`,
+          reason: `EXECUTED: ${signal.reason}${correlationRiskNote}${sectorRiskNote}${kellyRiskNote}${mlSizingNote} (Order ID: ${order.id}; ${orderSymbol})${marketRegime ? ` [Regime: ${marketRegime.summary}]` : ""}`,
           ...buildSignalSnapshotFields(signal, "executed"),
           timestamp: new Date().toISOString(),
         }, currentEngineUserId());
@@ -2706,6 +3501,28 @@ async function finalizeClosedTrade(
           : 0,
     }, currentEngineUserId());
   }
+
+  // Process trade outcome for online learning
+  // This is fire-and-forget and won't block trade closing
+  const closedTradeForLearning: Trade = {
+    ...trade,
+    entryPrice,
+    exitPrice,
+    pnl: totalPnl,
+    status: "closed",
+    closedAt: params.closedAtIso,
+  };
+  void processTradeOutcome(
+    currentEngineUserId(),
+    closedTradeForLearning,
+    getPrimaryMarketRegime(),
+  ).catch((error) => {
+    console.warn(
+      `[ONLINE LEARNING] Failed to process trade outcome for ${trade.symbol}:`,
+      error instanceof Error ? error.message : String(error),
+    );
+  });
+
   return true;
 }
 
@@ -2768,6 +3585,27 @@ async function markTradeClosedBySyncCorrection(
   console.warn(
     `[SYNC] ${trade.symbol} was open in DB but absent at broker — marked closed by sync correction (${reason}); resolved shadow rows=${resolvedShadowRows}`,
   );
+
+  // Process trade outcome for online learning
+  // This is fire-and-forget and won't block sync correction
+  const closedTradeForLearning: Trade = {
+    ...trade,
+    exitPrice: trade.entryPrice,
+    pnl: trade.pnl ?? 0,
+    status: "closed",
+    closedAt,
+  };
+  void processTradeOutcome(
+    currentEngineUserId(),
+    closedTradeForLearning,
+    getPrimaryMarketRegime(),
+  ).catch((error) => {
+    console.warn(
+      `[ONLINE LEARNING] Failed to process trade outcome for ${trade.symbol}:`,
+      error instanceof Error ? error.message : String(error),
+    );
+  });
+
   return true;
 }
 
@@ -2836,7 +3674,7 @@ async function liquidateBotTrade(
         );
       }
     }
-    const isCrypto = trade.symbol.includes("/");
+    const isCrypto = isTrackedTradeCrypto(trade, matchedPosition?.asset_class);
     const side =
       isCrypto
         ? "sell"
@@ -2856,6 +3694,13 @@ async function liquidateBotTrade(
       closeQty = floorToDecimals(!Number.isNaN(brokerQty) && brokerQty > 0 ? brokerQty : closeQty, 8);
     }
 
+    if (isCrypto && isCryptoDustPosition(matchedPosition)) {
+      return await markTradeClosedWithBrokerFillReconciliation(
+        trade,
+        `${reason}; crypto dust residual below tradable threshold`,
+      );
+    }
+
     if (!(closeQty > 0)) {
       console.warn(`[CLOSE] ${trade.symbol} has no broker quantity available for close; waiting for next sync (${reason})`);
       return false;
@@ -2867,10 +3712,14 @@ async function liquidateBotTrade(
       );
     }
 
-    console.log(`[CLOSE] ${side} ${closeQty} ${trade.symbol} - ${reason}`);
+    const closeOrderSymbol = isCrypto ? resolveCanonicalCryptoSymbol(trade.symbol) : trade.symbol;
+    const closeOrderDisplay =
+      closeOrderSymbol === trade.symbol ? trade.symbol : `${trade.symbol} as ${closeOrderSymbol}`;
 
-    await alpaca.cancelOppositeSideOpenOrders(trade.symbol, side as "buy" | "sell", currentEngineUserId());
-    const sameSideOpenOrders = await alpaca.getOpenOrdersForSymbol(trade.symbol, 100, currentEngineUserId());
+    console.log(`[CLOSE] ${side} ${closeQty} ${closeOrderDisplay} - ${reason}`);
+
+    await alpaca.cancelOppositeSideOpenOrders(closeOrderSymbol, side as "buy" | "sell", currentEngineUserId());
+    const sameSideOpenOrders = await alpaca.getOpenOrdersForSymbol(closeOrderSymbol, 100, currentEngineUserId());
     const existingCloseOrder = sameSideOpenOrders.find((order) => order.side === side);
     if (existingCloseOrder) {
       await storage.setPendingCloseOrder(trade.id, existingCloseOrder.id, currentEngineUserId());
@@ -2891,7 +3740,7 @@ async function liquidateBotTrade(
       });
     } else {
       closeOrder = await alpaca.submitOrder({
-        symbol: trade.symbol,
+        symbol: closeOrderSymbol,
         qty: closeQty,
         side: side as "buy" | "sell",
         type: "market",
@@ -2900,6 +3749,42 @@ async function liquidateBotTrade(
     }
 
     await storage.setPendingCloseOrder(trade.id, closeOrder.id, currentEngineUserId());
+    void storage.upsertPaperOrderTelemetry(currentEngineUserId(), {
+      brokerOrderId: closeOrder.id,
+      clientOrderId: closeOrder.client_order_id ?? null,
+      signalTimestamp: trade.timestamp,
+      submittedAt: closeOrder.submitted_at ?? closeOrder.created_at ?? new Date().toISOString(),
+      acceptedAt: closeOrder.accepted_at ?? null,
+      filledAt: closeOrder.filled_at ?? null,
+      canceledAt: closeOrder.canceled_at ?? null,
+      rejectedAt: closeOrder.failed_at ?? null,
+      symbol: closeOrder.symbol,
+      side: closeOrder.side,
+      requestedQty: closeQty,
+      filledQty: Number.parseFloat(closeOrder.filled_qty ?? "") || 0,
+      requestedPrice: mark,
+      notionalPrice: mark,
+      avgFillPrice: Number.parseFloat(closeOrder.filled_avg_price ?? "") || null,
+      orderType: closeOrder.type,
+      timeInForce: closeOrder.time_in_force,
+      status: closeOrder.status,
+      rejectionReason: closeOrder.reject_reason ?? null,
+      cancelReason: closeOrder.cancel_reason ?? null,
+      relatedTradeId: trade.id,
+      strategy: trade.strategy,
+      configJson: JSON.stringify({ reason, close: true }),
+      activationId: null,
+      macroRegime: getSymbolMarketRegime(trade.symbol)?.regime ?? "unknown",
+      eventContextJson: null,
+      rawBrokerPayloadJson: JSON.stringify(closeOrder),
+      createdAt: closeOrder.created_at ?? new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }).catch((error) => {
+      console.warn(
+        `[telemetry] failed to attach close order ${closeOrder.id} to trade ${trade.id}:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    });
     console.log(
       `[CLOSE] Close order ${closeOrder.id} submitted for ${trade.symbol}; waiting for fill confirmation (${reason})`,
     );
@@ -2965,6 +3850,28 @@ async function liquidateBotTrade(
             : 0,
       }, currentEngineUserId());
     }
+
+    // Process trade outcome for online learning
+    // This is fire-and-forget and won't block trade closing
+    const closedTradeForLearning: Trade = {
+      ...trade,
+      quantity: closeQty,
+      exitPrice: mark!,
+      pnl: round2(totalPnl),
+      status: "closed",
+      closedAt: new Date().toISOString(),
+    };
+    void processTradeOutcome(
+      currentEngineUserId(),
+      closedTradeForLearning,
+      getPrimaryMarketRegime(),
+    ).catch((error) => {
+      console.warn(
+        `[ONLINE LEARNING] Failed to process trade outcome for ${trade.symbol}:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    });
+
     return true;
   } catch (err) {
     console.error(`[CLOSE ERROR] ${trade.symbol}:`, err);
@@ -3012,7 +3919,7 @@ async function flattenEndOfDayBotTrades(): Promise<void> {
   const positions = cachedAlpacaPositions;
   for (let i = 0; i < 50; i++) {
     const open = await storage.getOpenTrades(currentEngineUserId());
-    const trade = open.find((t) => !t.symbol.includes("/"));
+    const trade = open.find((t) => !isTrackedTradeCrypto(t) && shouldEodFlattenTrade(t));
     if (!trade) break;
     const ok = await liquidateBotTrade(trade, "End of day flatten", positions);
     if (!ok) break;
@@ -3053,9 +3960,14 @@ async function cancelRestingOrdersForSymbols(symbols: string[]): Promise<void> {
   await sleep(500);
 }
 
-async function flattenAllAlpacaPositions(reason = "Manual flatten"): Promise<void> {
+async function flattenAllAlpacaPositions(
+  reason = "Manual flatten",
+  options: { skipSymbols?: Set<string> } = {},
+): Promise<void> {
   const positions = [...cachedAlpacaPositions];
   for (const pos of positions) {
+    if (pos.asset_class === "crypto") continue;
+    if (options.skipSymbols?.has(normalizeBrokerSymbol(pos.symbol))) continue;
     const rawQty = parseFloat(pos.qty);
     const qty = Math.abs(rawQty);
     if (qty <= 0) continue;
@@ -3239,8 +4151,14 @@ async function endOfDayPass(): Promise<void> {
     nextCloseMs > 0 &&
     Date.now() >= nextCloseMs - EOD_MINUTES_BEFORE_CLOSE * 60_000;
 
-  const equityBotOpens = (await storage.getOpenTrades(currentEngineUserId())).filter(
-    (t) => !t.symbol.includes("/"),
+  const openTrades = await storage.getOpenTrades(currentEngineUserId());
+  const equityBotOpens = openTrades.filter(
+    (t) => !isTrackedTradeCrypto(t) && shouldEodFlattenTrade(t),
+  );
+  const raynerOvernightSymbols = new Set(
+    openTrades
+      .filter((trade) => !shouldEodFlattenTrade(trade))
+      .map((trade) => normalizeBrokerSymbol(trade.symbol)),
   );
   const postCloseCleanup = !clock.is_open && equityBotOpens.length > 0;
 
@@ -3261,9 +4179,51 @@ async function endOfDayPass(): Promise<void> {
     if (ymd !== lastFullAlpacaFlattenNyYmd) {
       lastFullAlpacaFlattenNyYmd = ymd;
       console.log("[EOD] EOD_FLATTEN_ALL_ALPACA=true — one-shot flatten of non-crypto Alpaca positions");
-      await flattenAllAlpacaPositions("End of day broker flatten");
+      await flattenAllAlpacaPositions("End of day broker flatten", {
+        skipSymbols: raynerOvernightSymbols,
+      });
     }
   }
+}
+
+async function maybeCloseRaynerRsiTrade(
+  trade: Trade,
+  positions: alpaca.AlpacaPosition[],
+): Promise<void> {
+  if (!(cachedMarketClock?.is_open ?? false)) return;
+
+  const bars = await loadRaynerDailyBars(resolveUnderlyingSymbolKey(trade.symbol));
+  const completed = latestRaynerCompletedBars(bars);
+  const closes = completed.map((bar) => bar.c);
+  if (closes.length < RAYNER_RSI_PULLBACK_RSI_PERIOD + 1) return;
+
+  const latest = completed[completed.length - 1];
+  const latestClose = latest?.c ?? 0;
+  if (!(latestClose > 0)) return;
+
+  const currentRsi = latestWilderRsi(closes, RAYNER_RSI_PULLBACK_RSI_PERIOD);
+  const openedAtMs = new Date(trade.timestamp).getTime();
+  const completedBarsSinceEntry = completed.filter((bar) => {
+    const barMs = new Date(bar.t).getTime();
+    return Number.isFinite(barMs) && Number.isFinite(openedAtMs) && barMs > openedAtMs;
+  }).length;
+  const mark = getSymbolPrice(trade.symbol)?.price ?? latestClose;
+  const pnlPerUnit = trade.side === "buy" ? mark - trade.entryPrice : trade.entryPrice - mark;
+  const pnlPct = trade.entryPrice > 0 ? pnlPerUnit / trade.entryPrice : 0;
+
+  let reason: string | null = null;
+  if (currentRsi != null && currentRsi > RAYNER_RSI_PULLBACK_EXIT_RSI) {
+    reason = `Rayner RSI exit: RSI(${RAYNER_RSI_PULLBACK_RSI_PERIOD}) ${currentRsi.toFixed(1)} > ${RAYNER_RSI_PULLBACK_EXIT_RSI}`;
+  } else if (completedBarsSinceEntry >= RAYNER_RSI_PULLBACK_MAX_HOLD_DAYS) {
+    reason = `Rayner max hold exit: ${completedBarsSinceEntry} completed trading days`;
+  } else if (pnlPct <= -RAYNER_RSI_PULLBACK_HARD_STOP_PCT) {
+    reason = `Rayner hard stop: ${(pnlPct * 100).toFixed(2)}% <= -${(RAYNER_RSI_PULLBACK_HARD_STOP_PCT * 100).toFixed(2)}%`;
+  }
+
+  if (!reason) return;
+  const holdSeconds = (Date.now() - new Date(trade.timestamp).getTime()) / 1000;
+  if (holdSeconds < MIN_HOLD_BEFORE_CLOSE_SECONDS) return;
+  await liquidateBotTrade(trade, reason, positions, mark);
 }
 
 async function checkAndCloseTrades() {
@@ -3271,6 +4231,11 @@ async function checkAndCloseTrades() {
   const positions = cachedAlpacaPositions;
 
   for (const trade of openTrades) {
+    if (isRaynerRsiPullbackTrade(trade)) {
+      await maybeCloseRaynerRsiTrade(trade, positions);
+      continue;
+    }
+
     const priceData = getSymbolPrice(trade.symbol);
     if (!priceData) continue;
 
@@ -3446,7 +4411,9 @@ async function syncPositionsFromBroker(): Promise<void> {
 
   for (const trade of openTrades) {
     const atBroker = brokerPositions.some(
-      (position) => normalizeBrokerSymbol(position.symbol) === normalizeBrokerSymbol(trade.symbol),
+      (position) =>
+        !isCryptoDustPosition(position) &&
+        normalizeBrokerSymbol(position.symbol) === normalizeBrokerSymbol(trade.symbol),
     );
     if (atBroker) continue;
     if (trade.pendingCloseOrderId) {
@@ -3473,6 +4440,10 @@ async function syncPositionsFromBroker(): Promise<void> {
   }
 
   for (const position of brokerPositions) {
+    if (isCryptoDustPosition(position)) {
+      console.log(`[SYNC SKIP] ${position.symbol} - ignoring crypto dust residual at broker during startup sync`);
+      continue;
+    }
     const tracked = openTrades.some(
       (trade) => normalizeBrokerSymbol(trade.symbol) === normalizeBrokerSymbol(position.symbol),
     );
@@ -3504,6 +4475,7 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
     const dbPositions = await storage.getOpenTrades(userId);
     const brokerBySymbol = new Map<string, { symbol: string; qty: number }>();
     for (const position of brokerPositions) {
+      if (isCryptoDustPosition(position)) continue;
       brokerBySymbol.set(normalizeBrokerSymbol(position.symbol), {
         symbol: position.symbol,
         qty: Math.abs(parseFloat(position.qty) || 0),
@@ -3539,7 +4511,7 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
     }
 
     return {
-      brokerPositionCount: brokerPositions.length,
+      brokerPositionCount: brokerBySymbol.size,
       dbPositionCount: effectiveDbPositionCount,
       divergenceDetails,
       resolvedCount: 0,
@@ -3559,9 +4531,19 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
     );
 
     for (const trade of openTrades) {
-      const atBroker = brokerPositions.some(
+      const matchingPosition = brokerPositions.find(
         (position) => normalizeBrokerSymbol(position.symbol) === normalizeBrokerSymbol(trade.symbol),
       );
+      if (isTrackedTradeCrypto(trade, matchingPosition?.asset_class) && isCryptoDustPosition(matchingPosition)) {
+        await markTradeClosedWithBrokerFillReconciliation(
+          trade,
+          "continuous sync; crypto dust residual below tradable threshold",
+        );
+        staleTradesClosed += 1;
+        console.warn(`[SYNC] Closed dust-sized crypto trade ${trade.symbol} during reconciliation`);
+        continue;
+      }
+      const atBroker = !!matchingPosition;
       if (atBroker) continue;
       if (trade.pendingCloseOrderId) {
         console.log(
@@ -3576,22 +4558,13 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
       staleTradesClosed += 1;
       console.warn(`[SYNC] DB trade ${trade.symbol} was not open at broker - reconciled by sync correction`);
       continue;
-      await storage.updateTrade(trade.id, {
-        status: "closed",
-        exitPrice: trade.entryPrice,
-        pnl: trade.pnl ?? 0,
-        closedAt: nowIso,
-      }, userId);
-      await storage.resolveShadowEvaluationsForTrade(trade.id, {
-        outcome: "loss",
-        pnl: 0,
-        resolvedAt: nowIso,
-      }, userId);
-      staleTradesClosed += 1;
-      console.warn(`[SYNC] DB trade ${trade.symbol} was not open at broker - marked closed by sync correction`);
     }
 
     for (const position of brokerPositions) {
+      if (isCryptoDustPosition(position)) {
+        console.log(`[SYNC SKIP] ${position.symbol} - ignoring crypto dust residual at broker`);
+        continue;
+      }
       const normalizedSymbol = normalizeBrokerSymbol(position.symbol);
       const underlying = resolveUnderlyingSymbolKey(position.symbol);
       const tracked = trackedSymbols.has(normalizedSymbol);
@@ -3747,6 +4720,8 @@ export async function resetCircuitBreakerManually() { await circuitBreaker.reset
 
 let tradingInterval: ReturnType<typeof setInterval> | null = null;
 let pendingCloseInterval: ReturnType<typeof setInterval> | null = null;
+let tradingTickRunning = false;
+let lastSkippedTradingTickLogAt = 0;
 let lastSignalOutcomeRefreshAt = 0;
 let lastRegimeRefreshAt = 0;
 let lastMarketIntelligenceRefreshAt = 0;
@@ -3889,6 +4864,15 @@ export async function startTradingEngine(userId = 1) {
   });
 
   tradingInterval = setInterval(async () => {
+    if (tradingTickRunning) {
+      const now = Date.now();
+      if (now - lastSkippedTradingTickLogAt >= 60_000) {
+        lastSkippedTradingTickLogAt = now;
+        console.warn("[ENGINE] Previous trading tick still running; skipping overlapping tick");
+      }
+      return;
+    }
+    tradingTickRunning = true;
     try {
       // Refresh prices and account state
       await fetchAndCachePrices();
@@ -3943,11 +4927,20 @@ export async function startTradingEngine(userId = 1) {
       if (!entryGuard.allowed) {
         maybeLogEntryGuard(entryGuard);
       }
+      const paperExecutionGate = await loadCurrentPaperExecutionGate();
+      if (!paperExecutionGate.allowed) {
+        console.warn(`[PAPER GATE] ${paperExecutionGate.reason}`);
+      }
       const runtimeConfig = await storage.getMlRuntimeConfig(currentEngineUserId());
       const configuredLogisticModelVersion = resolveConfiguredLogisticModelVersion(runtimeConfig);
       const latestMlModel = configuredLogisticModelVersion
         ? await storage.getMlModel(configuredLogisticModelVersion, currentEngineUserId())
         : undefined;
+      const liveNimSignalFeaturesEnabled =
+        (process.env.NIM_LIVE_SIGNAL_FEATURES ?? "false").trim().toLowerCase() === "true";
+      const shouldSkipLiveNimFeatures =
+        !liveNimSignalFeaturesEnabled &&
+        !runtimeConfig.liveModel.toLowerCase().startsWith("logistic");
       const agentState = await storage.getAgentReward(currentEngineUserId());
       const strategyWeights = agentState ? JSON.parse(agentState.strategyWeights) : {};
       const recentClosedTrades = await storage.getClosedTrades(currentEngineUserId());
@@ -3963,6 +4956,14 @@ export async function startTradingEngine(userId = 1) {
       );
       const dailyTradeTargetState = buildDailyTradeTargetState(todayTrades.length);
       maybeLogDailyTradeTargetState(dailyTradeTargetState);
+      const opportunityModel = await getLatestSignalOpportunityModelForRuntime(currentEngineUserId());
+
+      openBotCount = await evaluateAndExecuteRaynerRsiPullbacks({
+        openBotCount,
+        todayTrades,
+        entryGuardAllowed: entryGuard.allowed,
+        paperExecutionGate,
+      });
 
       const symbols: string[] = [
         ...(isOpen ? WATCHLIST_STOCKS : []),
@@ -3976,11 +4977,19 @@ export async function startTradingEngine(userId = 1) {
           })
           : new Map<string, RelativeStrengthRanking>();
 
+      const tickGateCounters: GateCounters = createGateCounters();
+
       for (const symbol of symbols) {
         const priceData = symbol.includes("/")
           ? cachedCryptoData[symbol]
           : cachedStockData[symbol];
         if (!priceData || priceData.price === 0) continue;
+
+        // Symbol exclusion gate — fast path before any signal generation
+        if (isSymbolExcluded(symbol)) {
+          incrementGateCounter(tickGateCounters, "rejected_excluded_symbol");
+          continue;
+        }
 
         // No new US stock/option entries late in the session; persist filtered rows
         // instead of going silent so the dashboard explains why entries stopped.
@@ -3997,8 +5006,7 @@ export async function startTradingEngine(userId = 1) {
         maybeLogRegimeDebug(symbol, marketRegime);
         const relativeStrength = !symbol.includes("/") ? rsRankings.get(symbol) ?? null : null;
         const tradingViewIndicators = getTradingViewIndicatorSnapshot(symbol);
-        const opportunityModel = await getLatestSignalOpportunityModelForRuntime(currentEngineUserId());
-        const evaluatedSignals = strategySignals.map((sig) => {
+        const evaluatedSignals = await Promise.all(strategySignals.map(async (sig) => {
           const runtimeNotes: string[] = [];
           if (relativeStrength && relativeStrength.tier !== "neutral") {
             runtimeNotes.push(
@@ -4050,6 +5058,28 @@ export async function startTradingEngine(userId = 1) {
               shadowSnapshot: null,
             };
           }
+          const paperStrategyDecision = assessPaperStrategyExecution(paperExecutionGate, sig.strategy);
+          if (!paperStrategyDecision.allowed) {
+            const blockedSignal: StrategySignal = {
+              ...sig,
+              reason: `${sig.reason} [Paper activation gate: ${paperStrategyDecision.reason}]`,
+              relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+              relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            };
+            return {
+              signal: blockedSignal,
+              allowed: false,
+              status: "execution_blocked" as const,
+              direction: blockedSignal.direction,
+              strength: blockedSignal.strength,
+              mlProbability: null,
+              reason: appendRegimeContext(
+                `EXECUTION BLOCKED: ${paperStrategyDecision.reason}. ${blockedSignal.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot: null,
+            };
+          }
           if (
             BLOCK_MEAN_REVERSION_OPTIONS_UNCERTAIN &&
             sig.strategy === "mean_reversion" &&
@@ -4076,6 +5106,41 @@ export async function startTradingEngine(userId = 1) {
               shadowSnapshot: null,
             };
           }
+          // Strategy gate: symbol exclusion, strict momentum, regime confidence, uncertain+high-vol
+          const strategyGateAssessment = assessConfiguredStrategyGate({
+            symbol,
+            strategy: sig.strategy,
+            direction: sig.direction as "bullish" | "bearish" | "neutral",
+            price: {
+              rsi: priceData.rsi,
+              changePct: priceData.changePct,
+              volume: priceData.volume,
+            },
+            regime: marketRegime,
+          });
+          incrementGateCounter(tickGateCounters, strategyGateAssessment.code);
+          if (!strategyGateAssessment.allowed) {
+            const blockedSignal: StrategySignal = {
+              ...sig,
+              reason: `${sig.reason} [${strategyGateAssessment.reason}]`,
+              relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+              relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            };
+            return {
+              signal: blockedSignal,
+              allowed: false,
+              status: "filtered" as const,
+              direction: "neutral" as const,
+              strength: 0,
+              mlProbability: null,
+              reason: appendRegimeContext(
+                `FILTERED: ${strategyGateAssessment.reason}. ${blockedSignal.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot: null,
+            };
+          }
+
           if (sig.strategy === "options" && getTorontoHour() >= OPTIONS_CUTOFF_HOUR) {
             const blockedSignal: StrategySignal = {
               ...sig,
@@ -4162,13 +5227,18 @@ export async function startTradingEngine(userId = 1) {
               shadowSnapshot: null,
             };
           }
-          const mlFeatures = buildFeatureVector({
+          const mlFeatures = await buildFeatureVectorWithNim({
             signal: sig,
             price: priceData,
             marketRegime,
             tradingViewIndicators,
             macroRegime: latestMarketIntelligence?.macro ?? null,
             cryptoRegime: latestMarketIntelligence?.crypto ?? null,
+            asOfDate: new Date().toISOString(),
+            spyChange5dPct: getSpyFiveDayChangePct(),
+            vixLevel: null,
+            fedStance: latestMarketIntelligence?.macro?.summary ?? null,
+            skipLiveNim: shouldSkipLiveNimFeatures,
           });
           const heuristicPrediction = predictSignalProbability(mlFeatures);
           const logisticPrediction = latestMlModel
@@ -4213,6 +5283,23 @@ export async function startTradingEngine(userId = 1) {
               ...shadowSnapshot,
               opportunityPrediction,
             };
+          }
+          if (runtimeConfig.mlRole === "sizer" && logisticPrediction) {
+            const confidenceMultiplier = clampNumber(
+              logisticPrediction.confidenceMultiplier ?? 1,
+              0.5,
+              1.5,
+            );
+            livePrediction = {
+              ...livePrediction,
+              confidenceMultiplier,
+              summary: `${livePrediction.summary}; logistic sizing x${confidenceMultiplier.toFixed(1)}`,
+            };
+            shadowSnapshot = {
+              ...shadowSnapshot,
+              livePrediction,
+            };
+            runtimeNotes.push(`ML sizer x${confidenceMultiplier.toFixed(1)} from ${logisticPrediction.model}`);
           }
           const estimatedExpectedValuePct =
             livePrediction.probability * TAKE_PROFIT_PCT -
@@ -4332,7 +5419,7 @@ export async function startTradingEngine(userId = 1) {
             ),
             shadowSnapshot,
           };
-        });
+        }));
 
         const signalsToPersist = !entryGuard.allowed
           ? evaluatedSignals.map((evaluated) => {
@@ -4380,6 +5467,24 @@ export async function startTradingEngine(userId = 1) {
               }, currentEngineUserId());
               evaluated.signal.shadowEvaluationId = shadowEvaluation.id;
             }
+
+            // Generate ensemble prediction for learning/explainability
+            // This is fire-and-forget and won't block signal persistence
+            if (evaluated.signal.mlFeatures && evaluated.signal.direction !== "neutral") {
+              void generateEnsemblePrediction(
+                currentEngineUserId(),
+                evaluated.signal.symbol,
+                evaluated.signal.strategy,
+                evaluated.signal.direction,
+                evaluated.signal.mlFeatures,
+              ).catch((error) => {
+                console.warn(
+                  `[ENSEMBLE] Failed to generate ensemble prediction for ${evaluated.signal.symbol}:`,
+                  error instanceof Error ? error.message : String(error),
+                );
+              });
+            }
+
             await storage.createSignal({
               symbol: evaluated.signal.symbol,
               strategy: evaluated.signal.strategy,
@@ -4425,6 +5530,7 @@ export async function startTradingEngine(userId = 1) {
             const created = await executeTrade(bestSignal, priceData, {
               minEffectiveConfidenceOverride: dailyTradeTargetState?.minEffectiveConfidence,
               minSignalStrengthOverride: TRADE_MIN_SIGNAL_STRENGTH,
+              paperExecutionGate,
             });
             if (created) {
               openBotCount += 1;
@@ -4441,8 +5547,10 @@ export async function startTradingEngine(userId = 1) {
       }
     } catch (error) {
       console.error("Trading engine error:", error);
+    } finally {
+      tradingTickRunning = false;
     }
-  }, 30000); // Run every 30 seconds
+  }, ENGINE_TICK_INTERVAL_MS);
 
   pendingCloseInterval = setInterval(() => {
     void checkPendingCloseOrders().catch((error) => {
@@ -4455,6 +5563,7 @@ export function stopTradingEngine() {
   if (tradingInterval) {
     clearInterval(tradingInterval);
     tradingInterval = null;
+    tradingTickRunning = false;
     console.log("Trading engine stopped");
   }
   if (pendingCloseInterval) {
@@ -4478,6 +5587,7 @@ export interface EngineRuntimeSnapshot {
   historicalPriceSeries: Record<string, number[]>;
   dynamicExitSnapshots: Record<string, DynamicExitThresholds | null>;
   entryGuard: EntryGuardSnapshot;
+  paperExecutionGate: PaperExecutionGateSnapshot;
   circuitBreaker: Awaited<ReturnType<typeof getCircuitBreakerStatus>>;
   wsStatus: ReturnType<typeof alpacaMarketStream.getMarketDataStreamHealth>;
 }
@@ -4529,6 +5639,16 @@ export function getHistoricalPriceSeries(symbol: string): number[] {
   return historicalBars[symbol] ? [...historicalBars[symbol]!] : [];
 }
 
+function getSpyFiveDayChangePct(): number | null {
+  const prices = historicalBars.SPY ?? historicalBars.SPYUSD ?? [];
+  if (prices.length < 2) return null;
+  const lookbackIndex = Math.max(0, prices.length - 6);
+  const start = prices[lookbackIndex];
+  const end = prices[prices.length - 1];
+  if (!Number.isFinite(start) || !Number.isFinite(end) || !start || start <= 0) return null;
+  return round2(((end - start) / start) * 100);
+}
+
 export function getDynamicExitSnapshot(symbol: string): DynamicExitThresholds | null {
   const priceData = getSymbolPrice(symbol);
   if (!priceData) return null;
@@ -4549,6 +5669,16 @@ export function getWatchlistConfig() {
     optionsEnabled: OPTIONS_TRADING_ENABLED,
     preferListedOptions: PREFER_LISTED_OPTIONS,
     maxOptionContracts: MAX_OPTION_CONTRACTS,
+    raynerRsiPullback: {
+      enabled: RAYNER_RSI_PULLBACK_ENABLED,
+      symbols: [...RAYNER_RSI_PULLBACK_SYMBOLS],
+      entryRsi: RAYNER_RSI_PULLBACK_ENTRY_RSI,
+      exitRsi: RAYNER_RSI_PULLBACK_EXIT_RSI,
+      smaPeriod: RAYNER_RSI_PULLBACK_SMA_PERIOD,
+      maxHoldDays: RAYNER_RSI_PULLBACK_MAX_HOLD_DAYS,
+      maxOpen: RAYNER_RSI_PULLBACK_MAX_OPEN,
+      allowOvernight: RAYNER_RSI_PULLBACK_ALLOW_OVERNIGHT,
+    },
     symbolSource:
       process.env.TRADE_WATCHLIST?.trim() || process.env.WATCHLIST_STOCKS?.trim()
         ? "environment"
@@ -4586,6 +5716,7 @@ export async function getEngineRuntimeSnapshot(): Promise<EngineRuntimeSnapshot>
     historicalPriceSeries,
     dynamicExitSnapshots,
     entryGuard: await getEntryGuardStatus(),
+    paperExecutionGate: await loadCurrentPaperExecutionGate(),
     circuitBreaker: await getCircuitBreakerStatus(),
     wsStatus: alpacaMarketStream.getMarketDataStreamHealth(),
   };
@@ -4622,9 +5753,40 @@ function currentExposurePositions(openTrades: Trade[]): Array<{ symbol: string; 
   return Array.from(exposures.values());
 }
 
+function resolveCanonicalCryptoSymbol(symbol: string): string {
+  const normalized = normalizeBrokerSymbol(symbol);
+  return CRYPTO_SYMBOLS.find((cryptoSymbol) => normalizeBrokerSymbol(cryptoSymbol) === normalized) ?? symbol;
+}
+
+function resolveCanonicalTradeSymbolFromBrokerPosition(position: alpaca.AlpacaPosition): string {
+  if (position.asset_class !== "crypto") return position.symbol;
+  return resolveCanonicalCryptoSymbol(position.symbol);
+}
+
+function findCachedPriceByNormalizedSymbol(
+  symbol: string,
+  cache: Record<string, PriceData>,
+): PriceData | null {
+  const normalized = normalizeBrokerSymbol(symbol);
+  if (!normalized) return null;
+
+  for (const [cachedSymbol, priceData] of Object.entries(cache)) {
+    if (normalizeBrokerSymbol(cachedSymbol) === normalized) return priceData;
+  }
+
+  return null;
+}
+
 export function getSymbolPrice(symbol: string): PriceData | null {
   const stockOrCrypto = cachedStockData[symbol] || cachedCryptoData[symbol];
   if (stockOrCrypto) return stockOrCrypto;
+
+  const normalizedCrypto = findCachedPriceByNormalizedSymbol(symbol, cachedCryptoData);
+  if (normalizedCrypto) return normalizedCrypto;
+
+  const normalizedStock = findCachedPriceByNormalizedSymbol(symbol, cachedStockData);
+  if (normalizedStock) return normalizedStock;
+
   const mark = cachedOptionMarks[symbol];
   if (mark != null && mark > 0) return syntheticPriceFromMark(symbol, mark);
   return null;

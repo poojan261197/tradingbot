@@ -4,6 +4,7 @@ import { torontoDateKeyFromIso } from "@shared/toronto-time";
 import { storage } from "../storage";
 import { resolveEffectiveUserTuningSettings } from "../tuning-config";
 import type { MlFeatureVector } from "./feature-engineering";
+import { getEffectiveSignalDirection } from "./signal-direction";
 
 export type SignalOutcomeVerdict = "correct" | "incorrect" | "mixed" | "neutral";
 export type SignalReplayVerdictFilter = SignalOutcomeVerdict | "all";
@@ -387,7 +388,12 @@ function resolveSignalLabelMinAgeMinutes(config: SignalLabelConfig): number {
 
 export async function labelPendingSignalOutcomes(
   userId: number,
-  opts?: { limit?: number },
+  opts?: {
+    limit?: number;
+    actionableOnly?: boolean;
+    statuses?: string[];
+    strategies?: string[];
+  },
 ): Promise<{ scanned: number; resolved: number }> {
   const config = await getSignalLabelConfig(userId);
   const cutoffIso = new Date(Date.now() - resolveSignalLabelMinAgeMinutes(config) * 60_000).toISOString();
@@ -395,6 +401,11 @@ export async function labelPendingSignalOutcomes(
     cutoffIso,
     opts?.limit ?? LABEL_BATCH_LIMIT,
     userId,
+    {
+      actionableOnly: opts?.actionableOnly,
+      statuses: opts?.statuses,
+      strategies: opts?.strategies,
+    },
   );
   if (signals.length === 0) return { scanned: 0, resolved: 0 };
 
@@ -755,8 +766,9 @@ function buildSingleOutcomeLabel(
   });
   if (!barsWindow.length) return null;
 
+  const effectiveDirection = getEffectiveSignalDirection(signal);
   const directionSign =
-    signal.direction === "bullish" ? 1 : signal.direction === "bearish" ? -1 : 0;
+    effectiveDirection === "bullish" ? 1 : effectiveDirection === "bearish" ? -1 : 0;
   const rawReturn = safeRatio(endBar.c - referencePrice, referencePrice);
   const directionalReturn = directionSign * rawReturn;
   const directionalPath = barsWindow.map((bar) => directionSign * safeRatio(bar.c - referencePrice, referencePrice));
@@ -772,7 +784,7 @@ function buildSingleOutcomeLabel(
     directionalReturnPct: round(directionalReturn, 4),
     maxFavorableExcursionPct: round(maxFavorable, 4),
     maxAdverseExcursionPct: round(maxAdverse, 4),
-    verdict: classifyOutcomeVerdict(signal.direction, directionalReturn, maxFavorable, maxAdverse, neutralBandPct),
+    verdict: classifyOutcomeVerdict(effectiveDirection, directionalReturn, maxFavorable, maxAdverse, neutralBandPct),
   };
 }
 
@@ -803,7 +815,7 @@ function selectPrimaryOutcomeLabel(
   const fallback = labels.find((label) => label.horizon === strategyConfig.fallbackHorizon) ?? null;
   if (!fallback) return primary;
   const fallbackVerdict = classifyOutcomeVerdict(
-    signal.direction,
+    getEffectiveSignalDirection(signal),
     fallback.directionalReturnPct,
     fallback.maxFavorableExcursionPct,
     fallback.maxAdverseExcursionPct,
@@ -884,7 +896,7 @@ function buildReplaySummaryRow(
     baseSymbol: signal.baseSymbol ?? context.baseSymbol,
     assetType: signal.assetType ?? context.assetType,
     strategy: signal.strategy,
-    direction: signal.direction as SignalReplaySummary["direction"],
+    direction: getEffectiveSignalDirection(signal) as SignalReplaySummary["direction"],
     status: signal.status,
     strength: signal.rawStrength ?? signal.strength,
     timestamp: signal.timestamp,
@@ -943,7 +955,8 @@ function parseFeatureSnapshot(signal: Signal): OpportunityFeatureRecord | null {
 }
 
 function buildFallbackFeatureSnapshot(signal: Signal): OpportunityFeatureRecord {
-  const directionSign = signal.direction === "bullish" ? 1 : signal.direction === "bearish" ? -1 : 0;
+  const effectiveDirection = getEffectiveSignalDirection(signal);
+  const directionSign = effectiveDirection === "bullish" ? 1 : effectiveDirection === "bearish" ? -1 : 0;
   const strength = signal.rawStrength ?? signal.strength ?? 0;
   const liveShadow = parseShadowSnapshot(signal.shadowSnapshotJson);
   const normalizedReason = `${signal.reason ?? ""} ${signal.status ?? ""}`.toLowerCase();

@@ -321,6 +321,7 @@ interface DashboardData {
   signals: Array<{
     id: number;
     symbol: string;
+    assetType: "stock" | "crypto" | "ca_stock" | null;
     strategy: string;
     direction: string;
     strength: number;
@@ -401,6 +402,7 @@ type DashboardCoreData = Pick<
 
 type DashboardPositionsData = Pick<DashboardData, "positions" | "riskSummary" | "marketData">;
 type DashboardSignalsData = Pick<DashboardData, "signals">;
+type DashboardSignalRow = DashboardSignalsData["signals"][number];
 type DashboardMlData = Pick<DashboardData, "mlSummary" | "mlTrainingReport" | "shadowSummary">;
 type DashboardAnalyticsData = Pick<DashboardData, "equityCurve">;
 
@@ -551,6 +553,16 @@ interface UserTuningSettings {
   cryptoMomentumMinMlProbability: number;
   stockEntryCutoffHour: number;
   stockEntryCutoffMinute: number;
+  raynerRsiPullbackEnabled: boolean;
+  raynerRsiPullbackSymbols: string;
+  raynerRsiPullbackEntryRsi: number;
+  raynerRsiPullbackExitRsi: number;
+  raynerRsiPullbackMaxHoldDays: number;
+  raynerRsiPullbackMaxOpen: number;
+  raynerRsiPullbackMaxEntriesPerDay: number;
+  raynerRsiPullbackEntryWindowMinutes: number;
+  raynerRsiPullbackAllowOvernight: boolean;
+  raynerRsiPullbackHardStopPct: number;
   symbolCooldownMinutes: number;
   optionsTradingEnabled: boolean;
   preferListedOptions: boolean;
@@ -794,6 +806,22 @@ const TUNING_SECTIONS: Array<{
       { key: "tradeWatchlistStocks", label: "Stock watchlist", description: "Comma-separated stock and ETF symbols.", kind: "text" },
       { key: "tradeCryptoSymbols", label: "Crypto watchlist", description: "Comma-separated crypto pairs like BTC/USD.", kind: "text" },
       { key: "alpacaStockStreamMaxSymbols", label: "Max streamed stock symbols", description: "Caps live stock stream subscriptions for this user.", kind: "integer", step: "1", min: 1, max: 500 },
+    ],
+  },
+  {
+    title: "Rayner RSI Pullback",
+    description: "Daily ETF swing setup from the 70% backtest candidate.",
+    fields: [
+      { key: "raynerRsiPullbackEnabled", label: "Enable Rayner RSI", description: "Allow the daily RSI pullback strategy to create paper entries.", kind: "boolean" },
+      { key: "raynerRsiPullbackSymbols", label: "Rayner symbols", description: "Comma-separated ETF/stock symbols scanned by the daily pullback strategy.", kind: "text" },
+      { key: "raynerRsiPullbackEntryRsi", label: "Entry RSI", description: "Enter when RSI closes below this threshold while SPY and the symbol are above SMA200.", kind: "number", step: "0.5", min: 1, max: 99 },
+      { key: "raynerRsiPullbackExitRsi", label: "Exit RSI", description: "Exit when RSI closes above this threshold.", kind: "number", step: "0.5", min: 1, max: 99 },
+      { key: "raynerRsiPullbackMaxHoldDays", label: "Max hold days", description: "Exit after this many completed trading days if RSI exit has not fired.", kind: "integer", step: "1", min: 1, max: 60 },
+      { key: "raynerRsiPullbackMaxOpen", label: "Max open Rayner trades", description: "Cap simultaneous open trades from this strategy.", kind: "integer", step: "1", min: 1, max: 50 },
+      { key: "raynerRsiPullbackMaxEntriesPerDay", label: "Max Rayner entries/day", description: "Cap new entries from this strategy in one Toronto trading day.", kind: "integer", step: "1", min: 1, max: 50 },
+      { key: "raynerRsiPullbackEntryWindowMinutes", label: "Entry window minutes", description: "Only enter during this many minutes after the US market open.", kind: "integer", step: "1", min: 1, max: 390 },
+      { key: "raynerRsiPullbackAllowOvernight", label: "Allow overnight holds", description: "Skip normal end-of-day flattening for Rayner RSI swing trades.", kind: "boolean" },
+      { key: "raynerRsiPullbackHardStopPct", label: "Hard stop %", description: "Emergency strategy stop used in addition to RSI and max-hold exits.", kind: "number", step: "0.01", min: 0.01, max: 0.8 },
     ],
   },
   {
@@ -1196,6 +1224,69 @@ function getSignalFlowState(health: SignalHealthResponse | undefined): {
     label: "SIGNAL FLOW NORMAL",
     className: "border-green-500/30 bg-green-500/10 text-green-500",
   };
+}
+
+const SIGNAL_STATUS_SORT_PRIORITY: Record<DashboardSignalRow["status"], number> = {
+  executed: 0,
+  candidate: 1,
+  execution_blocked: 2,
+  filtered: 3,
+};
+
+function resolveSignalAssetType(signal: DashboardSignalRow): "stock" | "crypto" | "ca_stock" {
+  if (signal.assetType === "stock" || signal.assetType === "crypto" || signal.assetType === "ca_stock") {
+    return signal.assetType;
+  }
+  return signal.symbol.includes("/") ? "crypto" : "stock";
+}
+
+function getSignalAssetSortPriority(assetType: string | null | undefined): number {
+  if (assetType === "stock" || assetType === "ca_stock") return 0;
+  if (assetType === "crypto") return 1;
+  return 2;
+}
+
+function getSignalAssetBadgeClass(assetType: "stock" | "crypto" | "ca_stock"): string {
+  if (assetType === "crypto") {
+    return "border-violet-500/30 bg-violet-500/10 text-violet-500";
+  }
+  if (assetType === "ca_stock") {
+    return "border-sky-500/30 bg-sky-500/10 text-sky-500";
+  }
+  return "border-emerald-500/30 bg-emerald-500/10 text-emerald-500";
+}
+
+function getSignalAssetLabel(assetType: "stock" | "crypto" | "ca_stock"): string {
+  if (assetType === "crypto") return "CRYPTO";
+  if (assetType === "ca_stock") return "CA STOCK";
+  return "STOCK";
+}
+
+function getSignalTimestampSecondBucket(timestamp: string): string {
+  return timestamp.slice(0, 19);
+}
+
+function sortSignalsForDisplay(left: DashboardSignalRow, right: DashboardSignalRow): number {
+  const leftBucket = getSignalTimestampSecondBucket(left.timestamp);
+  const rightBucket = getSignalTimestampSecondBucket(right.timestamp);
+  if (leftBucket !== rightBucket) {
+    return rightBucket.localeCompare(leftBucket);
+  }
+
+  const statusDelta =
+    (SIGNAL_STATUS_SORT_PRIORITY[left.status] ?? 99) -
+    (SIGNAL_STATUS_SORT_PRIORITY[right.status] ?? 99);
+  if (statusDelta !== 0) return statusDelta;
+
+  const assetDelta =
+    getSignalAssetSortPriority(left.assetType) -
+    getSignalAssetSortPriority(right.assetType);
+  if (assetDelta !== 0) return assetDelta;
+
+  const exactTimeDelta = new Date(right.timestamp).getTime() - new Date(left.timestamp).getTime();
+  if (exactTimeDelta !== 0) return exactTimeDelta;
+
+  return right.id - left.id;
 }
 
 function getSignalLabelRateClass(clearLabelRate: number): string {
@@ -2034,11 +2125,21 @@ export default function Dashboard() {
   };
   const signalDisplayLimit =
     signalStatusFilter === "candidate" || signalStatusFilter === "execution_blocked" ? 2000 : 200;
-  const recentSignals = (
+  const recentSignals = [...(
     signalStatusFilter === "all"
       ? signals
       : signals.filter((sig) => sig.status === signalStatusFilter)
-  ).slice(0, signalDisplayLimit);
+  )]
+    .sort(sortSignalsForDisplay)
+    .slice(0, signalDisplayLimit);
+  const recentSignalAssetCounts = recentSignals.reduce(
+    (counts, signal) => {
+      const assetType = resolveSignalAssetType(signal);
+      counts[assetType] += 1;
+      return counts;
+    },
+    { stock: 0, crypto: 0, ca_stock: 0 },
+  );
   const runtimeBypassActive =
     shadowSummary.liveModel === "logistic-v1" &&
     marketRegime?.regime === "uncertain";
@@ -3911,6 +4012,12 @@ export default function Dashboard() {
                     <span className="text-[10px] text-muted-foreground">
                       Showing {recentSignals.length} of {signalStatusCounts[signalStatusFilter]} rows
                     </span>
+                    <span className="text-[10px] text-muted-foreground">
+                      Stock {recentSignalAssetCounts.stock}
+                      {recentSignalAssetCounts.ca_stock > 0 ? ` + CA ${recentSignalAssetCounts.ca_stock}` : ""}
+                      {" · "}
+                      Crypto {recentSignalAssetCounts.crypto}
+                    </span>
                   </div>
                 </div>
                 {recentSignals.length === 0 ? (
@@ -3946,7 +4053,15 @@ export default function Dashboard() {
                             <td className="p-3 text-muted-foreground tabular-nums whitespace-nowrap">{formatTime(sig.timestamp)}</td>
                             <td className="p-3">
                               <div className="space-y-1">
-                                <p className="font-medium">{sig.symbol}</p>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="font-medium">{sig.symbol}</p>
+                                  <Badge
+                                    variant="outline"
+                                    className={`text-[10px] ${getSignalAssetBadgeClass(resolveSignalAssetType(sig))}`}
+                                  >
+                                    {getSignalAssetLabel(resolveSignalAssetType(sig))}
+                                  </Badge>
+                                </div>
                                 <Badge
                                   variant="outline"
                                   className={`text-[10px] ${getRelativeStrengthBadgeClass(sig.relativeStrengthTier)}`}
@@ -4568,7 +4683,13 @@ export default function Dashboard() {
                                       type="text"
                                       value={String(tuningForm[field.key])}
                                       onChange={(e) => setTuningField(field.key, e.target.value)}
-                                      placeholder={field.key === "tradeWatchlistStocks" ? "AAPL,MSFT,NVDA,SPY" : "BTC/USD,ETH/USD,SOL/USD"}
+                                      placeholder={
+                                        field.key === "tradeWatchlistStocks"
+                                          ? "AAPL,MSFT,NVDA,SPY"
+                                          : field.key === "raynerRsiPullbackSymbols"
+                                            ? "SPY,QQQ,IWM,DIA,XLK"
+                                            : "BTC/USD,ETH/USD,SOL/USD"
+                                      }
                                     />
                                     <p className="text-[11px] text-muted-foreground">{field.description}</p>
                                     <p className="text-[10px] text-muted-foreground">

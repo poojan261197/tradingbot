@@ -22,5 +22,10 @@ CLAUDE*.md
 
 # Local Codex/external workspaces and restart logs
 .codex-origin-main/
+.codex-sync-backup/
+.agents/
 .external/
 restart-watch.log
+restart-watch-*.log
+backtest-dev-server.*.log
+.tmp-*

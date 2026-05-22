@@ -1,5 +1,213 @@
 # TradeBot AI - Claude Development Notes
 
+## Active Work Log - Research Suite, Signal Shadow Learning, and Live Runtime Notes (May 22, 2026)
+
+### Current Runtime
+- Live runtime path is `C:\tradebot\trading-bot`; do not assume the OneDrive workspace is production.
+- App was restarted after the options-shadow-learning fix using the existing `npm.cmd start` production method.
+- Latest confirmed listener after restart:
+  - app: `http://127.0.0.1:5000`
+  - main Node PID: `21356`
+  - engine worker PID: `23712`
+  - restart marker: `.tmp-last-restart.txt`
+- Startup safe mode completed and logs reported `New entries now permitted`.
+- Reconciliation completed with broker positions reconciled; BTCUSD dust residual is intentionally ignored by dust guard.
+- No manual broker orders were placed during the restart.
+
+### Research Suite Status
+- The project now has a full research-to-paper evidence chain:
+  - research data ingestion and quality gates
+  - backtest/walk-forward to tournament conversion
+  - macro/event-aware tournament slicing
+  - strategy/config sweeps with async jobs, cancellation, and stale-job recovery
+  - paper-only activation gates
+  - paper drift validation
+  - broker/order telemetry and paper-calibrated execution cost profiles
+  - portfolio allocation research
+  - live-readiness governance reports that say `READY FOR HUMAN REVIEW`, never live-enable automatically
+  - daily research report, evidence export/diff, candidate leaderboard, cleanup/archive tooling
+- The research suite is intentionally paper/research-only and must not enable real-money trading.
+- The Backtest/Research UI exposes these panels through the research/backtest area; no "Go Live" action should be added.
+
+### Signal Shadow Learning
+- Blocked and filtered signals are still stored and resolved as shadow outcomes.
+- The signal shadow scheduler is armed by default every 30 minutes.
+- Default shadow statuses now include `execution_blocked,candidate,executed,filtered`.
+- Disabled options signals remain blocked by `OPTIONS_MASTER_ENABLE`, but they now still contribute to research learning:
+  - calls / sell-puts are treated as bullish underlying research labels
+  - puts / sell-calls are treated as bearish underlying research labels
+  - this affects shadow reports and learning only; it does not enable options execution
+- One-time options shadow backfill was run after the fix and confirmed options rows are resolving with the new path.
+
+### Verification
+- Latest source verification after options-shadow fix:
+  - `npm.cmd run check` passed
+  - `npm.cmd test` passed: `34 files / 165 tests`
+
+### Operational Notes
+- Current strict paper activation gates may block many live signals from becoming trades; that is expected.
+- Signal learning should be checked with:
+  - `npm.cmd run research:signal-shadow -- --limit 5000`
+  - options-only: `npm.cmd run research:signal-shadow -- --statuses filtered --strategies options --limit 50000`
+- Before any future restart, prefer `npm.cmd run ops:pre-restart-check`; warnings about BTCUSD dust are expected if the residual remains below the dust threshold.
+
+## Active Work Log - Learning, Portfolio, and Monitoring Modules (May 10, 2026)
+
+### What Changed
+- Added comprehensive learning, portfolio management, and monitoring modules:
+  - `server/learning/online-learning.ts` - Incremental model updates with new trade outcomes
+  - `server/learning/model-selector.ts` - Model selection based on regime/volatility/trend
+  - `server/ml/stacking-learner.ts` - Meta-learning for model combination (stacking)
+  - `server/ml/model-selector.ts` - Model performance tracking and selection
+  - `server/portfolio/strategy-allocator.ts` - Regime-based strategy allocation
+  - `server/portfolio/risk-parity.ts` - Risk parity allocation across strategies
+  - `server/portfolio/kelly-sizer.ts` - Regime-adjusted position sizing
+  - `server/portfolio/diversification.ts` - Sector and theme exposure management
+  - `server/monitoring/strategy-health.ts` - Real-time strategy health tracking
+  - `client/src/pages/explainability.tsx` - Explainability dashboard UI
+- Added new SQLite tables:
+  - `strategy_allocation_history` - Track strategy allocation changes
+  - `ensemble_predictions` - Track ensemble model predictions
+  - `strategy_health_metrics` - Track strategy health over time
+  - `portfolio_optimization_history` - Track portfolio optimization decisions
+  - `trade_rationale` - Track trade decision rationales
+  - `regime_transition_events` - Track regime transitions
+  - `model_performance_history` - Track model performance with volatility/trend fields
+- Added new API routes:
+  - `GET /api/explainability/dashboard` - Explainability dashboard data
+  - `GET /api/portfolio/strategy-allocation` - Get strategy allocation
+  - `POST /api/portfolio/strategy-allocation` - Update strategy allocation
+  - `GET /api/portfolio/risk-parity` - Get risk parity allocation
+  - `GET /api/portfolio/kelly-sizing` - Get Kelly sizing
+  - `GET /api/portfolio/diversification` - Get diversification status
+  - `GET /api/monitoring/strategy-health` - Get strategy health
+  - `GET /api/monitoring/portfolio-health` - Get overall portfolio health
+- Added new backtest scripts:
+  - `server/scripts/backtest-dmc-levels.ts` - Backtest DMC levels
+  - `server/scripts/backtest-rayner-rsi-pullback.ts` - Backtest Rayner RSI pullback
+  - `server/scripts/backtest-rayner-rsi-universe.ts` - Backtest Rayner RSI universe
+
+### Build Fixes Applied
+- Fixed JSX syntax error in `explainability.tsx` (missing `</PieChart>` closing tag)
+- Fixed missing closing parenthesis in `stacking-learner.ts` Sharpe ratio calculation
+- Fixed import path for `model-selector` in `online-learning.ts`
+- Fixed `getBaseModelPredictions` import - now exported from `stacking-learner.ts`
+- Fixed `totalTrades` type mismatch in `strategy-health.ts` (was treated as both number and array)
+- Fixed `determineStatus` call with wrong argument count
+- Fixed `MarketRegime` type reference - changed to `MarketRegimeSnapshot`
+- Added `volatility` and `trend` fields to `model_performance_history` schema
+- Fixed `ExplainabilityPage` import - now uses named export `ExplainabilityDashboard`
+- Added `/explainability` route in `App.tsx`
+- Fixed query key in `explainability.tsx` to use proper API path
+- Added `Tabs` root component with `onValueChange` for tab navigation
+- Fixed `rayner_rsi_pullback` strategy inclusion in allocator, risk parity, and health monitoring
+- Fixed Map iteration issues with `Array.from()` for ES5 compatibility
+- Fixed `currentPrice` property access - trades don't have this field, use `entryPrice`
+- Fixed `marketRegime` property access - changed to `primaryMarketRegime` in `EngineRuntimeSnapshot`
+- Fixed `kellySizing` import - changed to `calculateKellySizing`
+- Fixed `getStrategyPerformanceMetrics` call - method doesn't exist, use local calculation
+- Fixed `saveRiskParityAllocation` to not mutate history on GET endpoint
+
+### Runtime Fixes Applied (May 10-11, 2026)
+- Fixed `DbStorage.saveModelPerformanceHistory` to persist `volatility` and `trend` fields
+- Ran `npm run db:push` to add `volatility` and `trend` columns to `model_performance_history` table
+- Created migration `migrations/0005_add_model_performance_regime_fields.sql` for fresh deploys
+- Fixed risk parity allocation to use normalized decimal returns (0-1 range) with outlier capping
+- Fixed risk parity rationale to display total risk as percentage (multiply by 100 only once)
+- Fixed risk parity no-data fallback to use 0.1 volatility instead of 1.0
+- Fixed risk parity to penalize strategies without data by increasing their volatility by 1.5x
+- Fixed strategy health volatility to use position-value-normalized returns with outlier capping
+- Fixed strategy health avgReturn to use normalized returns instead of raw dollar PnL
+- Fixed strategy health scoring/status/degradation to use cappedVolatility instead of raw volatility
+- Fixed profit factor calculation in `strategy-health.ts` to use separate win/loss sums
+- Fixed profit factor calculation in `strategy-allocator.ts` to use separate win/loss sums
+- Fixed strategy allocator to penalize strategies without data (0.5x adjustment instead of 1.0x)
+- Added `rayner_rsi_pullback` to `updateStrategyHealthMetrics` strategy list
+- Updated migration to be honest about non-idempotency (SQLite doesn't support `IF NOT EXISTS` for `ALTER TABLE`)
+
+### Verification
+- `npm run check` passed
+- `npm run build` passed
+- `model_performance_history` table now has `volatility` and `trend` columns
+- Risk parity allocation now uses capped decimal returns (0-1 range) to prevent extreme volatility
+- Risk parity no-data fallback now uses 0.1 volatility instead of 1.0 (preventing 100% total risk)
+- Strategy health volatility now uses normalized returns with outlier capping at 1.0
+- Strategy health scoring now uses cappedVolatility consistently
+- Profit factor calculations now use correct win/loss averages
+
+### Known Limitations
+- The explainability/learning pipeline is still mostly not integrated - many new writers are not called by the engine
+- `/api/strategy/health` returns empty array (no strategies have enough data yet)
+- `/api/explainability/dashboard` is still empty (no data being written)
+- Engine is stopped and reconciliation is diverged in safe local run
+- Risk parity total risk is still higher than ideal (61.84% on current DB) but much better than 804%
+- Volatility calculations now use decimal (0-1) units throughout for consistency
+
+## Active Work Log - Live Signal Flow and Backtest Automation Fixes
+
+2026-05-06:
+- Important live-ops constraint: market was open and `C:\tradebot\trading-bot` was actively trading during this pass. Do not restart, deploy, or edit live runtime code during market hours unless the user explicitly asks; documentation-only updates are safe.
+- Live signal-flow incident:
+  - production signals had stopped advancing after the morning updates
+  - the live process was running from `C:\tradebot\trading-bot`, not the OneDrive workspace copy
+  - the blocker was tiny leftover crypto positions/trades stored as no-slash symbols such as `BCHUSD`, `BTCUSD`, `LTCUSD`, and `ETHUSD`
+  - older cleanup logic used `symbol.includes("/")` to decide whether something was crypto, so no-slash crypto rows were treated like stock/equity rows during end-of-day and sync cleanup
+  - Alpaca rejected those cleanup orders with crypto order errors, which left the engine stuck around cleanup/reconciliation instead of continuing normal signal flow
+- Live repair applied in production:
+  - classify crypto positions/trades by tracked trade type and broker `asset_class`, not only by slash-form symbols
+  - detect dust-sized broker crypto residuals and reconcile/skip them instead of repeatedly submitting invalid close orders
+  - make end-of-day flatten and stale-position sync use the crypto classification helper
+  - add a trading tick non-overlap guard so a slow tick cannot stack more live ticks on top of itself
+  - add `ENGINE_TICK_INTERVAL_MS` as the configurable engine interval, defaulting to `30000`
+  - load the latest signal-opportunity model once per tick instead of once per symbol
+- Verification after the production worker restart:
+  - live worker restarted cleanly as PID `14316`
+  - fresh signals resumed, advancing to `2026-05-06T13:50:36Z`
+  - same-day signal count reached `2889`
+  - new live stock trades were opened for `BAC`, `BMO`, and `CP`
+  - `npm.cmd run check` passed in both the workspace and `C:\tradebot\trading-bot`
+- Backtest and research automation updates currently in the workspace:
+  - auto-pipeline can prefetch NIM features, run backtest, run walk-forward, generate training rows, retrain models, and conditionally promote/update shadow model state
+  - nightly backtest scheduler is wired through `server/engine-worker.ts` and gated by `BACKTEST_NIGHTLY_HOUR`
+  - backtest config supports ATR dynamic exits, data-collection mode, and optional mean-reversion-only-ranging gating
+  - backtest summaries now include by-symbol, by-exit-reason, and by-entry-hour breakdowns
+  - live-readiness now reports how long it has been since the last profitable walk-forward
+  - Backtest UI exposes ATR/data-collection controls, richer diagnostics, LightGBM evaluation, NIM prefetch status, retrain status, and shadow-promotion status
+  - NIM frozen replay now checks exact historical rows first, then pre-seeded per-symbol NIM features, then dataset means
+  - model training now deduplicates training trades by strategy and entry-minute key before preparing samples
+- Operational note:
+  - if signals stall again, first check live DB latest signal timestamp, open trades, broker dust positions, and the current process path
+  - avoid assuming the OneDrive workspace is the live runtime; verify whether production is running from `C:\tradebot\trading-bot`
+  - during market hours, prefer observation and documentation unless the user explicitly approves intervention
+
+## Active Work Log - NIM Feature Quality Pass
+
+2026-04-29:
+- NIM model IDs were corrected to working NVIDIA-hosted chat model IDs.
+- Added NIM feature generation for sentiment, macro stance, and signal quality with graceful defaults.
+- Added diagnostics for live `nim_signal_quality`, including raw response and invalid context warnings.
+- Made macro stance time-aware by including as-of date, VIX, SPY 5d change, and Fed stance context.
+- Reduced macro cache TTL to 15 minutes and added historical fallback variation for backtest generation.
+- Added min-max normalization for NIM feature columns during logistic training and matching inference scaling.
+- Current validation flow: run TypeScript check, restart API, smoke-test `/api/admin/nim/test`, generate run 37 walk-forward training rows, retrain logistic-v2, report AUC.
+- Smoke test: `POST /api/admin/nim/test` for AAPL returned `nim_available=true` with sentiment `0.15`, macro `0.2`, and model-produced neutral signal quality `0.5`.
+- Expanded run 37 training generation inserted 286/286 rows with NIM available; after percent-proxy adjustment, macro stance varied from `0.08` to `0.72` across 44 rounded values.
+- Retrained `logistic-v2` on run 37 plus live examples: sample size `376`, train `300`, holdout `76`, holdout AUC `0.5574`, Brier `0.2656`, deployment-ready `true`.
+- Latest model artifact persisted NIM min-max scaler metadata for `nim_sentiment_score`, `nim_macro_stance`, and `nim_signal_quality`; predictor applies the same scaler before z-score normalization.
+- Runtime shadow validation configured: `live_model=heuristic-v1`, `shadow_model=logistic-v2`, shadow mode enabled, and `/api/admin/ml/runtime-config` returns the fresh AUC `0.5574` artifact.
+- Added `/api/admin/ml/runtime-config` and patched walk-forward so `useLatestModel=true` tests folds with the latest persisted model instead of only fold-local models/heuristic fallback.
+- Run 46 was a pre-patch baseline sanity check and matched the old heuristic profile: 37 trades, 56.76% win rate, 5/9 positive folds, profit factor 1.3163, max drawdown 0.69%.
+- Run 47 was the true persisted `logistic-v2` walk-forward. It completed but took 0 test trades across 9 folds because latest-model probabilities on baseline out-of-sample trades were only `0.3769..0.4938` versus artifact threshold `0.7096`; promotion gate is not met.
+- Added frozen NIM replay support: when `replayDate` is supplied, `generateNimFeatures()` reads symbol/date NIM values from `backtest_training_examples`; if no exact row exists it returns dataset means instead of calling live NIM.
+- Added holdout-only Youden J threshold calibration with a `0.45` floor and `0.60` cap when raw threshold exceeds `0.65`; metadata stores raw/capped thresholds and warnings.
+- Run 48 used frozen replay NIM and the mixed deployment-ready model threshold `0.60`, but still took 0 trades. Frozen NIM ranges matched stored data, so live-news mismatch is fixed.
+- Run 49 used a run-37-only retrain with threshold `0.45`, but that model holdout AUC dropped to `0.5036` and still took 0 trades; baseline trade scores were only `0.3646..0.4306`.
+- Diagnostic non-ready model artifacts were removed after testing; active shadow/latest `logistic-v2` is restored to the deployment-ready AUC `0.5574` artifact trained at `2026-04-30T00:42:07.863Z`.
+- Added Platt scaling metadata to `logistic-v2` artifacts and predictor application before gating. Latest Platt-enabled retrain on live+run37 examples kept holdout AUC `0.5574`, improved Brier to `0.2436`, and stored scaler `{ slope: 0.234103, intercept: 0.228512 }`.
+- Added `ml_runtime_config.gate_mode` with default `rank`, route visibility via `/api/admin/ml/runtime-config`, and rank-mode walk-forward evaluation using fold-local rolling 7-day score windows at the 70th percentile.
+- Run 50 used the Platt-enabled latest `logistic-v2` with rank gate. It recovered 45 trades, but failed promotion metrics: win rate `48.89%`, positive folds `4/9`, profit factor `0.9204`, total PnL `-333.55`, max drawdown `1.39%`.
+- Run 50 Platt-selected trade scores remained compressed (`0.5346..0.5460`), so Platt improved calibration/Brier but did not meaningfully widen the run-37 replay score distribution.
+
 ## Overview
 TradeBot AI is an authenticated paper-trading workspace built with React, Express, SQLite, and TypeScript. It supports stocks, crypto, and options-aware workflows on Alpaca, with per-user sessions, per-user broker credentials, per-user tuning, risk controls, analytics, and a multi-user live runtime designed for a small controlled deployment.
 
@@ -62,12 +270,14 @@ server/
   tuning-config.ts         Per-user tuning schema/defaults/validation
   default-watchlists.ts    Shared default stock/crypto universes
   canada/                  TSX/TSXV daily data, Canadian signals, CAD paper ledger
+  backtest/                Historical replay, walk-forward, automation runner
   ml/model-training.ts     ML training and feature backfill
 client/src/
   App.tsx                  Auth gate + route shell
   pages/login.tsx          Login screen
   pages/dashboard.tsx      Main operator dashboard + Admin tuning UI
   pages/analytics.tsx      Performance analytics workspace
+  pages/backtest.tsx       Historical replay, walk-forward, live-readiness UI
   lib/auth.tsx             Frontend auth bootstrap/context
 shared/
   schema.ts                Drizzle schema and shared types
@@ -221,41 +431,6 @@ Notes:
 - no row fetching; this is built from aggregate count queries for performance
 - Dashboard Signals tab now shows a live Signal Health widget polling every 15 seconds
 - widget shows signals/min, filter rate, top blockers, last signal timestamp, and flow state
-
-## Local Deployment Notes (April 23, 2026)
-
-### Current Laptop Deployment
-- the copied working deployment now lives at `C:\tradebot\trading-bot`
-- the copied SQLite database, WAL, and SHM files were preserved in `data/`
-- local startup helper:
-  - `powershell -NoProfile -ExecutionPolicy Bypass -File C:\tradebot\trading-bot\start-local.ps1`
-
-### Cookie / Access Mode Rules
-- `server/auth/auth.ts` now respects `SESSION_COOKIE_SECURE`
-- use `SESSION_COOKIE_SECURE=false` for plain HTTP local access such as same-Wi-Fi LAN testing
-- use `SESSION_COOKIE_SECURE=true` only when the app is actually behind HTTPS
-- current active local mode is LAN mode:
-  - `HOST=0.0.0.0`
-  - `PORT=5000`
-  - `SESSION_COOKIE_SECURE=false`
-- Tailscale Serve was tested as a private access path, but is currently disabled; do not assume the tailnet URL is active unless `tailscale serve status` confirms it
-
-### Frontend Delivery Tweaks
-- `server/static.ts` now enables `compression()` and serves built assets with a short cache window
-- `client/index.html` no longer pulls the oversized Google Fonts bundle for the local build
-- `client/src/index.css` now uses system font stacks so first-load performance on phones/LAN devices is less fragile
-
-### Node / Native Module Notes
-- after upgrading Node on Windows, `better-sqlite3` may fail with a `NODE_MODULE_VERSION` mismatch
-- if that happens, run:
-  - `npm install`
-  - `npm rebuild better-sqlite3`
-
-### Runtime Notes From April 23
-- repeated `alpaca-ws` connection-limit warnings were observed, with fallback to REST
-- repeated `TV INDICATORS` refresh failures (`fetch failed`) were observed
-- heap-usage warnings climbed through the afternoon and reached ~`855MB`
-- despite that noise, the log showed no HTTP 500 responses for the app routes on that day
 
 ### Signal Label Quality
 - `GET /api/ml/signal-label-stats` surfaces clear vs neutral label distribution
@@ -870,6 +1045,191 @@ REPO_URL=https://github.com/dholamanthan/trading-bot.git BRANCH=main bash /tmp/t
 - `npm run build` passed
 - no schema change; `npm run db:push` is not required for this pass
 
+## Backtesting Automation Pass (April 25, 2026)
+
+### What Changed
+- added a Backtest page at `#/backtest` with configurable historical replay,
+  walk-forward validation, training-example generation, live-readiness gates, and
+  automatic pipeline status
+- added server backtest modules under `server/backtest/`:
+  - `historical-fetcher.ts`
+  - `signal-replayer.ts`
+  - `walk-forward.ts`
+  - `training-generator.ts`
+  - `readiness-evaluator.ts`
+  - `run-manager.ts`
+  - `auto-runner.ts`
+- added SQLite tables:
+  - `historical_bar_cache`
+  - `backtest_runs`
+  - `backtest_training_examples`
+- added authenticated API routes:
+  - `POST /api/backtest/run`
+  - `GET /api/backtest/status`
+  - `GET /api/backtest/results`
+  - `POST /api/backtest/walk-forward`
+  - `GET /api/backtest/walk-forward/results`
+  - `POST /api/backtest/generate-training-data`
+  - `GET /api/backtest/history`
+  - `GET /api/backtest/readiness`
+  - `GET /api/backtest/auto/status`
+  - `POST /api/backtest/auto/start`
+- added `npm run dev:backtest` for the LAN backtest workspace:
+  - binds `HOST=0.0.0.0`
+  - uses `PORT=5001`
+  - skips live engine boot with `TRADEBOT_SKIP_ENGINE_BOOT=1`
+  - sets `VITE_DEFAULT_ROUTE=/backtest`
+  - starts the automatic backtest pipeline when market is closed
+- `server/index.ts` logs LAN URLs when bound to `0.0.0.0`
+- `client/src/main.tsx` supports `VITE_DEFAULT_ROUTE`
+- `README.md` documents the backtest dev command
+
+### LAN Debug Note
+- the original `5001` issue was not a frontend redirect bug
+- port `5001` was owned by a Node process launched from `Desktop/tradebot-india`
+- stopping that process and starting this repo with `npm run dev:backtest` fixed LAN access
+- active LAN URL during the pass was `http://10.0.0.177:5001/#/backtest`
+
+### Replayer Performance Notes
+- initial 32-symbol replay exposed a CPU hot path: the replayer repeatedly filtered full
+  intraday bar arrays for every bar
+- `signal-replayer.ts` now pre-indexes replay context by day and timestamp
+- the replayer yields to the event loop during heavy replay so the LAN UI stays reachable
+- interrupted queued/running backtest rows are marked failed on the next automation startup
+  instead of remaining stuck as running after a server restart
+
+### April 25 Results
+- automatic backtest run `#7` completed for 32 symbols from `2025-10-26` to `2026-04-24`
+- run `#7` generated `16,260` simulated trades
+- run `#7` summary:
+  - win rate: `45.12%`
+  - net P&L: `-$414.73`
+  - profit factor: `0.8417`
+  - expectancy: about `-$0.0255` per trade
+- training generation from run `#7` inserted `377` examples
+- walk-forward run `#8` completed:
+  - positive folds: `0/7`
+  - average test expectancy: `-$0.0308`
+  - worst fold P&L: `-$35.83`
+  - best fold P&L: `-$1.28`
+- a later manual/API-triggered auto run `#9` was started from the Backtest page after
+  run `#8` completed; this was not an automation loop
+
+### Current Interpretation
+- the current strategy bundle is not ready for live-size promotion
+- the broad replay and walk-forward both show negative expectancy
+- sentiment and regime slices are useful diagnostics, but no fold was positive enough
+  to justify loosening live gates
+- next work should focus on reducing trade count and improving selectivity, not increasing
+  frequency
+
+### Recommended Next Steps
+1. Inspect run `#7` by strategy, regime, and month to identify which combinations should be disabled or penalized.
+2. Re-run backtests with stricter entry thresholds and higher cost assumptions:
+   - higher `slippagePct`
+   - higher `minBarDollarVolume`
+   - stricter ML probability threshold
+   - narrower strategy list, especially excluding weak slices
+3. Use walk-forward run `#8` as the baseline. A candidate config should show multiple positive folds before any live gate is relaxed.
+4. Keep live engine boot skipped in `dev:backtest`; use it for historical work only.
+5. Do not mix synthetic backtest P&L into live Alpaca account or circuit-breaker math.
+
+### Selective Optimization Pass (April 25, 2026)
+- added first-class replay filters:
+  - `mlThreshold`
+  - `strategyMlThresholds`
+  - `minSignalStrength`
+  - `excludeHighVolatilityRegimes`
+  - `excludeBearishRegimes`
+  - `allowedRegimeTypes`
+  - `allowedRegimeTrends`
+  - `allowedRegimeVolatilities`
+- the Backtest page now exposes global ML threshold, minimum signal strength,
+  high-volatility skip, bearish skip, and a bullish/normal regime toggle
+- auto backtest defaults now use the selective profile:
+  - strategies: `momentum`, `mean_reversion`
+  - `mlThreshold`: `0.75`
+  - `strategyMlThresholds`: `momentum:0.75,mean_reversion:0.75`
+  - `minSignalStrength`: `0.50`
+  - allowed trends: `bullish`
+  - allowed volatilities: `normal`
+  - high-volatility and bearish regimes excluded
+- auto runner now reuses a completed identical backtest/walk-forward run on restart
+  unless `BACKTEST_AUTO_REUSE_COMPLETED=0` or a forced run is requested
+- fixed an env parsing bug where missing numeric env vars became `0` because
+  `Number("") === 0`; missing values now correctly fall back to defaults
+
+### Selective Run Results
+- run `#12` proved the first stricter profile was still too loose:
+  - `313` trades
+  - net P&L `-$12,347.14`
+  - profit factor `0.5837`
+- run `#14` is the current best in-sample candidate:
+  - `60` trades
+  - win rate `45.00%`
+  - net P&L `+$1,184.38`
+  - expectancy `+$19.74`
+  - profit factor `1.2562`
+  - max drawdown `1.61%`
+  - momentum slice: `18` trades, `+$2,292.85`, profit factor `4.3192`
+  - mean-reversion slice: `42` trades, `-$1,108.47`, profit factor `0.7181`
+- run `#16` showed that switching naively to momentum-only is not safer:
+  - `55` trades
+  - net P&L `-$426.08`
+  - profit factor `0.9042`
+  - likely because removing mean-reversion freed position slots and admitted extra
+    weak momentum trades
+- walk-forward run `#18` completed for the run `#14` config:
+  - aggregate out-of-sample trades: `31`
+  - aggregate net P&L: `+$441.22`
+  - aggregate profit factor: `1.4749`
+  - aggregate expectancy: `+$14.23`
+  - max drawdown: `0.38%`
+  - positive folds: `2/7`
+  - folds `1` through `5` produced zero out-of-sample trades; folds `6` and `7`
+    produced all out-of-sample trades
+
+### Updated Interpretation
+- the selective profile is a real improvement over the broad baseline, but it is
+  not ready for live gate relaxation because only `2/7` walk-forward folds traded
+  profitably and the sample size is still small
+- keep the profile as a research candidate, not a live-trading promotion
+- next work should improve walk-forward visibility, expand history/symbol coverage,
+  and tune the mean-reversion/ranging filters instead of adding raw trade frequency
+
+### Broad Data Pass (April 25, 2026)
+- default auto backtest coverage was expanded from `32` symbols / `180` calendar
+  days to `80` symbols / `365` calendar days
+- default walk-forward windows were expanded from `60/20/20` to `120/30/30`
+  train/test/step days for more realistic fold samples
+- walk-forward progress now maps inner train/test replay progress into the parent
+  run, so the UI should show fold counts and real progress instead of staying near
+  `5%` for long folds
+- this is still research-only; larger coverage should be used to test whether the
+  selective profile generalizes before live gates are relaxed
+
+### Broad Run Results
+- broad backtest run `#19` completed for `80` symbols from `2025-04-24` to
+  `2026-04-24`
+- run `#19` summary:
+  - `520` trades
+  - win rate `34.23%`
+  - net P&L `-$20,130.92`
+  - expectancy `-$38.71`
+  - profit factor `0.5622`
+  - max drawdown `20.70%`
+- interpretation:
+  - the 32-symbol/short-window positive result did not generalize
+  - the expanded universe dragged badly; the core 32-symbol subset was still
+    negative, but much less bad than the broader additions
+  - best in-sample symbols in run `#19` included `AMZN`, `NOW`, `JPM`, `META`,
+    `UNH`, `QQQ`, `ADBE`, `GOOGL`, and `CAT`
+  - do not promote this selective profile live without further pruning and
+    out-of-sample confirmation
+- walk-forward run `#20` was started with the new 80-symbol / 365-day /
+  `120/30/30` configuration and should be checked before choosing the next
+  candidate universe
+
 ## Testing Commands
 
 ```bash
@@ -877,6 +1237,8 @@ npm run check
 npm run build
 npm run db:push
 npm run dev
+npm run dev:backtest
+node -e "const Database=require('better-sqlite3'); const db=new Database('data/trading-agent.db',{readonly:true}); console.log(db.prepare('select id, kind, status, completed_at from backtest_runs order by id desc limit 5').all())"
 ```
 
 There is no dedicated automated test suite yet, so `check` and `build` are the main validation commands.
@@ -888,3 +1250,239 @@ There is no dedicated automated test suite yet, so `check` and `build` are the m
 4. Preserve Toronto-time semantics for day-based analytics and reporting.
 5. Keep trading-engine changes cautious around broker reconciliation and close lifecycle logic.
 6. Prefer additive runtime safeguards over silent behavior changes.
+
+## Backtest Reliability + Validation Follow-Up (April 28-29, 2026)
+
+### Reliability Fixes
+- SQLite backtest persistence was hitting `database is locked` during longer runs
+- `server/db-storage.ts` now:
+  - opens SQLite with a `busy_timeout`
+  - sets WAL busy timeout explicitly
+  - retries backtest-run writes, progress saves, training-example inserts, and WAL checkpoints on `SQLITE_BUSY`
+- interrupted queued/running backtest rows are now reconciled on boot instead of lingering as `running`
+  - `server/index.ts` calls boot-time backtest reconciliation
+  - `server/backtest/auto-runner.ts` exposes reconciliation helpers
+
+### Operator / UX Fixes
+- login no longer collapses every failure into `Invalid credentials`
+  - `client/src/pages/login.tsx` now surfaces the actual error message when available
+- backtest automation can now be canceled cleanly:
+  - `server/backtest/run-manager.ts` tracks cancellation state per active job
+  - `server/backtest/auto-runner.ts` exposes stop logic
+  - `POST /api/backtest/auto/stop` was added in `server/routes.ts`
+- manual backtest/walk-forward symbol cap increased from `50` to `100`
+
+### Walk-Forward ML Fix
+- old walk-forward run `#29` produced `0` out-of-sample trades because fold-specific
+  logistic models were still being judged against the broad replay threshold instead of
+  the threshold implied by the fold model itself
+- fixes:
+  - fold training now stores a learned `decisionThreshold`
+  - `server/ml/predictor.ts` reads `decisionThreshold` from model metadata
+  - `server/backtest/signal-replayer.ts` respects the model threshold when a fold model
+    is being used
+  - `server/backtest/walk-forward.ts` only applies a fold model to the test window when
+    that fold is both `trained` and `deploymentReady`; otherwise it falls back to the
+    heuristic model
+- result:
+  - walk-forward run `#30` completed with `675` out-of-sample trades, proving the
+    zero-trade bug was fixed
+
+### Crypto Reconciliation Fix
+- broker symbols like `ETHUSD` and `LTCUSD` were not reliably classified as crypto in
+  all runtime paths because some logic only looked for `/` in the symbol
+- `server/trading-engine.ts` now:
+  - classifies tracked crypto trades by trade type / broker asset class
+  - detects crypto dust positions
+  - reconciles dust-sized crypto trades closed instead of repeatedly trying to liquidate
+  - excludes crypto from the stock-only end-of-day flatten path
+- practical result:
+  - open dust rows were cleaned from the DB
+  - repeated invalid/pointless close attempts on microscopic broker residue stopped
+
+### Validation Results
+- run `#30`:
+  - full-universe walk-forward after the ML fix
+  - `675` trades
+  - net P&L `-$31,830.35`
+  - positive folds `1/9`
+- run `#31`:
+  - first tuned pass, momentum-only, 12-symbol curated universe
+  - `28` trades
+  - net P&L `-$1,240.68`
+  - max drawdown `2.26%`
+  - much safer, but folds were mostly under-trained because the universe was too narrow
+- run `#32`:
+  - second tuned pass, momentum-only, 22-symbol medium universe
+  - `181` trades
+  - net P&L `-$10,899.49`
+  - positive folds `2/9`
+  - fold models trained again, but the strategy still failed validation
+
+### Entry/Exit Observation From Run `#32`
+- the loss shape was dominated by stock trades that survived until `end_of_day`
+- late-day entries were a major drag:
+  - earlier entries were modestly positive
+  - entries from mid/late afternoon ET degraded sharply
+- most trades did not reach the old `3%` take-profit, which was too wide for this
+  intraday profile
+
+### Current Tuning Direction
+- a new backtest-only stock entry cutoff was added:
+  - `stockEntryCutoffHourEt`
+  - `stockEntryCutoffMinuteEt`
+- backtest automation now supports:
+  - `BACKTEST_AUTO_STOCK_ENTRY_CUTOFF_HOUR_ET`
+  - `BACKTEST_AUTO_STOCK_ENTRY_CUTOFF_MINUTE_ET`
+- current research preset in local `.env` is:
+  - 22-symbol medium universe
+  - `momentum` only
+  - `mlThreshold=0.80`
+  - `minSignalStrength=0.60`
+  - bullish + trending + normal-vol only
+  - `maxOpenTrades=3`
+  - stock cutoff `15:30 ET`
+  - stop loss `1.25%`
+  - take profit `1.0%`
+- walk-forward run `#33` was started on April 29, 2026 with that profile and should be
+  checked before making further strategy changes
+
+### Current Interpretation
+- infrastructure and validation plumbing are in much better shape than they were on
+  April 28
+- the remaining problem is strategy quality, not the backtest framework
+- future work should focus on:
+  1. whether the late-day cutoff improves walk-forward expectancy
+  2. whether tighter intraday exits reduce end-of-day bleed
+  3. only then, whether symbol pruning or regime filters need another pass
+
+### 2026-04-30 Logistic-v2 Sizer Pivot
+- implemented `ml_runtime_config.ml_role` with values `"gate"` and `"sizer"`:
+  - default is `"sizer"`
+  - current runtime config is `live_model=heuristic-v1`, `shadow_model=logistic-v2`,
+    `gate_mode=rank`, `ml_role=sizer`
+- `server/ml/predictor.ts` now emits `confidenceMultiplier`:
+  - `< 0.45 => 0.5x`
+  - `0.45..0.52 => 1.0x`
+  - `> 0.52 => 1.5x`
+- live path:
+  - heuristic still makes the live entry decision
+  - when `ml_role=sizer`, shadow logistic-v2 only adjusts position budget by the
+    bounded confidence multiplier after the normal heuristic gates pass
+- walk-forward/backtest path:
+  - first attempt run `#51` incorrectly disabled heuristic ML gating in sizer mode,
+    producing `71` trades, `48.89%` win rate, PF `0.7744`, net P&L `-$2,518.35`
+  - corrected implementation keeps heuristic-v1 threshold gating and applies
+    logistic-v2 only as a size multiplier
+- corrected walk-forward run `#52`:
+  - `37` trades, matching heuristic baseline run `#46`
+  - win rate `56.76%`
+  - net P&L `$1,172.16` versus baseline `$856.12`
+  - profit factor `1.2851` versus baseline `1.3163`
+  - max drawdown `1.04%` versus baseline `0.69%`
+  - positive folds `5/9`
+  - all accepted trades received `1.5x`; logistic Platt scores remained compressed
+    (`0.5301..0.5463`), so the sizer behaved like blanket leverage rather than
+    selective sizing
+- interpretation:
+  - sizer integration works mechanically and preserves heuristic trade count
+  - current logistic-v2 artifact is still not discriminative enough for selective
+    sizing because every accepted signal lands above the `0.52` multiplier cutoff
+  - profit factor target `> 1.35` was not met; the model increased absolute P&L but
+    also increased drawdown and slightly worsened PF
+
+### 2026-04-30 Heuristic-v1 Promotion
+- conclusion from runs `#46` and `#52`:
+  - heuristic-v1 remains the stronger live policy
+  - logistic-v2 is not discriminative enough at individual-signal level with the
+    current feature set
+- added persistent promotion audit support:
+  - new table `model_promotions`
+  - migration `migrations/0004_add_model_promotions.sql`
+  - `POST /api/admin/ml/promote` now accepts explicit `modelId`, optional
+    `walkForwardRunId`, and logs validation metrics
+- promoted `heuristic-v1` via the admin endpoint using walk-forward run `#46`:
+  - win rate `0.5676`
+  - profit factor `1.3163`
+  - max drawdown `0.0069`
+  - promotion timestamp `2026-04-30T04:38:35.996Z`
+- current runtime config:
+  - `live_model=heuristic-v1`
+  - `shadow_model=logistic-v2`
+  - `shadow_mode_enabled=true`
+  - `gate_mode=rank`
+  - `ml_role=gate`
+- server was restarted normally after promotion, with the trading engine active; startup
+  safe mode blocks new entries for the first 60 seconds
+- next ML direction should be a separate research spike for a tree-based model or
+  Python LightGBM sidecar; do not continue incremental logistic-v2 tuning unless new
+  feature evidence appears
+
+### 2026-04-30 LightGBM Sidecar Spike
+- created isolated research prototype under `server/ml/python-sidecar/`:
+  - local `.venv` with LightGBM, scikit-learn, pandas, FastAPI, uvicorn
+  - `evaluate_lightgbm.py` reads `backtest_training_examples`
+  - `app.py` exposes research-only `/health`, `/features`, and `/predict`
+  - no TypeScript predictor/live integration was added
+- evaluation uses the current logistic feature set plus NIM features:
+  - 41 numeric features
+  - chronological `60/20/20` split
+  - parameter selection on the middle validation slice only
+  - final number is untouched chronological test AUC
+- important data-quality finding:
+  - run 37 has 286 NIM-enriched rows, but only 92 unique trades after de-duping
+    symbol/strategy/side/entry/exit
+  - run 42 is essentially a subset of the same unique trade set
+  - all NIM-enriched unique data currently also resolves to the same 92 unique trades
+- results:
+  - `run37`: LightGBM test AUC `0.5795`; heuristic test AUC `0.6136`
+  - `run42`: LightGBM test AUC `0.3831`; heuristic test AUC `0.6364`
+  - `run37_42_unique`: LightGBM test AUC `0.5795`; heuristic test AUC `0.6136`
+  - `nim_all_unique`: LightGBM test AUC `0.5795`; heuristic test AUC `0.6136`
+- sidecar smoke test:
+  - `/health` loaded `artifacts/lightgbm_model.txt`
+  - `/predict` returned a valid probability for a stored feature vector
+- interpretation:
+  - LightGBM does not clear the `> 0.60` integration bar on the honest de-duplicated
+    data
+  - do not wire the sidecar into `predictor.ts` yet
+  - the next useful step is generating more unique NIM-enriched examples, not adding
+    more model complexity
+
+### 2026-04-30 Live Market Health Check
+- issue observed after market open:
+  - `/api/health` showed the market open, Alpaca connected, reconciliation clean,
+    no open bot trades, and `heuristic-v1` live
+  - runtime market data contained all 104 stock symbols plus 7 crypto symbols
+  - persisted signals for the Toronto day were crypto-only until the engine worker
+    was restarted
+- safe action taken:
+  - restarted the engine worker while there were no open bot trades
+  - worker restarted cleanly and stock signals resumed, beginning with AAPL at
+    `2026-04-30T14:01:33Z`
+- bottleneck found:
+  - live signal evaluation was still generating NIM features for every strategy
+    signal, even though `live_model=heuristic-v1`
+  - NIM macro calls were frequently aborting/rate-limited, which made the stock
+    basket crawl symbol-by-symbol
+- code change:
+  - live heuristic evaluation now skips live NIM feature calls by default
+  - NIM remains enabled for admin test routes, backtests, training data generation,
+    historical replay, and any future logistic live promotion
+  - set `NIM_LIVE_SIGNAL_FEATURES=true` only if a NIM-trained logistic model is
+    intentionally promoted live and live API latency is acceptable
+
+### 2026-05-01 Live Validation Report
+- added `GET /api/admin/live-validation/daily?day=YYYY-MM-DD`
+- report composes existing data only; no schema or execution changes:
+  - runtime config (`live_model`, `shadow_model`, `gate_mode`, `ml_role`)
+  - engine/market/reconciliation/circuit-breaker health
+  - daily P&L summary, win rate, profit factor, realized P&L, open trade count
+  - daily signal counts split by stock/crypto, status, and strategy
+  - shadow-model agreement/disagreement and pending-resolution counts
+  - explicit verdict with issues like `no_stock_signals`, non-clean reconciliation,
+    non-running engine, or drawdown watch
+- `npm.cmd run check -- --pretty false` passes
+- endpoint requires the main Express process to restart before it is available in the
+  running server; avoid restarting during an active market session solely for this
+  report while bot trades are open

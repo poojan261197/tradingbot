@@ -1,0 +1,6 @@
+.venv/
+artifacts/
+__pycache__/
+*.pyc
+*.log
+sample_predict.json

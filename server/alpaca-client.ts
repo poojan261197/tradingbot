@@ -4,6 +4,10 @@
 // ============================================================
 
 import { storage } from "./storage";
+import {
+  recordBrokerOrderTelemetry,
+  recordRejectedOrderTelemetry,
+} from "./research/order-telemetry";
 
 const BASE_URL = "https://paper-api.alpaca.markets/v2";
 /** Override with https://data.sandbox.alpaca.markets if Alpaca directs you to sandbox market data. */
@@ -228,10 +232,25 @@ async function alpacaFetch(url: string, options: RequestInit = {}, userId?: numb
 
   while (true) {
     const resolvedAuthHeaders = await authHeaders(userId);
-    const res = await fetch(url, {
-      ...options,
-      headers: { ...resolvedAuthHeaders, ...((options.headers as Record<string, string>) || {}) },
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        ...options,
+        headers: { ...resolvedAuthHeaders, ...((options.headers as Record<string, string>) || {}) },
+      });
+    } catch (error) {
+      const shouldRetry = attempt < ALPACA_RETRY_MAX_ATTEMPTS;
+      if (shouldRetry) {
+        const retryDelayMs = resolveRetryDelayMs(null, attempt);
+        console.warn(
+          `[alpaca] transport failure for ${url}. Retry ${attempt + 1}/${ALPACA_RETRY_MAX_ATTEMPTS} in ${retryDelayMs}ms: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        await sleep(retryDelayMs);
+        attempt += 1;
+        continue;
+      }
+      throw error;
+    }
 
     if (res.ok) {
       return res.json();
@@ -368,7 +387,16 @@ export interface AlpacaOrder {
   filled_avg_price: string | null;
   status: string;
   created_at: string;
+  submitted_at?: string | null;
+  accepted_at?: string | null;
   filled_at: string | null;
+  canceled_at?: string | null;
+  failed_at?: string | null;
+  expired_at?: string | null;
+  limit_price?: string | null;
+  notional?: string | null;
+  reject_reason?: string | null;
+  cancel_reason?: string | null;
   order_class: string;
   asset_class: string;
 }
@@ -502,6 +530,7 @@ export async function submitOrder(params: {
   stop_price?: number;
   position_intent?: "buy_to_open" | "buy_to_close" | "sell_to_open" | "sell_to_close";
 }, userId?: number): Promise<AlpacaOrder> {
+  const submittedAt = new Date().toISOString();
   const body: Record<string, string | number | boolean> = {
     symbol: params.symbol,
     qty: String(params.qty),
@@ -512,12 +541,37 @@ export async function submitOrder(params: {
   if (params.limit_price !== undefined) body.limit_price = String(params.limit_price);
   if (params.stop_price !== undefined) body.stop_price = String(params.stop_price);
   if (params.position_intent !== undefined) body.position_intent = params.position_intent;
-  const order = await alpacaFetch(`${BASE_URL}/orders`, {
-    method: "POST",
-    body: JSON.stringify(body),
-  }, userId);
-  clearUserRuntimeCaches(userId);
-  return order;
+  try {
+    const order = await alpacaFetch(`${BASE_URL}/orders`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }, userId);
+    clearUserRuntimeCaches(userId);
+    if (userId != null) {
+      void recordBrokerOrderTelemetry(storage, userId, order, {
+        requestedPrice: params.limit_price ?? undefined,
+      }).catch((error) => {
+        console.warn(`[telemetry] failed to record submitted order ${order.id}:`, error instanceof Error ? error.message : String(error));
+      });
+    }
+    return order;
+  } catch (error) {
+    if (userId != null) {
+      void recordRejectedOrderTelemetry(storage, userId, {
+        symbol: params.symbol,
+        side: params.side,
+        qty: params.qty,
+        type: params.type,
+        timeInForce: params.time_in_force,
+        requestedPrice: params.limit_price ?? null,
+        reason: error instanceof Error ? error.message : String(error),
+        raw: { submittedAt, body },
+      }).catch((telemetryError) => {
+        console.warn("[telemetry] failed to record rejected order:", telemetryError instanceof Error ? telemetryError.message : String(telemetryError));
+      });
+    }
+    throw error;
+  }
 }
 
 export async function cancelOrder(orderId: string, userId?: number): Promise<void> {

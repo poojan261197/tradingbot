@@ -1,4 +1,4 @@
-import type { MlModelRow, Trade } from "@shared/schema";
+import type { BacktestTrainingExampleRow, MlModelRow, Trade } from "@shared/schema";
 import { storage } from "../storage";
 import type { MlReadinessStats } from "../storage-types";
 import * as alpaca from "../alpaca-client";
@@ -8,7 +8,7 @@ import {
   type StrategySignal,
 } from "../trading-engine";
 import { classifyMarketRegime, type RegimeBar } from "../regime/market-regime";
-import { buildFeatureVector, type MlFeatureVector } from "./feature-engineering";
+import { buildFeatureVectorWithNim, type MlFeatureVector } from "./feature-engineering";
 import { predictSignalProbability } from "./predictor";
 
 export interface MlCalibrationBucket {
@@ -129,6 +129,7 @@ export interface MlTrainingReport {
   sampleSize: number;
   trainSampleCount: number;
   holdoutSampleCount: number;
+  decisionThreshold: number | null;
   heuristic: MlCalibrationReportModelSummary;
   candidate: MlCalibrationReportModelSummary | null;
   featureCoefficients: MlFeatureCoefficientSummary[];
@@ -160,6 +161,32 @@ export interface BackfillResult {
   expectedQuality?: "high" | "medium" | "low";
   featurePreview?: Record<string, number>;
 }
+
+export interface BacktestFoldTrainingTrade {
+  id: number;
+  strategy: string;
+  pnl: number;
+  mlFeaturesJson: string;
+  entryTime: string;
+  exitTime: string;
+  mlProbability?: number | null;
+}
+
+export interface BacktestFoldTrainingResult {
+  status: "trained" | "not_ready";
+  model: MlModelRow | null;
+  report: MlTrainingReport | null;
+  sampleSize: number;
+  trainSampleCount: number;
+  holdoutSampleCount: number;
+  note?: string;
+}
+
+const DEFAULT_MODEL_DECISION_THRESHOLD = clamp(
+  Number(process.env.ML_PREDICTION_THRESHOLD ?? "0.65"),
+  0.5,
+  0.95,
+);
 
 const CALIBRATION_BUCKETS = [
   { label: "<55%", min: 0, max: 0.55 },
@@ -197,7 +224,10 @@ type MlTelemetryFeatureKey =
   | "cryptoRiskOff"
   | "btcDominance"
   | "cryptoMarketMomentum"
-  | "cryptoLiquidity";
+  | "cryptoLiquidity"
+  | "nim_sentiment_score"
+  | "nim_macro_stance"
+  | "nim_signal_quality";
 
 type MlTrainingFeatureKey =
   | "signalStrength"
@@ -237,14 +267,28 @@ type MlTrainingFeatureKey =
   | "cryptoRiskOff"
   | "btcDominance"
   | "cryptoMarketMomentum"
-  | "cryptoLiquidity";
+  | "cryptoLiquidity"
+  | "nim_sentiment_score"
+  | "nim_macro_stance"
+  | "nim_signal_quality";
+
+type NimTrainingFeatureKey = Extract<
+  MlTrainingFeatureKey,
+  "nim_sentiment_score" | "nim_macro_stance" | "nim_signal_quality"
+>;
 
 type MlTelemetryFeatureRecord = Record<MlTelemetryFeatureKey, number | null>;
 type MlTrainingFeatureRecord = Record<MlTrainingFeatureKey, number | null>;
 type SupportedStrategy = "momentum" | "mean_reversion" | "sentiment" | "options";
+type TrainingTradeLike = Pick<
+  Trade,
+  "id" | "strategy" | "status" | "pnl" | "mlFeaturesJson" | "timestamp" | "closedAt" | "mlProbability" | "mlModel" | "explorationTrade"
+> & {
+  source?: "live" | "backtest";
+};
 
 interface ParsedFeatureTrade {
-  trade: Trade;
+  trade: TrainingTradeLike;
   telemetryFeatures: MlTelemetryFeatureRecord;
   telemetryMissingKeys: MlTelemetryFeatureKey[];
   trainingFeatures: MlTrainingFeatureRecord;
@@ -278,7 +322,7 @@ interface LogisticNormalizationStats {
 }
 
 interface PreparedTrainingSample {
-  trade: Trade;
+  trade: TrainingTradeLike;
   features: MlTrainingFeatureRecord;
   label: 0 | 1;
 }
@@ -290,6 +334,7 @@ interface PreparedTrainingDataset {
   baseTrainSampleCount: number;
   droppedFeatures: MlTrainingFeatureKey[];
   usedFeatures: MlTrainingFeatureKey[];
+  nimFeatureScaler: Record<NimTrainingFeatureKey, { min: number; max: number }>;
 }
 
 interface TrainedLogisticModelArtifact {
@@ -307,7 +352,22 @@ interface TrainedLogisticModelArtifact {
     l2Penalty: number;
     trainSampleCount: number;
     holdoutSampleCount: number;
+    nimFeatureScaler: Record<NimTrainingFeatureKey, { min: number; max: number }>;
+    plattScaler?: {
+      slope: number;
+      intercept: number;
+      trainedOn: "holdout";
+      rawScoreMin: number;
+      rawScoreMax: number;
+    };
   };
+}
+
+interface ThresholdCalibrationResult {
+  rawThreshold: number;
+  cappedThreshold: number;
+  method: "holdout_youden_j";
+  warning?: string;
 }
 
 const TELEMETRY_FEATURE_LABELS: Record<MlTelemetryFeatureKey, string> = {
@@ -340,6 +400,9 @@ const TELEMETRY_FEATURE_LABELS: Record<MlTelemetryFeatureKey, string> = {
   btcDominance: "BTC dominance",
   cryptoMarketMomentum: "Crypto market momentum",
   cryptoLiquidity: "Crypto liquidity",
+  nim_sentiment_score: "NIM sentiment score",
+  nim_macro_stance: "NIM macro stance",
+  nim_signal_quality: "NIM signal quality",
 };
 
 const TRAINING_FEATURE_LABELS: Record<MlTrainingFeatureKey, string> = {
@@ -381,10 +444,18 @@ const TRAINING_FEATURE_LABELS: Record<MlTrainingFeatureKey, string> = {
   btcDominance: "BTC dominance",
   cryptoMarketMomentum: "Crypto market momentum",
   cryptoLiquidity: "Crypto liquidity",
+  nim_sentiment_score: "NIM sentiment score",
+  nim_macro_stance: "NIM macro stance",
+  nim_signal_quality: "NIM signal quality",
 };
 
 const TELEMETRY_FEATURE_KEYS = Object.keys(TELEMETRY_FEATURE_LABELS) as MlTelemetryFeatureKey[];
 const TRAINING_FEATURE_KEYS = Object.keys(TRAINING_FEATURE_LABELS) as MlTrainingFeatureKey[];
+const NIM_TRAINING_FEATURE_KEYS = [
+  "nim_sentiment_score",
+  "nim_macro_stance",
+  "nim_signal_quality",
+] as const satisfies readonly NimTrainingFeatureKey[];
 const ML_READY_TRADE_TARGET = clampInt(process.env.ML_TRAINING_TARGET_TRADES, 100, 25, 5000);
 const RECENT_RATE_LOOKBACK_DAYS = 14;
 const LOW_VARIANCE_STDDEV_THRESHOLD = 0.03;
@@ -493,6 +564,7 @@ export function buildCalibrationReport(
       sampleSize: 0,
       trainSampleCount: 0,
       holdoutSampleCount: 0,
+      decisionThreshold: null,
       heuristic: {
         model: "heuristic-v1",
         auc: null,
@@ -522,6 +594,7 @@ export function buildCalibrationReport(
     sampleSize: dataset.samples.length,
     trainSampleCount: dataset.baseTrainSampleCount,
     holdoutSampleCount: dataset.holdoutSamples.length,
+    decisionThreshold: stored?.decisionThreshold ?? null,
     heuristic: {
       model: "heuristic-v1",
       auc: computeAuc(heuristicSamples),
@@ -541,9 +614,19 @@ export function buildCalibrationReport(
 
 export async function trainLogisticModel(userId: number, opts?: {
   persist?: boolean;
+  backtestRunId?: number;
 }): Promise<MlTrainingReport> {
-  const trades = await storage.getClosedTrades(userId);
-  const dataset = prepareTrainingDataset(trades);
+  const [trades, backtestExamples] = await Promise.all([
+    storage.getClosedTrades(userId),
+    storage.getBacktestTrainingExamples(userId, {
+      limit: 20_000,
+      runId: opts?.backtestRunId,
+    }),
+  ]);
+  const dataset = prepareTrainingDataset([
+    ...trades,
+    ...backtestExamples.map(mapBacktestExampleToTrainingTrade),
+  ]);
   if (!dataset) {
     throw new Error(`Need at least ${ML_READY_TRADE_TARGET} feature-rich closed trades before training.`);
   }
@@ -552,6 +635,8 @@ export async function trainLogisticModel(userId: number, opts?: {
   }
 
   const artifact = fitLogisticRegression(dataset);
+  const rawHoldoutPredictions = scoreSamples(dataset.holdoutSamples, artifact, { applyPlatt: false });
+  artifact.metadata.plattScaler = fitPlattScaler(rawHoldoutPredictions);
   const trainPredictions = scoreSamples(dataset.trainSamples, artifact);
   const holdoutPredictions = scoreSamples(dataset.holdoutSamples, artifact);
   const heuristicHoldout = dataset.holdoutSamples.map((sample) => ({
@@ -566,6 +651,11 @@ export async function trainLogisticModel(userId: number, opts?: {
   const holdoutBrier = computeBrierScore(holdoutPredictions);
   const heuristicHoldoutAuc = computeAuc(heuristicHoldout);
   const heuristicHoldoutBrier = computeBrierScore(heuristicHoldout);
+  const thresholdCalibration = selectDecisionThreshold(
+    holdoutPredictions,
+    DEFAULT_MODEL_DECISION_THRESHOLD,
+  );
+  const decisionThreshold = thresholdCalibration.cappedThreshold;
   const deploymentReady =
     holdoutAuc != null &&
     heuristicHoldoutAuc != null &&
@@ -575,6 +665,7 @@ export async function trainLogisticModel(userId: number, opts?: {
     holdoutBrier < heuristicHoldoutBrier;
 
   const trainedAt = new Date().toISOString();
+  const backtestSampleCount = backtestExamples.length;
   const report: MlTrainingReport = {
     status: "trained",
     baselineModel: "heuristic-v1",
@@ -582,6 +673,7 @@ export async function trainLogisticModel(userId: number, opts?: {
     sampleSize: dataset.samples.length,
     trainSampleCount: dataset.baseTrainSampleCount,
     holdoutSampleCount: dataset.holdoutSamples.length,
+    decisionThreshold,
     heuristic: {
       model: "heuristic-v1",
       auc: heuristicHoldoutAuc,
@@ -599,7 +691,9 @@ export async function trainLogisticModel(userId: number, opts?: {
     deploymentReady,
     trainedAt,
     note:
-      "Training uses a chronological 80/20 split with z-score normalization from the training window only. Uncertain-regime winners are mildly oversampled in the training fold, while low-variance features stay in stored snapshots but are excluded from logistic inputs for now.",
+      backtestSampleCount > 0
+        ? `Training uses a chronological 80/20 split with z-score normalization from the training window only. Uncertain-regime winners are mildly oversampled in the training fold, low-variance features stay in stored snapshots but are excluded from logistic inputs, and ${backtestSampleCount} isolated backtest examples${opts?.backtestRunId != null ? ` from run ${opts.backtestRunId}` : ""} were included alongside live trades.`
+        : "Training uses a chronological 80/20 split with z-score normalization from the training window only. Uncertain-regime winners are mildly oversampled in the training fold, while low-variance features stay in stored snapshots but are excluded from logistic inputs for now.",
   };
 
   if (opts?.persist !== false) {
@@ -621,7 +715,13 @@ export async function trainLogisticModel(userId: number, opts?: {
         ...artifact.metadata,
         heuristicHoldoutAuc,
         heuristicHoldoutBrier,
+        decisionThreshold,
+        rawDecisionThreshold: thresholdCalibration.rawThreshold,
+        cappedDecisionThreshold: thresholdCalibration.cappedThreshold,
+        thresholdCalibrationMethod: thresholdCalibration.method,
+        thresholdCalibrationWarning: thresholdCalibration.warning ?? null,
         deploymentReady,
+        backtestSampleCount,
       }),
       reportJson: JSON.stringify(report),
       trainedAt,
@@ -630,6 +730,142 @@ export async function trainLogisticModel(userId: number, opts?: {
 
   logCalibrationReport(report, trainAuc, trainBrier);
   return report;
+}
+
+export function trainBacktestFoldModel(
+  trades: BacktestFoldTrainingTrade[],
+  params: {
+    userId: number;
+    foldNumber: number;
+    minSamples?: number;
+  },
+): BacktestFoldTrainingResult {
+  const minSamples = Math.max(10, params.minSamples ?? Math.min(ML_READY_TRADE_TARGET, 50));
+  const trainingTrades = trades.map(mapBacktestFoldInputToTrainingTrade);
+  const completeSampleCount = trainingTrades
+    .map(parseFeatureTrade)
+    .filter((entry): entry is ParsedFeatureTrade => entry != null && entry.trainingMissingKeys.length === 0)
+    .length;
+  const dataset = prepareTrainingDataset(trainingTrades, minSamples);
+  if (!dataset) {
+    return {
+      status: "not_ready",
+      model: null,
+      report: null,
+      sampleSize: completeSampleCount,
+      trainSampleCount: 0,
+      holdoutSampleCount: 0,
+      note: `Need at least ${minSamples} complete feature-rich simulated trades to train a fold model.`,
+    };
+  }
+  if (dataset.usedFeatures.length === 0) {
+    return {
+      status: "not_ready",
+      model: null,
+      report: null,
+      sampleSize: dataset.samples.length,
+      trainSampleCount: dataset.baseTrainSampleCount,
+      holdoutSampleCount: dataset.holdoutSamples.length,
+      note: "No usable features remained after low-variance filtering.",
+    };
+  }
+
+  const artifact = fitLogisticRegression(dataset);
+  const rawHoldoutPredictions = scoreSamples(dataset.holdoutSamples, artifact, { applyPlatt: false });
+  artifact.metadata.plattScaler = fitPlattScaler(rawHoldoutPredictions);
+  const trainPredictions = scoreSamples(dataset.trainSamples, artifact);
+  const holdoutPredictions = scoreSamples(dataset.holdoutSamples, artifact);
+  const heuristicHoldout = dataset.holdoutSamples.map((sample) => ({
+    probability: clamp(sample.trade.mlProbability ?? 0.5, 0, 1),
+    actual: sample.label,
+    pnl: sample.trade.pnl ?? null,
+  }));
+  const trainAuc = computeAuc(trainPredictions);
+  const holdoutAuc = computeAuc(holdoutPredictions);
+  const trainBrier = computeBrierScore(trainPredictions);
+  const holdoutBrier = computeBrierScore(holdoutPredictions);
+  const heuristicHoldoutAuc = computeAuc(heuristicHoldout);
+  const heuristicHoldoutBrier = computeBrierScore(heuristicHoldout);
+  const thresholdCalibration = selectDecisionThreshold(
+    holdoutPredictions,
+    DEFAULT_MODEL_DECISION_THRESHOLD,
+  );
+  const decisionThreshold = thresholdCalibration.cappedThreshold;
+  const deploymentReady =
+    holdoutAuc != null &&
+    heuristicHoldoutAuc != null &&
+    holdoutBrier != null &&
+    heuristicHoldoutBrier != null &&
+    holdoutAuc > heuristicHoldoutAuc &&
+    holdoutBrier < heuristicHoldoutBrier;
+  const trainedAt = new Date().toISOString();
+  const report: MlTrainingReport = {
+    status: "trained",
+    baselineModel: "heuristic-v1",
+    candidateModel: artifact.version,
+    sampleSize: dataset.samples.length,
+    trainSampleCount: dataset.baseTrainSampleCount,
+    holdoutSampleCount: dataset.holdoutSamples.length,
+    decisionThreshold,
+    heuristic: {
+      model: "heuristic-v1",
+      auc: heuristicHoldoutAuc,
+      brier: heuristicHoldoutBrier,
+      buckets: buildCalibrationBuckets(heuristicHoldout),
+    },
+    candidate: {
+      model: artifact.version,
+      auc: holdoutAuc,
+      brier: holdoutBrier,
+      buckets: buildCalibrationBuckets(holdoutPredictions),
+    },
+    featureCoefficients: buildCoefficientSummary(artifact),
+    droppedFeatures: artifact.droppedFeatures,
+    deploymentReady,
+    trainedAt,
+    note: `In-memory walk-forward fold ${params.foldNumber} model trained only on simulated trades before the test window.`,
+  };
+  const model: MlModelRow = {
+    id: -params.foldNumber,
+    userId: params.userId,
+    version: artifact.version,
+    modelType: artifact.modelType,
+    featureNamesJson: JSON.stringify(artifact.featureNames),
+    droppedFeatureNamesJson: JSON.stringify(artifact.droppedFeatures),
+    coefficientsJson: JSON.stringify(artifact.coefficients),
+    intercept: round(artifact.intercept, 6),
+    normalizationJson: JSON.stringify(artifact.normalization),
+    trainSampleCount: dataset.baseTrainSampleCount,
+    holdoutSampleCount: dataset.holdoutSamples.length,
+    trainAuc,
+    holdoutAuc,
+    trainBrier,
+    holdoutBrier,
+    metadataJson: JSON.stringify({
+      ...artifact.metadata,
+      source: "walk_forward_fold",
+      foldNumber: params.foldNumber,
+      heuristicHoldoutAuc,
+      heuristicHoldoutBrier,
+      decisionThreshold,
+      rawDecisionThreshold: thresholdCalibration.rawThreshold,
+      cappedDecisionThreshold: thresholdCalibration.cappedThreshold,
+      thresholdCalibrationMethod: thresholdCalibration.method,
+      thresholdCalibrationWarning: thresholdCalibration.warning ?? null,
+      deploymentReady,
+    }),
+    reportJson: JSON.stringify(report),
+    trainedAt,
+  };
+
+  return {
+    status: "trained",
+    model,
+    report,
+    sampleSize: dataset.samples.length,
+    trainSampleCount: dataset.baseTrainSampleCount,
+    holdoutSampleCount: dataset.holdoutSamples.length,
+  };
 }
 
 export async function backfillTradeFeatures(userId: number, opts: {
@@ -865,8 +1101,33 @@ function summarizeFeatureQuality(featureTrades: ParsedFeatureTrade[]): MlFeature
   };
 }
 
-function prepareTrainingDataset(trades: Trade[]): PreparedTrainingDataset | null {
-  const samples = trades
+function deduplicateTrainingTrades(trades: TrainingTradeLike[]): TrainingTradeLike[] {
+  const seen = new Set<string>();
+  const result: TrainingTradeLike[] = [];
+  for (const trade of trades) {
+    // Build a stable dedup key: strategy + side + entry time bucket (truncated to minute)
+    const entryTime = trade.timestamp
+      ? new Date(trade.timestamp).toISOString().slice(0, 16)
+      : "unknown";
+    const key = `${trade.strategy}|${entryTime}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(trade);
+  }
+  if (result.length < trades.length) {
+    console.log(
+      `[ML] Training dedup: ${trades.length} total -> ${result.length} unique (removed ${trades.length - result.length} duplicates).`,
+    );
+  }
+  return result;
+}
+
+function prepareTrainingDataset(
+  trades: TrainingTradeLike[],
+  minSamples = ML_READY_TRADE_TARGET,
+): PreparedTrainingDataset | null {
+  const deduped = deduplicateTrainingTrades(trades);
+  const samples = deduped
     .filter((trade) => trade.status === "closed" && trade.pnl != null)
     .map(parseFeatureTrade)
     .filter((entry): entry is ParsedFeatureTrade => entry != null && entry.trainingMissingKeys.length === 0)
@@ -877,7 +1138,7 @@ function prepareTrainingDataset(trades: Trade[]): PreparedTrainingDataset | null
       label: (isWinningTrade(entry.trade) ? 1 : 0) as 0 | 1,
     }));
 
-  if (samples.length < ML_READY_TRADE_TARGET) {
+  if (samples.length < minSamples) {
     return null;
   }
 
@@ -891,10 +1152,14 @@ function prepareTrainingDataset(trades: Trade[]): PreparedTrainingDataset | null
     return null;
   }
 
+  const nimFeatureScaler = buildNimFeatureScaler(trainSamples);
+  const scaledTrainSamples = applyNimFeatureScalerToSamples(trainSamples, nimFeatureScaler);
+  const scaledHoldoutSamples = applyNimFeatureScalerToSamples(holdoutSamples, nimFeatureScaler);
+  const scaledSamples = [...scaledTrainSamples, ...scaledHoldoutSamples];
   const augmentedTrainSamples = [
-    ...trainSamples,
-    ...trainSamples.filter((sample) => sample.features.regimeIsUncertain === 1 && sample.label === 1),
-    ...trainSamples.filter((sample) => sample.features.regimeIsUncertain === 1 && sample.label === 1),
+    ...scaledTrainSamples,
+    ...scaledTrainSamples.filter((sample) => sample.features.regimeIsUncertain === 1 && sample.label === 1),
+    ...scaledTrainSamples.filter((sample) => sample.features.regimeIsUncertain === 1 && sample.label === 1),
   ];
 
   const droppedFeatures = TRAINING_FEATURE_KEYS.filter((key) => {
@@ -904,13 +1169,55 @@ function prepareTrainingDataset(trades: Trade[]): PreparedTrainingDataset | null
   const usedFeatures = TRAINING_FEATURE_KEYS.filter((key) => !droppedFeatures.includes(key));
 
   return {
-    samples,
+    samples: scaledSamples,
     trainSamples: augmentedTrainSamples,
-    holdoutSamples,
+    holdoutSamples: scaledHoldoutSamples,
     baseTrainSampleCount: trainSamples.length,
     droppedFeatures,
     usedFeatures,
+    nimFeatureScaler,
   };
+}
+
+function buildNimFeatureScaler(
+  samples: PreparedTrainingSample[],
+): Record<NimTrainingFeatureKey, { min: number; max: number }> {
+  const scaler = {} as Record<NimTrainingFeatureKey, { min: number; max: number }>;
+  for (const feature of NIM_TRAINING_FEATURE_KEYS) {
+    const values = samples.map((sample) => sample.features[feature]).filter(isFiniteNumber);
+    const min = values.length > 0 ? Math.min(...values) : 0;
+    const max = values.length > 0 ? Math.max(...values) : min;
+    scaler[feature] = {
+      min: round(min, 8),
+      max: round(max, 8),
+    };
+  }
+  return scaler;
+}
+
+function applyNimFeatureScalerToSamples(
+  samples: PreparedTrainingSample[],
+  scaler: Record<NimTrainingFeatureKey, { min: number; max: number }>,
+): PreparedTrainingSample[] {
+  return samples.map((sample) => ({
+    ...sample,
+    features: applyNimFeatureScaler(sample.features, scaler),
+  }));
+}
+
+function applyNimFeatureScaler(
+  features: MlTrainingFeatureRecord,
+  scaler: Record<NimTrainingFeatureKey, { min: number; max: number }>,
+): MlTrainingFeatureRecord {
+  const next = { ...features };
+  for (const feature of NIM_TRAINING_FEATURE_KEYS) {
+    const raw = next[feature];
+    const stats = scaler[feature];
+    if (raw == null || !Number.isFinite(raw) || !stats) continue;
+    const range = stats.max - stats.min;
+    next[feature] = range > 1e-9 ? clamp((raw - stats.min) / range, 0, 1) : 0;
+  }
+  return next;
 }
 
 function fitLogisticRegression(dataset: PreparedTrainingDataset): TrainedLogisticModelArtifact {
@@ -970,6 +1277,7 @@ function fitLogisticRegression(dataset: PreparedTrainingDataset): TrainedLogisti
       l2Penalty: LOGISTIC_L2_PENALTY,
       trainSampleCount: dataset.baseTrainSampleCount,
       holdoutSampleCount: dataset.holdoutSamples.length,
+      nimFeatureScaler: dataset.nimFeatureScaler,
     },
   };
 }
@@ -1006,20 +1314,65 @@ function normalizeFeatureVector(
 function scoreSamples(
   samples: PreparedTrainingSample[],
   artifact: TrainedLogisticModelArtifact,
-): Array<{ probability: number; actual: 0 | 1; pnl: number | null }> {
-  return samples.map((sample) => ({
-    probability: round(
-      sigmoid(
-        dot(
-          artifact.coefficients,
-          normalizeFeatureVector(sample.features, artifact.featureNames, artifact.normalization),
-        ) + artifact.intercept,
-      ),
-      4,
-    ),
-    actual: sample.label,
-    pnl: sample.trade.pnl ?? null,
-  }));
+  options?: { applyPlatt?: boolean },
+): Array<{ probability: number; rawProbability: number; rawScore: number; actual: 0 | 1; pnl: number | null }> {
+  const applyPlatt = options?.applyPlatt !== false;
+  return samples.map((sample) => {
+    const rawScore =
+      dot(
+        artifact.coefficients,
+        normalizeFeatureVector(sample.features, artifact.featureNames, artifact.normalization),
+      ) + artifact.intercept;
+    const rawProbability = sigmoid(rawScore);
+    const platt = artifact.metadata.plattScaler;
+    const probability = applyPlatt && platt
+      ? sigmoid(platt.slope * rawScore + platt.intercept)
+      : rawProbability;
+    return {
+      probability: round(probability, 4),
+      rawProbability: round(rawProbability, 4),
+      rawScore: round(rawScore, 6),
+      actual: sample.label,
+      pnl: sample.trade.pnl ?? null,
+    };
+  });
+}
+
+function fitPlattScaler(
+  predictions: Array<{ rawScore: number; actual: 0 | 1 }>,
+): { slope: number; intercept: number; trainedOn: "holdout"; rawScoreMin: number; rawScoreMax: number } | undefined {
+  if (predictions.length < 10) return undefined;
+  const positives = predictions.filter((row) => row.actual === 1).length;
+  const negatives = predictions.length - positives;
+  if (positives === 0 || negatives === 0) return undefined;
+
+  const positiveRate = clamp(positives / predictions.length, 0.02, 0.98);
+  let slope = 1;
+  let intercept = Math.log(positiveRate / (1 - positiveRate));
+  const l2 = 0.001;
+
+  for (let epoch = 0; epoch < 1200; epoch++) {
+    let gradSlope = 0;
+    let gradIntercept = 0;
+    for (const row of predictions) {
+      const probability = sigmoid(slope * row.rawScore + intercept);
+      const error = probability - row.actual;
+      gradSlope += error * row.rawScore;
+      gradIntercept += error;
+    }
+    const learningRate = 0.08 * (1 - (epoch / 1200) * 0.5);
+    slope -= learningRate * (gradSlope / predictions.length + l2 * slope);
+    intercept -= learningRate * (gradIntercept / predictions.length);
+  }
+
+  const rawScores = predictions.map((row) => row.rawScore).filter(isFiniteNumber);
+  return {
+    slope: round(slope, 6),
+    intercept: round(intercept, 6),
+    trainedOn: "holdout",
+    rawScoreMin: round(Math.min(...rawScores), 6),
+    rawScoreMax: round(Math.max(...rawScores), 6),
+  };
 }
 
 function buildCalibrationBuckets(
@@ -1039,6 +1392,91 @@ function buildCalibrationBuckets(
       avgPnl: averageOf(bucketRows.map((row) => row.pnl)),
     };
   });
+}
+
+function selectDecisionThreshold(
+  predictions: Array<{ probability: number; actual: 0 | 1; pnl: number | null }>,
+  fallbackThreshold: number,
+): ThresholdCalibrationResult {
+  if (predictions.length === 0) {
+    const fallback = round(clamp(fallbackThreshold, 0.45, 0.6), 4);
+    return {
+      rawThreshold: round(fallbackThreshold, 4),
+      cappedThreshold: fallback,
+      method: "holdout_youden_j",
+      warning: "No holdout predictions were available; using capped fallback threshold.",
+    };
+  }
+
+  const candidates = Array.from(
+    new Set([
+      0.45,
+      ...predictions.map((row) => round(row.probability, 4)),
+    ]),
+  )
+    .filter((threshold) => threshold > 0 && threshold < 1)
+    .sort((left, right) => left - right);
+
+  const positives = predictions.filter((row) => row.actual === 1).length;
+  const negatives = predictions.length - positives;
+
+  let bestThreshold = fallbackThreshold;
+  let bestYoudenJ = Number.NEGATIVE_INFINITY;
+  let bestSensitivity = Number.NEGATIVE_INFINITY;
+  let bestDistance = Number.POSITIVE_INFINITY;
+
+  for (const threshold of candidates) {
+    let tp = 0;
+    let fp = 0;
+    let tn = 0;
+    let fn = 0;
+
+    for (const row of predictions) {
+      const predictedPositive = row.probability >= threshold;
+      if (predictedPositive && row.actual === 1) tp += 1;
+      else if (predictedPositive) fp += 1;
+      else if (row.actual === 1) fn += 1;
+      else tn += 1;
+    }
+
+    const sensitivity = positives > 0 ? tp / positives : 0;
+    const specificity = negatives > 0 ? tn / negatives : 0;
+    const youdenJ = sensitivity + specificity - 1;
+    const distance = Math.abs(threshold - 0.55);
+
+    const isBetter =
+      youdenJ > bestYoudenJ + 1e-9 ||
+      (Math.abs(youdenJ - bestYoudenJ) <= 1e-9 && sensitivity > bestSensitivity + 1e-9) ||
+      (
+        Math.abs(youdenJ - bestYoudenJ) <= 1e-9 &&
+        Math.abs(sensitivity - bestSensitivity) <= 1e-9 &&
+        distance < bestDistance
+      );
+
+    if (isBetter) {
+      bestThreshold = threshold;
+      bestYoudenJ = youdenJ;
+      bestSensitivity = sensitivity;
+      bestDistance = distance;
+    }
+  }
+
+  const rawThreshold = round(bestThreshold, 4);
+  let cappedThreshold = rawThreshold;
+  let warning: string | undefined;
+  if (rawThreshold > 0.65) {
+    cappedThreshold = 0.6;
+    warning = `Holdout Youden threshold ${rawThreshold} exceeded 0.65; capped to 0.60 because the model may be overfit.`;
+    console.warn(`[ML] ${warning}`);
+  }
+  if (cappedThreshold < 0.45) cappedThreshold = 0.45;
+
+  return {
+    rawThreshold,
+    cappedThreshold: round(cappedThreshold, 4),
+    method: "holdout_youden_j",
+    warning,
+  };
 }
 
 function buildCoefficientSummary(
@@ -1157,10 +1595,14 @@ async function reconstructTradeForBackfill(
       timestamp: bar.t,
     }));
     const marketRegime = classifyMarketRegime(underlyingSymbol, regimeBars, entryTime);
-    const features = buildFeatureVector({
+    const features = await buildFeatureVectorWithNim({
       signal: adjustedSignal,
       price: priceData,
       marketRegime,
+      asOfDate: entryTime,
+      spyChange5dPct: null,
+      vixLevel: null,
+      fedStance: "historical trade reconstruction context; exact Fed stance unavailable",
     });
     const quality = classifyReconstructionQuality(assetType, strategy);
 
@@ -1409,7 +1851,7 @@ export function parseOCCSymbol(occ: string): {
   };
 }
 
-function parseFeatureTrade(trade: Trade): ParsedFeatureTrade | null {
+function parseFeatureTrade(trade: TrainingTradeLike): ParsedFeatureTrade | null {
   if (!trade.mlFeaturesJson) return null;
   try {
     const parsed = JSON.parse(trade.mlFeaturesJson) as Record<string, unknown>;
@@ -1418,8 +1860,9 @@ function parseFeatureTrade(trade: Trade): ParsedFeatureTrade | null {
     const telemetryMissingKeys: MlTelemetryFeatureKey[] = [];
     for (const key of TELEMETRY_FEATURE_KEYS) {
       const value = parsed[key];
+      const fallback = getMissingFeatureDefault(key);
       telemetryFeatures[key] =
-        typeof value === "number" && Number.isFinite(value) ? value : null;
+        typeof value === "number" && Number.isFinite(value) ? value : fallback;
       if (telemetryFeatures[key] == null) telemetryMissingKeys.push(key);
     }
     const trainingFeatures = deriveTrainingFeatures(parsed, trade, telemetryFeatures);
@@ -1430,9 +1873,15 @@ function parseFeatureTrade(trade: Trade): ParsedFeatureTrade | null {
   }
 }
 
+function getMissingFeatureDefault(key: MlTelemetryFeatureKey | MlTrainingFeatureKey): number | null {
+  if (key === "nim_sentiment_score" || key === "nim_macro_stance") return 0;
+  if (key === "nim_signal_quality") return 0.5;
+  return null;
+}
+
 function deriveTrainingFeatures(
   parsed: Record<string, unknown>,
-  trade: Trade,
+  trade: Pick<TrainingTradeLike, "strategy">,
   telemetryFeatures: MlTelemetryFeatureRecord,
 ): MlTrainingFeatureRecord {
   const strategy = normalizeStrategy(String(parsed.strategy ?? trade.strategy ?? "").trim()) ?? "momentum";
@@ -1513,6 +1962,9 @@ function deriveTrainingFeatures(
     btcDominance: readNumericFeature(parsed, "btcDominance"),
     cryptoMarketMomentum: readNumericFeature(parsed, "cryptoMarketMomentum"),
     cryptoLiquidity: readNumericFeature(parsed, "cryptoLiquidity"),
+    nim_sentiment_score: readNumericFeature(parsed, "nim_sentiment_score") ?? 0,
+    nim_macro_stance: readNumericFeature(parsed, "nim_macro_stance") ?? 0,
+    nim_signal_quality: readNumericFeature(parsed, "nim_signal_quality") ?? 0.5,
   };
 }
 
@@ -1568,7 +2020,7 @@ function computeRecentTradeRate(closedTrades: Trade[], generatedAt: string): num
   return round(recentTrades.length / activeDays, 2);
 }
 
-function resolveTradeTime(trade: Trade): number | null {
+function resolveTradeTime(trade: Pick<TrainingTradeLike, "closedAt" | "timestamp">): number | null {
   const raw = trade.closedAt ?? trade.timestamp;
   const time = new Date(raw).getTime();
   return Number.isFinite(time) ? time : null;
@@ -1655,8 +2107,40 @@ function isFiniteNumber(value: number | null | undefined): value is number {
   return Number.isFinite(value);
 }
 
-function isWinningTrade(trade: Trade): boolean {
+function isWinningTrade(trade: Pick<TrainingTradeLike, "pnl">): boolean {
   return (trade.pnl ?? 0) > 0;
+}
+
+function mapBacktestExampleToTrainingTrade(example: BacktestTrainingExampleRow): TrainingTradeLike {
+  return {
+    id: -example.id,
+    strategy: example.strategy,
+    status: "closed",
+    pnl: example.pnl,
+    mlFeaturesJson: example.mlFeaturesJson,
+    timestamp: example.entryTime,
+    closedAt: example.exitTime,
+    mlProbability: example.mlProbability,
+    mlModel: "backtest-sim",
+    explorationTrade: false,
+    source: "backtest",
+  };
+}
+
+function mapBacktestFoldInputToTrainingTrade(example: BacktestFoldTrainingTrade): TrainingTradeLike {
+  return {
+    id: -Math.abs(example.id),
+    strategy: example.strategy,
+    status: "closed",
+    pnl: example.pnl,
+    mlFeaturesJson: example.mlFeaturesJson,
+    timestamp: example.entryTime,
+    closedAt: example.exitTime,
+    mlProbability: example.mlProbability ?? null,
+    mlModel: "walk-forward-fold",
+    explorationTrade: false,
+    source: "backtest",
+  };
 }
 
 function round(value: number, digits: number): number {

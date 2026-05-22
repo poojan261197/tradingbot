@@ -293,9 +293,28 @@ export const mlRuntimeConfig = sqliteTable("ml_runtime_config", {
   liveModel: text("live_model").notNull().default("heuristic-v1"),
   shadowModel: text("shadow_model"),
   shadowModeEnabled: integer("shadow_mode_enabled").notNull().default(1),
+  gateMode: text("gate_mode").notNull().default("rank"),
+  mlRole: text("ml_role").notNull().default("sizer"),
   promotedAt: text("promoted_at"),
   updatedAt: text("updated_at").notNull(),
 });
+
+export const modelPromotions = sqliteTable(
+  "model_promotions",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    modelId: text("model_id").notNull(),
+    promotedAt: text("promoted_at").notNull(),
+    walkForwardRunId: integer("walk_forward_run_id").references(() => backtestRuns.id),
+    winRate: real("win_rate"),
+    profitFactor: real("profit_factor"),
+    maxDrawdown: real("max_drawdown"),
+  },
+  (table) => ({
+    userPromotedAtIdx: index("model_promotions_user_promoted_at_idx").on(table.userId, table.promotedAt),
+  }),
+);
 
 export const userTuningConfig = sqliteTable("user_tuning_config", {
   userId: integer("user_id").primaryKey().references(() => users.id),
@@ -409,15 +428,379 @@ export const externalDataCache = sqliteTable(
   }),
 );
 
+export const historicalBarCache = sqliteTable(
+  "historical_bar_cache",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    symbol: text("symbol").notNull(),
+    assetType: text("asset_type").notNull().default("stock"),
+    timeframe: text("timeframe").notNull(),
+    timestamp: text("timestamp").notNull(),
+    open: real("open").notNull(),
+    high: real("high").notNull(),
+    low: real("low").notNull(),
+    close: real("close").notNull(),
+    volume: real("volume").notNull(),
+    fetchedAt: text("fetched_at").notNull(),
+  },
+  (table) => ({
+    uniqueBarIdx: uniqueIndex("historical_bar_cache_unique_idx").on(
+      table.userId,
+      table.symbol,
+      table.timeframe,
+      table.timestamp,
+    ),
+    lookupIdx: index("historical_bar_cache_lookup_idx").on(
+      table.userId,
+      table.symbol,
+      table.timeframe,
+      table.timestamp,
+    ),
+  }),
+);
+
+export const researchMarketBars = sqliteTable(
+  "research_market_bars",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    symbol: text("symbol").notNull(),
+    assetType: text("asset_type").notNull().default("stock"),
+    timeframe: text("timeframe").notNull(),
+    source: text("source").notNull(),
+    timestamp: text("timestamp").notNull(),
+    open: real("open").notNull(),
+    high: real("high").notNull(),
+    low: real("low").notNull(),
+    close: real("close").notNull(),
+    volume: real("volume").notNull(),
+    vwap: real("vwap"),
+    tradeCount: integer("trade_count"),
+    availableAt: text("available_at").notNull(),
+    fetchedAt: text("fetched_at").notNull(),
+    qualityFlagsJson: text("quality_flags_json"),
+  },
+  (table) => ({
+    uniqueBarIdx: uniqueIndex("research_market_bars_unique_idx").on(
+      table.userId,
+      table.symbol,
+      table.timeframe,
+      table.source,
+      table.timestamp,
+    ),
+    lookupIdx: index("research_market_bars_lookup_idx").on(
+      table.userId,
+      table.symbol,
+      table.timeframe,
+      table.source,
+      table.timestamp,
+    ),
+    availabilityIdx: index("research_market_bars_availability_idx").on(table.userId, table.availableAt),
+  }),
+);
+
+export const researchEvents = sqliteTable(
+  "research_events",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    category: text("category").notNull(),
+    provider: text("provider").notNull(),
+    subjectKey: text("subject_key").notNull(),
+    sourceId: text("source_id"),
+    eventTime: text("event_time").notNull(),
+    availableAt: text("available_at").notNull(),
+    fetchedAt: text("fetched_at").notNull(),
+    payloadJson: text("payload_json").notNull(),
+    qualityFlagsJson: text("quality_flags_json"),
+  },
+  (table) => ({
+    uniqueEventIdx: uniqueIndex("research_events_unique_idx").on(
+      table.userId,
+      table.category,
+      table.provider,
+      table.subjectKey,
+      table.eventTime,
+    ),
+    lookupIdx: index("research_events_lookup_idx").on(
+      table.userId,
+      table.category,
+      table.subjectKey,
+      table.availableAt,
+    ),
+  }),
+);
+
+export const backtestRuns = sqliteTable(
+  "backtest_runs",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    kind: text("kind").notNull(),
+    status: text("status").notNull(),
+    configJson: text("config_json").notNull(),
+    resultJson: text("result_json"),
+    summaryJson: text("summary_json"),
+    progressJson: text("progress_json"),
+    errorMessage: text("error_message"),
+    createdAt: text("created_at").notNull(),
+    startedAt: text("started_at"),
+    completedAt: text("completed_at"),
+    trainingGeneratedAt: text("training_generated_at"),
+  },
+  (table) => ({
+    userKindCreatedIdx: index("backtest_runs_user_kind_created_idx").on(
+      table.userId,
+      table.kind,
+      table.createdAt,
+    ),
+    userStatusCreatedIdx: index("backtest_runs_user_status_created_idx").on(
+      table.userId,
+      table.status,
+      table.createdAt,
+    ),
+  }),
+);
+
+export const strategyExperiments = sqliteTable(
+  "strategy_experiments",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    name: text("name").notNull(),
+    strategy: text("strategy").notNull(),
+    configJson: text("config_json").notNull(),
+    hypothesis: text("hypothesis"),
+    status: text("status").notNull().default("research_candidate"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => ({
+    userStrategyIdx: index("strategy_experiments_user_strategy_idx").on(table.userId, table.strategy, table.createdAt),
+    userStatusIdx: index("strategy_experiments_user_status_idx").on(table.userId, table.status, table.updatedAt),
+  }),
+);
+
+export const strategyTournamentRuns = sqliteTable(
+  "strategy_tournament_runs",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    name: text("name").notNull(),
+    status: text("status").notNull(),
+    configJson: text("config_json").notNull(),
+    reportJson: text("report_json"),
+    failureReasonsJson: text("failure_reasons_json"),
+    createdAt: text("created_at").notNull(),
+    completedAt: text("completed_at"),
+  },
+  (table) => ({
+    userCreatedIdx: index("strategy_tournament_runs_user_created_idx").on(table.userId, table.createdAt),
+    userStatusIdx: index("strategy_tournament_runs_user_status_idx").on(table.userId, table.status, table.createdAt),
+  }),
+);
+
+export const strategySweepRuns = sqliteTable(
+  "strategy_sweep_runs",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    name: text("name").notNull(),
+    status: text("status").notNull(),
+    strategy: text("strategy").notNull(),
+    symbolsJson: text("symbols_json").notNull(),
+    startDate: text("start_date").notNull(),
+    endDate: text("end_date").notNull(),
+    configGridJson: text("config_grid_json").notNull(),
+    totalVariants: integer("total_variants").notNull(),
+    completedVariants: integer("completed_variants").notNull().default(0),
+    failureReason: text("failure_reason"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => ({
+    userCreatedIdx: index("strategy_sweep_runs_user_created_idx").on(table.userId, table.createdAt),
+    userStatusIdx: index("strategy_sweep_runs_user_status_idx").on(table.userId, table.status, table.createdAt),
+  }),
+);
+
+export const strategySweepVariants = sqliteTable(
+  "strategy_sweep_variants",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    sweepRunId: integer("sweep_run_id").notNull().references(() => strategySweepRuns.id),
+    variantIndex: integer("variant_index").notNull(),
+    strategy: text("strategy").notNull(),
+    configJson: text("config_json").notNull(),
+    backtestRunId: integer("backtest_run_id").references(() => backtestRuns.id),
+    tournamentRunId: integer("tournament_run_id").references(() => strategyTournamentRuns.id),
+    rank: real("rank"),
+    promotionDecision: text("promotion_decision").notNull().default("rejected"),
+    failureReasonsJson: text("failure_reasons_json"),
+    aggregateMetricsJson: text("aggregate_metrics_json"),
+    macroRegimeMetricsJson: text("macro_regime_metrics_json"),
+    status: text("status").notNull().default("queued"),
+    errorMessage: text("error_message"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => ({
+    sweepIdx: index("strategy_sweep_variants_sweep_idx").on(table.userId, table.sweepRunId, table.variantIndex),
+    decisionIdx: index("strategy_sweep_variants_decision_idx").on(table.userId, table.promotionDecision, table.rank),
+  }),
+);
+
+export const executionCostProfiles = sqliteTable(
+  "execution_cost_profiles",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    source: text("source").notNull().default("paper"),
+    scopeType: text("scope_type").notNull().default("universe"),
+    scopeKey: text("scope_key").notNull().default("ALL"),
+    sampleSize: integer("sample_size").notNull().default(0),
+    avgSlippageBps: real("avg_slippage_bps").notNull().default(0),
+    p50SlippageBps: real("p50_slippage_bps"),
+    p90SlippageBps: real("p90_slippage_bps"),
+    p95SlippageBps: real("p95_slippage_bps"),
+    estimatedSpreadBps: real("estimated_spread_bps"),
+    rejectRate: real("reject_rate"),
+    missedRate: real("missed_rate"),
+    generatedAt: text("generated_at").notNull(),
+    payloadJson: text("payload_json").notNull(),
+  },
+  (table) => ({
+    latestIdx: index("execution_cost_profiles_latest_idx").on(
+      table.userId,
+      table.source,
+      table.scopeType,
+      table.scopeKey,
+      table.generatedAt,
+    ),
+    generatedIdx: index("execution_cost_profiles_user_generated_idx").on(table.userId, table.generatedAt),
+  }),
+);
+
+export const paperOrderTelemetry = sqliteTable(
+  "paper_order_telemetry",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    brokerOrderId: text("broker_order_id"),
+    clientOrderId: text("client_order_id"),
+    signalTimestamp: text("signal_timestamp"),
+    submittedAt: text("submitted_at"),
+    acceptedAt: text("accepted_at"),
+    filledAt: text("filled_at"),
+    canceledAt: text("canceled_at"),
+    rejectedAt: text("rejected_at"),
+    symbol: text("symbol").notNull(),
+    side: text("side").notNull(),
+    requestedQty: real("requested_qty"),
+    filledQty: real("filled_qty"),
+    requestedPrice: real("requested_price"),
+    notionalPrice: real("notional_price"),
+    avgFillPrice: real("avg_fill_price"),
+    orderType: text("order_type"),
+    timeInForce: text("time_in_force"),
+    status: text("status").notNull(),
+    rejectionReason: text("rejection_reason"),
+    cancelReason: text("cancel_reason"),
+    relatedTradeId: integer("related_trade_id").references(() => trades.id),
+    strategy: text("strategy"),
+    configJson: text("config_json"),
+    activationId: integer("activation_id"),
+    macroRegime: text("macro_regime"),
+    eventContextJson: text("event_context_json"),
+    rawBrokerPayloadJson: text("raw_broker_payload_json").notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => ({
+    brokerOrderIdx: uniqueIndex("paper_order_telemetry_broker_order_idx").on(table.userId, table.brokerOrderId),
+    userUpdatedIdx: index("paper_order_telemetry_user_updated_idx").on(table.userId, table.updatedAt),
+    symbolStatusIdx: index("paper_order_telemetry_symbol_status_idx").on(table.userId, table.symbol, table.status),
+  }),
+);
+
+export const backtestTrainingExamples = sqliteTable(
+  "backtest_training_examples",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    runId: integer("run_id").notNull().references(() => backtestRuns.id),
+    source: text("source").notNull().default("backtest"),
+    quality: text("quality").notNull().default("medium"),
+    symbol: text("symbol").notNull(),
+    strategy: text("strategy").notNull(),
+    side: text("side").notNull(),
+    outcome: text("outcome").notNull(),
+    entryTime: text("entry_time").notNull(),
+    exitTime: text("exit_time").notNull(),
+    entryPrice: real("entry_price").notNull(),
+    exitPrice: real("exit_price").notNull(),
+    pnl: real("pnl").notNull(),
+    holdBars: integer("hold_bars").notNull(),
+    regime: text("regime").notNull(),
+    mlProbability: real("ml_probability"),
+    mlFeaturesJson: text("ml_features_json").notNull(),
+    nimSentimentScore: real("nim_sentiment_score").notNull().default(0),
+    nimMacroStance: real("nim_macro_stance").notNull().default(0),
+    nimSignalQuality: real("nim_signal_quality").notNull().default(0.5),
+    nimAvailable: integer("nim_available").notNull().default(0),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => ({
+    runIdx: index("backtest_training_examples_run_idx").on(table.userId, table.runId, table.createdAt),
+    strategyIdx: index("backtest_training_examples_strategy_idx").on(table.userId, table.strategy, table.createdAt),
+  }),
+);
+
 export type ExternalApiKeysRow = typeof externalApiKeys.$inferSelect;
 export const insertMlModelSchema = createInsertSchema(mlModels).omit({ id: true });
 export const insertSignalMlModelSchema = createInsertSchema(signalMlModels).omit({ id: true });
+export const insertHistoricalBarCacheSchema = createInsertSchema(historicalBarCache).omit({ id: true });
+export const insertResearchMarketBarSchema = createInsertSchema(researchMarketBars).omit({ id: true });
+export const insertResearchEventSchema = createInsertSchema(researchEvents).omit({ id: true });
+export const insertBacktestRunSchema = createInsertSchema(backtestRuns).omit({ id: true });
+export const insertStrategyExperimentSchema = createInsertSchema(strategyExperiments).omit({ id: true });
+export const insertStrategyTournamentRunSchema = createInsertSchema(strategyTournamentRuns).omit({ id: true });
+export const insertStrategySweepRunSchema = createInsertSchema(strategySweepRuns).omit({ id: true });
+export const insertStrategySweepVariantSchema = createInsertSchema(strategySweepVariants).omit({ id: true });
+export const insertExecutionCostProfileSchema = createInsertSchema(executionCostProfiles).omit({ id: true });
+export const insertPaperOrderTelemetrySchema = createInsertSchema(paperOrderTelemetry).omit({ id: true });
+export const insertBacktestTrainingExampleSchema = createInsertSchema(backtestTrainingExamples).omit({ id: true });
 export type MlModelRow = typeof mlModels.$inferSelect;
 export type InsertMlModel = z.infer<typeof insertMlModelSchema>;
 export type SignalMlModelRow = typeof signalMlModels.$inferSelect;
 export type InsertSignalMlModel = z.infer<typeof insertSignalMlModelSchema>;
+export type HistoricalBarCacheRow = typeof historicalBarCache.$inferSelect;
+export type InsertHistoricalBarCache = z.infer<typeof insertHistoricalBarCacheSchema>;
+export type ResearchMarketBarRow = typeof researchMarketBars.$inferSelect;
+export type InsertResearchMarketBar = z.infer<typeof insertResearchMarketBarSchema>;
+export type ResearchEventRow = typeof researchEvents.$inferSelect;
+export type InsertResearchEvent = z.infer<typeof insertResearchEventSchema>;
+export type BacktestRunRow = typeof backtestRuns.$inferSelect;
+export type InsertBacktestRun = z.infer<typeof insertBacktestRunSchema>;
+export type StrategyExperimentRow = typeof strategyExperiments.$inferSelect;
+export type InsertStrategyExperiment = z.infer<typeof insertStrategyExperimentSchema>;
+export type StrategyTournamentRunRow = typeof strategyTournamentRuns.$inferSelect;
+export type InsertStrategyTournamentRun = z.infer<typeof insertStrategyTournamentRunSchema>;
+export type StrategySweepRunRow = typeof strategySweepRuns.$inferSelect;
+export type InsertStrategySweepRun = z.infer<typeof insertStrategySweepRunSchema>;
+export type StrategySweepVariantRow = typeof strategySweepVariants.$inferSelect;
+export type InsertStrategySweepVariant = z.infer<typeof insertStrategySweepVariantSchema>;
+export type ExecutionCostProfileRow = typeof executionCostProfiles.$inferSelect;
+export type InsertExecutionCostProfile = z.infer<typeof insertExecutionCostProfileSchema>;
+export type PaperOrderTelemetryRow = typeof paperOrderTelemetry.$inferSelect;
+export type InsertPaperOrderTelemetry = z.infer<typeof insertPaperOrderTelemetrySchema>;
+export type BacktestTrainingExampleRow = typeof backtestTrainingExamples.$inferSelect;
+export type InsertBacktestTrainingExample = z.infer<typeof insertBacktestTrainingExampleSchema>;
 export const insertShadowEvaluationSchema = createInsertSchema(shadowEvaluations).omit({ id: true });
 export const insertMlRuntimeConfigSchema = createInsertSchema(mlRuntimeConfig).omit({ id: true });
+export const insertModelPromotionSchema = createInsertSchema(modelPromotions).omit({ id: true });
 export const insertUserTuningConfigSchema = createInsertSchema(userTuningConfig);
 export const insertCircuitBreakerStateSchema = createInsertSchema(circuitBreakerState).omit({ id: true });
 export const insertDeferredLiquidationSchema = createInsertSchema(deferredLiquidations).omit({ id: true });
@@ -431,6 +814,8 @@ export type ShadowEvaluationRow = typeof shadowEvaluations.$inferSelect;
 export type InsertShadowEvaluation = z.infer<typeof insertShadowEvaluationSchema>;
 export type MlRuntimeConfigRow = typeof mlRuntimeConfig.$inferSelect;
 export type InsertMlRuntimeConfig = z.infer<typeof insertMlRuntimeConfigSchema>;
+export type ModelPromotionRow = typeof modelPromotions.$inferSelect;
+export type InsertModelPromotion = z.infer<typeof insertModelPromotionSchema>;
 export type UserTuningConfigRow = typeof userTuningConfig.$inferSelect;
 export type InsertUserTuningConfig = z.infer<typeof insertUserTuningConfigSchema>;
 export type CircuitBreakerStateRow = typeof circuitBreakerState.$inferSelect;
@@ -449,3 +834,296 @@ export type SignalHealthCacheRow = typeof signalHealthCache.$inferSelect;
 export type InsertSignalHealthCache = z.infer<typeof insertSignalHealthCacheSchema>;
 export type ExternalDataCacheRow = typeof externalDataCache.$inferSelect;
 export type InsertExternalDataCache = z.infer<typeof insertExternalDataCacheSchema>;
+
+// ============================================================
+// STRATEGY ALLOCATION HISTORY - Track strategy weight changes
+// ============================================================
+
+export const strategyAllocationHistory = sqliteTable(
+  "strategy_allocation_history",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    timestamp: text("timestamp").notNull(),
+    regime: text("regime").notNull(),
+    volatility: text("volatility").notNull(),
+    trend: text("trend").notNull(),
+    allocationJson: text("allocation_json").notNull(),
+    rationale: text("rationale"),
+    confidence: real("confidence").notNull(),
+    sampleSize: integer("sample_size").notNull(),
+  },
+  (table) => ({
+    userTimestampIdx: index("strategy_allocation_history_user_timestamp_idx").on(table.userId, table.timestamp),
+    regimeIdx: index("strategy_allocation_history_regime_idx").on(table.userId, table.regime),
+  }),
+);
+
+// ============================================================
+// ENSEMBLE PREDICTIONS - Track ensemble model predictions
+// ============================================================
+
+export const ensemblePredictions = sqliteTable(
+  "ensemble_predictions",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    symbol: text("symbol").notNull(),
+    strategy: text("strategy").notNull(),
+    direction: text("direction").notNull(),
+    timestamp: text("timestamp").notNull(),
+    heuristicProbability: real("heuristic_probability").notNull(),
+    logisticProbability: real("logistic_probability"),
+    ensembleProbability: real("ensemble_probability").notNull(),
+    ensembleDecision: text("ensemble_decision").notNull(),
+    modelWeightsJson: text("model_weights_json").notNull(),
+    confidence: real("confidence").notNull(),
+    outcome: text("outcome"),
+    pnl: real("pnl"),
+    resolvedAt: text("resolved_at"),
+  },
+  (table) => ({
+    userTimestampIdx: index("ensemble_predictions_user_timestamp_idx").on(table.userId, table.timestamp),
+    symbolIdx: index("ensemble_predictions_symbol_idx").on(table.userId, table.symbol),
+    strategyIdx: index("ensemble_predictions_strategy_idx").on(table.userId, table.strategy),
+  }),
+);
+
+// ============================================================
+// MODEL PERFORMANCE HISTORY - Track model performance over time
+// ============================================================
+
+export const modelPerformanceHistory = sqliteTable(
+  "model_performance_history",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    modelId: text("model_id").notNull(),
+    modelName: text("model_name").notNull(),
+    timestamp: text("timestamp").notNull(),
+    regime: text("regime").notNull(),
+    volatility: text("volatility").notNull().default("normal"),
+    trend: text("trend").notNull().default("sideways"),
+    winRate: real("win_rate").notNull(),
+    profitFactor: real("profit_factor").notNull(),
+    expectancy: real("expectancy").notNull(),
+    sampleSize: integer("sample_size").notNull(),
+    sharpeRatio: real("sharpe_ratio"),
+    maxDrawdown: real("max_drawdown"),
+  },
+  (table) => ({
+    userTimestampIdx: index("model_performance_history_user_timestamp_idx").on(table.userId, table.timestamp),
+    modelIdx: index("model_performance_history_model_idx").on(table.userId, table.modelId),
+    regimeIdx: index("model_performance_history_regime_idx").on(table.userId, table.regime),
+  }),
+);
+
+// ============================================================
+// STRATEGY HEALTH METRICS - Track strategy health metrics
+// ============================================================
+
+export const strategyHealthMetrics = sqliteTable(
+  "strategy_health_metrics",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    strategy: text("strategy").notNull(),
+    timestamp: text("timestamp").notNull(),
+    regime: text("regime").notNull(),
+    healthScore: real("health_score").notNull(),
+    winRate: real("win_rate").notNull(),
+    profitFactor: real("profit_factor").notNull(),
+    recentTrades: integer("recent_trades").notNull(),
+    recentWinRate: real("recent_win_rate").notNull(),
+    volatility: real("volatility").notNull(),
+    drawdown: real("drawdown").notNull(),
+    status: text("status").notNull(),
+    degradationReason: text("degradation_reason"),
+  },
+  (table) => ({
+    userTimestampIdx: index("strategy_health_metrics_user_timestamp_idx").on(table.userId, table.timestamp),
+    strategyIdx: index("strategy_health_metrics_strategy_idx").on(table.userId, table.strategy),
+    statusIdx: index("strategy_health_metrics_status_idx").on(table.userId, table.status),
+  }),
+);
+
+// ============================================================
+// PORTFOLIO OPTIMIZATION HISTORY - Track portfolio optimization decisions
+// ============================================================
+
+export const portfolioOptimizationHistory = sqliteTable(
+  "portfolio_optimization_history",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    timestamp: text("timestamp").notNull(),
+    method: text("method").notNull(),
+    regime: text("regime").notNull(),
+    portfolioValue: real("portfolio_value").notNull(),
+    cash: real("cash").notNull(),
+    allocationJson: text("allocation_json").notNull(),
+    riskMetricsJson: text("risk_metrics_json").notNull(),
+    expectedReturn: real("expected_return").notNull(),
+    expectedRisk: real("expected_risk").notNull(),
+    sharpeRatio: real("sharpe_ratio").notNull(),
+    rationale: text("rationale"),
+  },
+  (table) => ({
+    userTimestampIdx: index("portfolio_optimization_history_user_timestamp_idx").on(table.userId, table.timestamp),
+    methodIdx: index("portfolio_optimization_history_method_idx").on(table.userId, table.method),
+  }),
+);
+
+// ============================================================
+// TRADE RATIONALE - Track trade explanations
+// ============================================================
+
+export const tradeRationale = sqliteTable(
+  "trade_rationale",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    tradeId: integer("trade_id").references(() => trades.id),
+    symbol: text("symbol").notNull(),
+    strategy: text("strategy").notNull(),
+    direction: text("direction").notNull(),
+    timestamp: text("timestamp").notNull(),
+    regime: text("regime").notNull(),
+    signalStrength: real("signal_strength").notNull(),
+    mlProbability: real("ml_probability").notNull(),
+    ensembleDecision: text("ensemble_decision").notNull(),
+    strategyWeight: real("strategy_weight").notNull(),
+    modelContributionsJson: text("model_contributions_json").notNull(),
+    riskFactorsJson: text("risk_factors_json").notNull(),
+    rationale: text("rationale").notNull(),
+    confidence: real("confidence").notNull(),
+  },
+  (table) => ({
+    userTimestampIdx: index("trade_rationale_user_timestamp_idx").on(table.userId, table.timestamp),
+    tradeIdIdx: index("trade_rationale_trade_id_idx").on(table.userId, table.tradeId),
+    symbolIdx: index("trade_rationale_symbol_idx").on(table.userId, table.symbol),
+  }),
+);
+
+// ============================================================
+// REGIME TRANSITION EVENTS - Track regime change detections
+// ============================================================
+
+export const regimeTransitionEvents = sqliteTable(
+  "regime_transition_events",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    timestamp: text("timestamp").notNull(),
+    fromRegime: text("from_regime").notNull(),
+    toRegime: text("to_regime").notNull(),
+    fromVolatility: text("from_volatility").notNull(),
+    toVolatility: text("to_volatility").notNull(),
+    fromTrend: text("from_trend").notNull(),
+    toTrend: text("to_trend").notNull(),
+    confidence: real("confidence").notNull(),
+    detectionMethod: text("detection_method").notNull(),
+    impactJson: text("impact_json").notNull(),
+    rationale: text("rationale"),
+  },
+  (table) => ({
+    userTimestampIdx: index("regime_transition_events_user_timestamp_idx").on(table.userId, table.timestamp),
+    fromRegimeIdx: index("regime_transition_events_from_regime_idx").on(table.userId, table.fromRegime),
+    toRegimeIdx: index("regime_transition_events_to_regime_idx").on(table.userId, table.toRegime),
+  }),
+);
+
+// ============================================================
+// TYPE EXPORTS AND INSERT SCHEMAS
+// ============================================================
+
+export const insertStrategyAllocationHistorySchema = createInsertSchema(strategyAllocationHistory).omit({ id: true });
+export const insertEnsemblePredictionSchema = createInsertSchema(ensemblePredictions).omit({ id: true });
+export const insertModelPerformanceHistorySchema = createInsertSchema(modelPerformanceHistory).omit({ id: true });
+export const insertStrategyHealthMetricsSchema = createInsertSchema(strategyHealthMetrics).omit({ id: true });
+export const insertPortfolioOptimizationHistorySchema = createInsertSchema(portfolioOptimizationHistory).omit({ id: true });
+export const insertTradeRationaleSchema = createInsertSchema(tradeRationale).omit({ id: true });
+export const insertRegimeTransitionEventSchema = createInsertSchema(regimeTransitionEvents).omit({ id: true });
+
+export type StrategyAllocationHistoryRow = typeof strategyAllocationHistory.$inferSelect;
+export type InsertStrategyAllocationHistory = z.infer<typeof insertStrategyAllocationHistorySchema>;
+
+export type EnsemblePredictionRow = typeof ensemblePredictions.$inferSelect;
+export type InsertEnsemblePrediction = z.infer<typeof insertEnsemblePredictionSchema>;
+
+export type ModelPerformanceHistoryRow = typeof modelPerformanceHistory.$inferSelect;
+export type InsertModelPerformanceHistory = z.infer<typeof insertModelPerformanceHistorySchema>;
+
+export type StrategyHealthMetricsRow = typeof strategyHealthMetrics.$inferSelect;
+export type InsertStrategyHealthMetrics = z.infer<typeof insertStrategyHealthMetricsSchema>;
+
+export type PortfolioOptimizationHistoryRow = typeof portfolioOptimizationHistory.$inferSelect;
+export type InsertPortfolioOptimizationHistory = z.infer<typeof insertPortfolioOptimizationHistorySchema>;
+
+export type TradeRationaleRow = typeof tradeRationale.$inferSelect;
+export type InsertTradeRationale = z.infer<typeof insertTradeRationaleSchema>;
+
+export type RegimeTransitionEventRow = typeof regimeTransitionEvents.$inferSelect;
+export type InsertRegimeTransitionEvent = z.infer<typeof insertRegimeTransitionEventSchema>;
+
+// ============================================================
+// PAPER STRATEGY ACTIVATION - Track paper-only strategy activation state
+// ============================================================
+
+export const paperStrategyActivations = sqliteTable(
+  "paper_strategy_activations",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    sourceTournamentRunId: integer("source_tournament_run_id").notNull().references(() => strategyTournamentRuns.id),
+    sourceBacktestRunId: integer("source_backtest_run_id").references(() => backtestRuns.id),
+    strategy: text("strategy").notNull(),
+    status: text("status").notNull().default("paper_active"),
+    activatedAt: text("activated_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    pausedAt: text("paused_at"),
+    stoppedAt: text("stopped_at"),
+    activationRationale: text("activation_rationale").notNull(),
+    configSnapshotJson: text("config_snapshot_json").notNull(),
+    promotionGateSnapshotJson: text("promotion_gate_snapshot_json").notNull(),
+    latestValidationStatus: text("latest_validation_status").notNull(),
+    notes: text("notes"),
+  },
+  (table) => ({
+    userStatusIdx: index("paper_strategy_activations_user_status_idx").on(table.userId, table.status),
+    userStrategyIdx: index("paper_strategy_activations_user_strategy_idx").on(table.userId, table.strategy),
+  }),
+);
+
+export const insertPaperStrategyActivationSchema = createInsertSchema(paperStrategyActivations).omit({ id: true });
+export type PaperStrategyActivationRow = typeof paperStrategyActivations.$inferSelect;
+export type InsertPaperStrategyActivation = z.infer<typeof insertPaperStrategyActivationSchema>;
+
+export const paperValidationReports = sqliteTable(
+  "paper_validation_reports",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    activationId: integer("activation_id").references(() => paperStrategyActivations.id),
+    sourceTournamentRunId: integer("source_tournament_run_id").references(() => strategyTournamentRuns.id),
+    sourceBacktestRunId: integer("source_backtest_run_id").references(() => backtestRuns.id),
+    strategy: text("strategy").notNull(),
+    status: text("status").notNull(),
+    paperTradeCount: integer("paper_trade_count").notNull().default(0),
+    expectedExpectancy: real("expected_expectancy"),
+    paperExpectancy: real("paper_expectancy"),
+    driftPct: real("drift_pct"),
+    reportJson: text("report_json").notNull(),
+    failureReasonsJson: text("failure_reasons_json").notNull(),
+    generatedAt: text("generated_at").notNull(),
+  },
+  (table) => ({
+    userGeneratedIdx: index("paper_validation_reports_user_generated_idx").on(table.userId, table.generatedAt),
+    activationIdx: index("paper_validation_reports_activation_idx").on(table.userId, table.activationId, table.generatedAt),
+    statusIdx: index("paper_validation_reports_status_idx").on(table.userId, table.status, table.generatedAt),
+  }),
+);
+
+export const insertPaperValidationReportSchema = createInsertSchema(paperValidationReports).omit({ id: true });
+export type PaperValidationReportRow = typeof paperValidationReports.$inferSelect;
+export type InsertPaperValidationReport = z.infer<typeof insertPaperValidationReportSchema>;

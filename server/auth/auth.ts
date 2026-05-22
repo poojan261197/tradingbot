@@ -41,17 +41,6 @@ function parseCookies(header: string | undefined): Record<string, string> {
     }, {});
 }
 
-function useSecureSessionCookies(): boolean {
-  const raw = process.env.SESSION_COOKIE_SECURE?.trim().toLowerCase();
-  if (raw === "1" || raw === "true" || raw === "yes" || raw === "on") {
-    return true;
-  }
-  if (raw === "0" || raw === "false" || raw === "no" || raw === "off") {
-    return false;
-  }
-  return process.env.NODE_ENV === "production";
-}
-
 function buildCookie(token: string, expiresAt: Date): string {
   const parts = [
     `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
@@ -60,7 +49,7 @@ function buildCookie(token: string, expiresAt: Date): string {
     "SameSite=Strict",
     `Expires=${expiresAt.toUTCString()}`,
   ];
-  if (useSecureSessionCookies()) {
+  if (process.env.NODE_ENV === "production") {
     parts.push("Secure");
   }
   return parts.join("; ");
@@ -74,7 +63,7 @@ export function clearSessionCookie(res: Response): void {
     "SameSite=Strict",
     "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
   ];
-  if (useSecureSessionCookies()) {
+  if (process.env.NODE_ENV === "production") {
     parts.push("Secure");
   }
   res.setHeader("Set-Cookie", parts.join("; "));
