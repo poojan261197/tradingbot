@@ -50,6 +50,13 @@
   - `npm.cmd run research:signal-shadow -- --limit 5000`
   - options-only: `npm.cmd run research:signal-shadow -- --statuses filtered --strategies options --limit 50000`
 - Before any future restart, prefer `npm.cmd run ops:pre-restart-check`; warnings about BTCUSD dust are expected if the residual remains below the dust threshold.
+- Engine maintenance scheduler added May 26, 2026:
+  - live `.env` enables `OPS_ENGINE_MAINTENANCE_ENABLED=true`
+  - scheduled worker recycles are `09:20,17:00` in `America/Toronto`
+  - this restarts engine workers through the app, not the whole web/API process
+  - post-restart health checks require at least one stock and one crypto signal in the configured health window
+  - if health fails, the scheduler can retry one engine recycle
+  - source defaults remain disabled in `.env.example`; enable explicitly per runtime
 
 ## Active Work Log - Learning, Portfolio, and Monitoring Modules (May 10, 2026)
 

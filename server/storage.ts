@@ -81,7 +81,7 @@ import type {
   PaperValidationReportRow,
   InsertPaperValidationReport,
 } from "@shared/schema";
-import type { IStorage, MlReadinessStats, SignalHealth } from "./storage-types";
+import type { IStorage, MlReadinessStats, SignalAssetCount, SignalHealth } from "./storage-types";
 import { DbStorage } from "./db-storage";
 import { torontoDateKeyFromIso, torontoTodayYmd } from "@shared/toronto-time";
 import type { MarketRegimeSnapshot } from "./regime/market-regime";
@@ -744,7 +744,7 @@ export class MemStorage implements IStorage {
         const signalMs = new Date(signal.timestamp).getTime();
         return Number.isFinite(signalMs) && signalMs <= beforeMs;
       })
-      .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
       .slice(0, limit);
   }
 
@@ -753,6 +753,26 @@ export class MemStorage implements IStorage {
       .filter((signal) => signal.userId === userId && signal.outcomeResolvedAt != null)
       .sort((a, b) => new Date(b.outcomeResolvedAt ?? b.timestamp).getTime() - new Date(a.outcomeResolvedAt ?? a.timestamp).getTime())
       .slice(0, limit);
+  }
+
+  async getSignalAssetCountsSince(userId: number, sinceIso: string): Promise<SignalAssetCount[]> {
+    const sinceMs = new Date(sinceIso).getTime();
+    const grouped = new Map<string, { count: number; lastSignalAt: string | null }>();
+    for (const signal of Array.from(this.signals.values())) {
+      if (signal.userId !== userId) continue;
+      const signalMs = new Date(signal.timestamp).getTime();
+      if (!Number.isFinite(signalMs) || signalMs < sinceMs) continue;
+      const assetType = signal.assetType ?? "unknown";
+      const current = grouped.get(assetType) ?? { count: 0, lastSignalAt: null };
+      current.count += 1;
+      if (!current.lastSignalAt || signal.timestamp > current.lastSignalAt) {
+        current.lastSignalAt = signal.timestamp;
+      }
+      grouped.set(assetType, current);
+    }
+    return Array.from(grouped.entries())
+      .map(([assetType, row]) => ({ assetType, count: row.count, lastSignalAt: row.lastSignalAt }))
+      .sort((a, b) => b.count - a.count || a.assetType.localeCompare(b.assetType));
   }
 
   async getSignalHealth(userId = 1): Promise<SignalHealth> {
