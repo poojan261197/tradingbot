@@ -41,6 +41,13 @@ function parseCookies(header: string | undefined): Record<string, string> {
     }, {});
 }
 
+export function shouldUseSecureSessionCookie(env: NodeJS.ProcessEnv = process.env): boolean {
+  const configured = env.SESSION_COOKIE_SECURE?.trim().toLowerCase();
+  if (configured === "true") return true;
+  if (configured === "false") return false;
+  return env.NODE_ENV === "production";
+}
+
 function buildCookie(token: string, expiresAt: Date): string {
   const parts = [
     `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
@@ -49,7 +56,7 @@ function buildCookie(token: string, expiresAt: Date): string {
     "SameSite=Strict",
     `Expires=${expiresAt.toUTCString()}`,
   ];
-  if (process.env.NODE_ENV === "production") {
+  if (shouldUseSecureSessionCookie()) {
     parts.push("Secure");
   }
   return parts.join("; ");
@@ -63,7 +70,7 @@ export function clearSessionCookie(res: Response): void {
     "SameSite=Strict",
     "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
   ];
-  if (process.env.NODE_ENV === "production") {
+  if (shouldUseSecureSessionCookie()) {
     parts.push("Secure");
   }
   res.setHeader("Set-Cookie", parts.join("; "));
