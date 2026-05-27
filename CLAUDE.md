@@ -57,6 +57,10 @@
   - post-restart health checks require at least one stock and one crypto signal in the configured health window
   - if health fails, the scheduler can retry one engine recycle
   - source defaults remain disabled in `.env.example`; enable explicitly per runtime
+- Paper execution gate mode:
+  - source default is `PAPER_EXECUTION_GATE_MODE=research_strict`
+  - live runtime may use `legacy_all` to let all generated strategies behave like the older bot while still requiring Alpaca paper mode
+  - `legacy_all` does not enable real-money trading and does not unlock options if the options master lock is disabled
 
 ## Active Work Log - Learning, Portfolio, and Monitoring Modules (May 10, 2026)
 

@@ -3,6 +3,7 @@ import { MemStorage } from "../storage";
 import {
   assessPaperStrategyExecution,
   loadPaperExecutionGate,
+  readPaperExecutionGateModeFromEnv,
 } from "./paper-execution-gate";
 
 const USER_ID = 1;
@@ -34,6 +35,7 @@ describe("paper execution gate", () => {
     const snapshot = await loadPaperExecutionGate(storage, USER_ID);
 
     expect(snapshot.allowed).toBe(true);
+    expect(snapshot.mode).toBe("research_strict");
     expect(snapshot.activeStrategies).toEqual(["momentum"]);
     expect(assessPaperStrategyExecution(snapshot, "momentum")).toMatchObject({
       allowed: true,
@@ -57,6 +59,27 @@ describe("paper execution gate", () => {
     });
   });
 
+  it("can run legacy paper mode with all generated strategies open", async () => {
+    const storage = new MemStorage();
+    const snapshot = await loadPaperExecutionGate(storage, USER_ID, "legacy_all");
+
+    expect(snapshot).toMatchObject({
+      allowed: true,
+      mode: "legacy_all",
+      activeStrategies: ["*"],
+    });
+    expect(assessPaperStrategyExecution(snapshot, "momentum")).toMatchObject({
+      allowed: true,
+      reason: null,
+      activation: null,
+    });
+    expect(assessPaperStrategyExecution(snapshot, "sentiment")).toMatchObject({
+      allowed: true,
+      reason: null,
+      activation: null,
+    });
+  });
+
   it("fails closed outside Alpaca paper mode", async () => {
     const storage = new MemStorage();
     await saveActiveStrategy(storage, "momentum");
@@ -66,6 +89,7 @@ describe("paper execution gate", () => {
 
     expect(snapshot).toMatchObject({
       allowed: false,
+      mode: "research_strict",
       reason: expect.stringContaining("paper mode"),
       activeStrategies: [],
     });
@@ -73,5 +97,11 @@ describe("paper execution gate", () => {
       allowed: false,
       reason: expect.stringContaining("paper mode"),
     });
+  });
+
+  it("parses legacy mode aliases from env", () => {
+    expect(readPaperExecutionGateModeFromEnv({ PAPER_EXECUTION_GATE_MODE: "legacy_all" } as NodeJS.ProcessEnv)).toBe("legacy_all");
+    expect(readPaperExecutionGateModeFromEnv({ PAPER_EXECUTION_GATE_MODE: "disabled" } as NodeJS.ProcessEnv)).toBe("legacy_all");
+    expect(readPaperExecutionGateModeFromEnv({ PAPER_EXECUTION_GATE_MODE: "research_strict" } as NodeJS.ProcessEnv)).toBe("research_strict");
   });
 });
