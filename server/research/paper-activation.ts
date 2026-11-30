@@ -1,12 +1,33 @@
 import type { PaperStrategyActivationRow, StrategyTournamentRunRow, UserRow } from "@shared/schema";
 import type { IStorage } from "../storage-types";
 import type { PromotionGates, StrategyTournamentEntry, StrategyTournamentReport } from "./tournament";
+import {
+  IBS_DAILY_BACKTEST_RUN_ID,
+  IBS_DAILY_MAX_OPEN_POSITIONS,
+  IBS_DAILY_QUANTITY,
+  IBS_DAILY_STRATEGY,
+  IBS_DAILY_TOURNAMENT_RUN_ID,
+  IBS_DAILY_WALK_FORWARD_RUN_ID,
+  buildIbsActivationSnapshot,
+} from "../strategies/ibs-daily-mean-reversion";
 
 export type PaperActivationStatus = "paper_active" | "paused" | "stopped" | "failed_validation";
 
 export interface ActivatePaperStrategyInput {
   tournamentRunId: number;
   strategy: string;
+  paperOnly?: boolean;
+  initialSizeShares?: number;
+  maxPositions?: number;
+  minRunDays?: number;
+  autoPauseConfig?: {
+    maxDrawdownMultiple?: number;
+    minWinRateThreshold?: number;
+  };
+  evidenceChain?: {
+    backtestId?: number;
+    walkForwardId?: number;
+  };
   notes?: string | null;
 }
 
@@ -106,11 +127,70 @@ function buildGateSnapshot(report: StrategyTournamentReport, entry: StrategyTour
   });
 }
 
+function buildPaperActivationConfig(params: {
+  tournamentRunId: number;
+  sourceBacktestRunId: number | null;
+  strategy: string;
+  activatedAt: string;
+  input: ActivatePaperStrategyInput;
+}): string {
+  const maxDrawdownMultiple = params.input.autoPauseConfig?.maxDrawdownMultiple ?? 2;
+  const minWinRateThreshold = params.input.autoPauseConfig?.minWinRateThreshold ?? null;
+  const base = {
+    tournamentRunId: params.tournamentRunId,
+    sourceBacktestRunId: params.sourceBacktestRunId,
+    evidenceChain: {
+      backtestId: params.input.evidenceChain?.backtestId ?? params.sourceBacktestRunId,
+      walkForwardId: params.input.evidenceChain?.walkForwardId ?? null,
+    },
+    strategy: params.strategy,
+    activatedAt: params.activatedAt,
+    paperOnly: true,
+    minimumTradingDays: params.input.minRunDays ?? 30,
+    initialSizeShares: params.input.initialSizeShares ?? 1,
+    maxPositions: params.input.maxPositions ?? 2,
+    initialSizing: "broker_minimum",
+    sizingPolicy: "smallest_position_size_allowed_by_broker",
+    monitoring: {
+      evaluator: "nightly_strategy_evaluator",
+      autoPauseOnDrawdownMultipleOfMaxWalkForwardFold: maxDrawdownMultiple,
+      autoPauseOnWinRateBelowMinWalkForwardFold: true,
+      minWinRateThreshold,
+    },
+    reenablePath: "backtest -> walk_forward -> tournament -> paper_activation_gate -> 30_trading_day_paper_validation",
+  };
+  return JSON.stringify(
+    params.strategy === IBS_DAILY_STRATEGY
+      ? { ...base, ...buildIbsActivationSnapshot() }
+      : base,
+  );
+}
+
+function assertImmutableIbsActivation(input: ActivatePaperStrategyInput): void {
+  if (input.strategy !== IBS_DAILY_STRATEGY) return;
+  const invalid =
+    input.tournamentRunId !== IBS_DAILY_TOURNAMENT_RUN_ID ||
+    input.paperOnly !== true ||
+    input.initialSizeShares !== IBS_DAILY_QUANTITY ||
+    input.maxPositions !== IBS_DAILY_MAX_OPEN_POSITIONS ||
+    input.minRunDays !== 30 ||
+    input.autoPauseConfig?.maxDrawdownMultiple !== 2 ||
+    input.evidenceChain?.backtestId !== IBS_DAILY_BACKTEST_RUN_ID ||
+    input.evidenceChain?.walkForwardId !== IBS_DAILY_WALK_FORWARD_RUN_ID;
+  if (invalid) {
+    throw new PaperActivationError(
+      "IBS activation must use the immutable validated evidence and paper configuration (tournament #3, backtest #95, walk-forward #96, one share, two positions, 30 days, drawdown multiple 2.0).",
+      400,
+    );
+  }
+}
+
 export async function activatePaperStrategy(
   storage: PaperActivationStorage,
   userId: number,
   input: ActivatePaperStrategyInput,
 ): Promise<{ activation: PaperStrategyActivationRow; reused: boolean }> {
+  assertImmutableIbsActivation(input);
   const [user, tournamentRun, existingActivations] = await Promise.all([
     storage.getUserById(userId),
     storage.getStrategyTournamentRun(input.tournamentRunId, userId),
@@ -157,12 +237,12 @@ export async function activatePaperStrategy(
       pausedAt: null,
       stoppedAt: null,
       activationRationale: entry.decision,
-      configSnapshotJson: JSON.stringify({
+      configSnapshotJson: buildPaperActivationConfig({
         tournamentRunId: input.tournamentRunId,
         sourceBacktestRunId: sourceRunId,
         strategy: input.strategy,
         activatedAt: now,
-        paperOnly: true,
+        input,
       }),
       promotionGateSnapshotJson: buildGateSnapshot(report, entry),
       latestValidationStatus: "paper_activation_created",

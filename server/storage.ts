@@ -31,6 +31,8 @@ import type {
   InsertWeightRecommendationLog,
   ReconciliationLogRow,
   InsertReconciliationLog,
+  ExternalBrokerPositionRow,
+  InsertExternalBrokerPosition,
   RegimeStateRow,
   MlSummaryCacheRow,
   SignalHealthCacheRow,
@@ -70,6 +72,12 @@ import type {
   InsertModelPerformanceHistory,
   StrategyHealthMetricsRow,
   InsertStrategyHealthMetrics,
+  StrategyEvaluationRow,
+  InsertStrategyEvaluation,
+  StrategyResearchStatusRow,
+  InsertStrategyResearchStatus,
+  SignalGateRecommendationActionRow,
+  InsertSignalGateRecommendationAction,
   PortfolioOptimizationHistoryRow,
   InsertPortfolioOptimizationHistory,
   TradeRationaleRow,
@@ -123,6 +131,8 @@ export class MemStorage implements IStorage {
   private deferredLiquidations: Map<string, DeferredLiquidationRow> = new Map();
   private weightRecommendationLog: WeightRecommendationLogRow[] = [];
   private reconciliationHistoryByUser: Map<number, ReconciliationLogRow[]> = new Map();
+  private externalBrokerPositions = new Map<number, ExternalBrokerPositionRow>();
+  private externalBrokerPositionId = 1;
   private regimeStateByUser: Map<number, RegimeStateRow> = new Map();
   private mlSummaryCacheByUser: Map<number, Pick<MlSummaryCacheRow, "payload" | "computedAt">> = new Map();
   private signalHealthCacheByUser: Map<number, Pick<SignalHealthCacheRow, "payload" | "computedAt">> = new Map();
@@ -202,7 +212,7 @@ export class MemStorage implements IStorage {
       shadowModel: "logistic-v1",
       shadowModeEnabled: 1,
       gateMode: "rank",
-      mlRole: "sizer",
+      mlRole: "logging_only",
       promotedAt: null,
       updatedAt: now,
     });
@@ -2300,6 +2310,12 @@ export class MemStorage implements IStorage {
 
   private strategyHealthMetrics: StrategyHealthMetricsRow[] = [];
   private strategyHealthMetricsId = 1;
+  private strategyEvaluations: StrategyEvaluationRow[] = [];
+  private strategyEvaluationId = 1;
+  private strategyResearchStatuses: StrategyResearchStatusRow[] = [];
+  private strategyResearchStatusId = 1;
+  private signalGateRecommendationActions: SignalGateRecommendationActionRow[] = [];
+  private signalGateRecommendationActionId = 1;
 
   async saveStrategyHealthMetrics(
     userId: number,
@@ -2352,6 +2368,166 @@ export class MemStorage implements IStorage {
       .filter((row) => row.userId === userId && row.strategy === strategy)
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
     return rows[0] ?? null;
+  }
+
+  async upsertExternalBrokerPosition(
+    userId: number,
+    entry: Omit<InsertExternalBrokerPosition, "userId">,
+  ): Promise<ExternalBrokerPositionRow> {
+    const existing = Array.from(this.externalBrokerPositions.values()).find(
+      (row) => row.userId === userId && row.symbol === entry.symbol && row.resolvedAt == null,
+    );
+    const row: ExternalBrokerPositionRow = {
+      id: existing?.id ?? this.externalBrokerPositionId++,
+      userId,
+      symbol: entry.symbol,
+      side: entry.side,
+      quantity: entry.quantity,
+      assetClass: entry.assetClass,
+      disposition: entry.disposition ?? "unmanaged_external",
+      reason: entry.reason,
+      brokerObservedAt: entry.brokerObservedAt,
+      createdAt: existing?.createdAt ?? entry.createdAt,
+      updatedAt: entry.updatedAt,
+      resolvedAt: entry.resolvedAt ?? null,
+    };
+    this.externalBrokerPositions.set(row.id, row);
+    return row;
+  }
+
+  async getActiveExternalBrokerPositions(userId: number): Promise<ExternalBrokerPositionRow[]> {
+    return Array.from(this.externalBrokerPositions.values())
+      .filter((row) => row.userId === userId && row.resolvedAt == null)
+      .sort((a, b) => a.symbol.localeCompare(b.symbol));
+  }
+
+  async resolveExternalBrokerPosition(userId: number, symbol: string, resolvedAt: string): Promise<void> {
+    for (const [id, row] of Array.from(this.externalBrokerPositions.entries())) {
+      if (row.userId === userId && row.symbol === symbol && row.resolvedAt == null) {
+        this.externalBrokerPositions.set(id, { ...row, resolvedAt, updatedAt: resolvedAt });
+      }
+    }
+  }
+
+  async saveStrategyEvaluation(
+    userId: number,
+    entry: Omit<InsertStrategyEvaluation, "userId">,
+  ): Promise<StrategyEvaluationRow> {
+    const row: StrategyEvaluationRow = {
+      id: this.strategyEvaluationId++,
+      userId,
+      type: entry.type ?? "performance",
+      strategy: entry.strategy,
+      evaluatedAt: entry.evaluatedAt,
+      windowDays: entry.windowDays,
+      tradeCount: entry.tradeCount ?? null,
+      winRate: entry.winRate ?? null,
+      avgPnl: entry.avgPnl ?? null,
+      totalPnl: entry.totalPnl ?? null,
+      profitFactor: entry.profitFactor ?? null,
+      sharpeRatio: entry.sharpeRatio ?? null,
+      recommendation: entry.recommendation ?? null,
+      recommendationReason: entry.recommendationReason ?? null,
+    };
+    this.strategyEvaluations.push(row);
+    return row;
+  }
+
+  async getStrategyEvaluations(
+    userId: number,
+    options?: { strategy?: string; type?: string; limit?: number },
+  ): Promise<StrategyEvaluationRow[]> {
+    let rows = this.strategyEvaluations.filter((row) => row.userId === userId);
+    if (options?.strategy) {
+      rows = rows.filter((row) => row.strategy === options.strategy);
+    }
+    if (options?.type) {
+      rows = rows.filter((row) => row.type === options.type);
+    }
+    rows.sort((a, b) => new Date(b.evaluatedAt).getTime() - new Date(a.evaluatedAt).getTime());
+    return options?.limit ? rows.slice(0, options.limit) : rows;
+  }
+
+  async upsertStrategyResearchStatus(
+    userId: number,
+    entry: Omit<InsertStrategyResearchStatus, "userId">,
+  ): Promise<StrategyResearchStatusRow> {
+    const existing = this.strategyResearchStatuses.find(
+      (row) => row.userId === userId && row.strategyName === entry.strategyName,
+    );
+    const row: StrategyResearchStatusRow = {
+      id: existing?.id ?? this.strategyResearchStatusId++,
+      userId,
+      strategyName: entry.strategyName,
+      status: entry.status,
+      lastBacktestId: entry.lastBacktestId ?? existing?.lastBacktestId ?? null,
+      lastWalkforwardId: entry.lastWalkforwardId ?? existing?.lastWalkforwardId ?? null,
+      lastTournamentId: entry.lastTournamentId ?? existing?.lastTournamentId ?? null,
+      paperActivationId: entry.paperActivationId ?? existing?.paperActivationId ?? null,
+      blockingReason: entry.blockingReason ?? null,
+      dataRequirements: entry.dataRequirements ?? "[]",
+      updatedAt: entry.updatedAt,
+    };
+    if (existing) {
+      this.strategyResearchStatuses = this.strategyResearchStatuses.map((current) =>
+        current.id === existing.id ? row : current,
+      );
+    } else {
+      this.strategyResearchStatuses.push(row);
+    }
+    return row;
+  }
+
+  async getStrategyResearchStatus(
+    userId: number,
+    strategyName: string,
+  ): Promise<StrategyResearchStatusRow | null> {
+    return this.strategyResearchStatuses.find(
+      (row) => row.userId === userId && row.strategyName === strategyName,
+    ) ?? null;
+  }
+
+  async listStrategyResearchStatuses(userId: number): Promise<StrategyResearchStatusRow[]> {
+    return this.strategyResearchStatuses
+      .filter((row) => row.userId === userId)
+      .sort((a, b) => a.strategyName.localeCompare(b.strategyName));
+  }
+
+  async logSignalGateRecommendationAction(
+    userId: number,
+    entry: Omit<InsertSignalGateRecommendationAction, "userId">,
+  ): Promise<SignalGateRecommendationActionRow> {
+    const row: SignalGateRecommendationActionRow = {
+      id: this.signalGateRecommendationActionId++,
+      userId,
+      recommendationId: entry.recommendationId,
+      generatedAt: entry.generatedAt,
+      strategy: entry.strategy,
+      gateAction: entry.gateAction,
+      action: entry.action,
+      actionAt: entry.actionAt,
+      appliedBy: entry.appliedBy,
+      status: entry.status,
+      evidenceJson: entry.evidenceJson,
+      resultJson: entry.resultJson ?? null,
+    };
+    this.signalGateRecommendationActions.push(row);
+    return row;
+  }
+
+  async listSignalGateRecommendationActions(
+    userId: number,
+    options?: { recommendationId?: string; limit?: number; sinceIso?: string },
+  ): Promise<SignalGateRecommendationActionRow[]> {
+    let rows = this.signalGateRecommendationActions.filter((row) => row.userId === userId);
+    if (options?.recommendationId) {
+      rows = rows.filter((row) => row.recommendationId === options.recommendationId);
+    }
+    if (options?.sinceIso) {
+      rows = rows.filter((row) => row.actionAt >= options.sinceIso!);
+    }
+    rows.sort((a, b) => new Date(b.actionAt).getTime() - new Date(a.actionAt).getTime());
+    return options?.limit ? rows.slice(0, options.limit) : rows;
   }
 
   // ============================================================

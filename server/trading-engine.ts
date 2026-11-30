@@ -50,6 +50,11 @@ import {
   scoreSignalOpportunityFromModel,
   type SignalOpportunityShadowPrediction,
 } from "./ml/signal-learning";
+import {
+  checkSignalWithKronos,
+  type KronosSignalCheck,
+  type KronosSnapshot,
+} from "./ml/kronos-client";
 import { getSymbolSentiment, isSentimentAligned } from "./sentiment/sentiment-scorer";
 import { isNewsApiConfigured } from "./sentiment/news-aggregator";
 import { isEarningsRisk } from "./sentiment/earnings-guard";
@@ -83,6 +88,22 @@ import {
   loadPaperExecutionGate,
   type PaperExecutionGateSnapshot,
 } from "./research/paper-execution-gate";
+import {
+  IBS_DAILY_EMERGENCY_STOP_PCT,
+  IBS_DAILY_ENTRY_THRESHOLD,
+  IBS_DAILY_EXIT_THRESHOLD,
+  IBS_DAILY_MAX_HOLD_TRADING_DAYS,
+  IBS_DAILY_MAX_OPEN_POSITIONS,
+  IBS_DAILY_QUANTITY,
+  IBS_DAILY_STRATEGY,
+  IBS_DAILY_SYMBOLS,
+  assessIbsEntryEligibility,
+  attestIbsPaperActivation,
+  completedDailyBars,
+  computeIbs,
+  determineIbsExit,
+  isIbsPaperStockOrder,
+} from "./strategies/ibs-daily-mean-reversion";
 
 function parseEnvCommaList(key: string, fallback: string[]): string[] {
   const raw = process.env[key];
@@ -309,9 +330,47 @@ const OPTIONS_MASTER_ENABLED = process.env.OPTIONS_MASTER_ENABLE === "true";
 const OPTIONS_TRADING_CONFIG_ENABLED =
   process.env.OPTIONS_TRADING !== "0" && process.env.OPTIONS_TRADING !== "false";
 const OPTIONS_TRADING_ENABLED = OPTIONS_MASTER_ENABLED && OPTIONS_TRADING_CONFIG_ENABLED;
+const OPTIONS_EXECUTION_SUSPENDED = true;
+const OPTIONS_EXECUTION_SUSPENDED_REASON =
+  "Options execution suspended — no validated options-native strategy";
 const PREFER_LISTED_OPTIONS =
   process.env.PREFER_LISTED_OPTIONS !== "0" && process.env.PREFER_LISTED_OPTIONS !== "false";
 export const RAYNER_RSI_PULLBACK_STRATEGY = "rayner_rsi_pullback";
+const DEFAULT_DISABLED_STRATEGIES = ["sentiment", "momentum", "options", "mean_reversion"];
+const NEGATIVE_EV_TRADE_COUNTS: Record<string, number> = {
+  sentiment: 284,
+  momentum: 739,
+  options: 226,
+  mean_reversion: 337,
+};
+const DISABLED_STRATEGIES = new Set(
+  parseEnvCommaList("DISABLED_STRATEGIES", DEFAULT_DISABLED_STRATEGIES)
+    .map((strategy) => strategy.trim().toLowerCase())
+    .filter(Boolean),
+);
+const disabledStrategyLastLogMs = new Map<string, number>();
+const DISABLED_STRATEGY_LOG_INTERVAL_MS = 60_000;
+
+function getDisabledStrategyTradeCount(strategy: string): number {
+  return NEGATIVE_EV_TRADE_COUNTS[strategy.trim().toLowerCase()] ?? 0;
+}
+
+function getDisabledStrategyReason(strategy: string): string | null {
+  const normalized = strategy.trim().toLowerCase();
+  if (!DISABLED_STRATEGIES.has(normalized)) return null;
+  return `Strategy ${normalized} disabled — negative EV over ${getDisabledStrategyTradeCount(normalized)} historical trades`;
+}
+
+function logDisabledStrategySkip(strategy: string): void {
+  const reason = getDisabledStrategyReason(strategy);
+  if (!reason) return;
+  const now = Date.now();
+  const last = disabledStrategyLastLogMs.get(strategy) ?? 0;
+  if (now - last < DISABLED_STRATEGY_LOG_INTERVAL_MS) return;
+  disabledStrategyLastLogMs.set(strategy, now);
+  console.warn(reason);
+}
+
 const RAYNER_RSI_PULLBACK_DEFAULT_SYMBOLS = [
   "SPY",
   "QQQ",
@@ -630,8 +689,12 @@ function isRaynerRsiPullbackTrade(trade: Pick<Trade, "strategy">): boolean {
   return trade.strategy === RAYNER_RSI_PULLBACK_STRATEGY;
 }
 
+function isIbsDailyTrade(trade: Pick<Trade, "strategy">): boolean {
+  return trade.strategy === IBS_DAILY_STRATEGY;
+}
+
 function shouldEodFlattenTrade(trade: Pick<Trade, "strategy">): boolean {
-  return !(RAYNER_RSI_PULLBACK_ALLOW_OVERNIGHT && isRaynerRsiPullbackTrade(trade));
+  return !(RAYNER_RSI_PULLBACK_ALLOW_OVERNIGHT && (isRaynerRsiPullbackTrade(trade) || isIbsDailyTrade(trade)));
 }
 
 async function refreshOpenOptionMarks(): Promise<void> {
@@ -1050,6 +1113,7 @@ async function evaluateAndExecuteRaynerRsiPullbacks(params: {
       strength: candidate.strength,
       strategy: RAYNER_RSI_PULLBACK_STRATEGY,
       reason: candidate.reason,
+      paperActivationId: paperStrategyDecision.activation?.id ?? null,
     };
     const created = await executeTrade(signal, priceData, {
       minEffectiveConfidenceOverride: TRADE_MIN_EFFECTIVE_CONFIDENCE,
@@ -1063,6 +1127,167 @@ async function evaluateAndExecuteRaynerRsiPullbacks(params: {
     }
   }
 
+  return openBotCount;
+}
+
+function ibsAuditPayload(params: {
+  symbol: string;
+  activationId: number | null;
+  bar: Pick<RaynerDailyBar, "t" | "o" | "h" | "l" | "c"> | null;
+  ibs: number | null;
+  action: "entered" | "exited" | "skipped" | "blocked";
+  reason: string;
+  completedBarsSinceEntry?: number;
+}): Record<string, unknown> {
+  return {
+    symbol: params.symbol,
+    strategy: IBS_DAILY_STRATEGY,
+    paperActivationId: params.activationId,
+    dailyBarTimestamp: params.bar?.t ?? null,
+    finalCloseTimestamp: params.bar?.t ?? null,
+    ohlc: params.bar ? { open: params.bar.o, high: params.bar.h, low: params.bar.l, close: params.bar.c } : null,
+    ibs: params.ibs,
+    thresholds: {
+      entry: IBS_DAILY_ENTRY_THRESHOLD,
+      exit: IBS_DAILY_EXIT_THRESHOLD,
+      emergencyStopPct: IBS_DAILY_EMERGENCY_STOP_PCT,
+      maxHoldTradingDays: IBS_DAILY_MAX_HOLD_TRADING_DAYS,
+    },
+    action: params.action,
+    reason: params.reason,
+    completedBarsSinceEntry: params.completedBarsSinceEntry ?? null,
+  };
+}
+
+async function persistIbsDecision(params: {
+  symbol: string;
+  activationId: number | null;
+  bar: Pick<RaynerDailyBar, "t" | "o" | "h" | "l" | "c"> | null;
+  ibs: number | null;
+  action: "entered" | "exited" | "skipped" | "blocked";
+  reason: string;
+  completedBarsSinceEntry?: number;
+}): Promise<void> {
+  const signal: StrategySignal = {
+    symbol: params.symbol,
+    assetType: "stock",
+    referencePrice: params.bar?.c ?? null,
+    direction: "bullish",
+    strength: 1,
+    strategy: IBS_DAILY_STRATEGY,
+    reason: params.reason,
+    paperActivationId: params.activationId,
+    auditMetadata: ibsAuditPayload(params),
+  };
+  await storage.createSignal({
+    symbol: signal.symbol,
+    strategy: signal.strategy,
+    ...buildSignalPersistenceMetadata(signal),
+    reason: `${params.action.toUpperCase()}: ${params.reason}`,
+    ...buildSignalSnapshotFields(signal, params.action === "blocked" ? "execution_blocked" : "candidate"),
+    timestamp: new Date().toISOString(),
+  }, currentEngineUserId());
+}
+
+/** Specialized daily runtime evaluator for the separately validated IBS < 0.10 strategy. */
+async function evaluateAndExecuteIbsDailyMeanReversion(params: {
+  openBotCount: number;
+  entryGuardAllowed: boolean;
+  paperExecutionGate: PaperExecutionGateSnapshot;
+}): Promise<number> {
+  if (!(cachedMarketClock?.is_open ?? false)) return params.openBotCount;
+  const activation = await storage.getPaperStrategyActivation(currentEngineUserId(), IBS_DAILY_STRATEGY);
+  const attestation = attestIbsPaperActivation(activation);
+  const gateDecision = assessPaperStrategyExecution(params.paperExecutionGate, IBS_DAILY_STRATEGY);
+  const openTrades = await storage.getOpenTrades(currentEngineUserId());
+  const openIbsTrades = openTrades.filter(isIbsDailyTrade);
+  const exitedSymbols = new Set<string>();
+
+  // Exits always run first so an invalid/paused activation cannot strand a pre-existing paper position.
+  for (const trade of openIbsTrades) {
+    const symbol = normalizeBrokerSymbol(trade.symbol);
+    const rawBars = await loadRaynerDailyBars(symbol);
+    const bars = completedDailyBars(rawBars, true, nyCalendarYmd());
+    const latest = bars[bars.length - 1] ?? null;
+    const ibs = latest ? computeIbs(latest) : null;
+    const completedBarsSinceEntry = bars.filter((bar) => new Date(bar.t).getTime() > new Date(trade.timestamp).getTime()).length;
+    const mark = getSymbolPrice(trade.symbol)?.price ?? latest?.c ?? trade.entryPrice;
+    const exit = determineIbsExit({ entryPrice: trade.entryPrice, mark, ibs, completedBarsSinceEntry });
+    if (!exit) continue;
+    const reason = exit === "emergency_stop"
+      ? `IBS emergency stop: mark ${mark.toFixed(2)} is at least ${(IBS_DAILY_EMERGENCY_STOP_PCT * 100).toFixed(0)}% below entry.`
+      : exit === "ibs_exit"
+        ? `IBS exit: ${ibs?.toFixed(4)} > ${IBS_DAILY_EXIT_THRESHOLD}.`
+        : `IBS time stop: ${completedBarsSinceEntry} completed trading days.`;
+    await persistIbsDecision({ symbol, activationId: attestation.activationId, bar: latest, ibs, action: "exited", reason, completedBarsSinceEntry });
+    await liquidateBotTrade(trade, reason, cachedAlpacaPositions, mark);
+    exitedSymbols.add(symbol);
+  }
+
+  if (!gateDecision.allowed || !attestation.allowed) {
+    const reason = !gateDecision.allowed ? gateDecision.reason! : attestation.reason!;
+    for (const symbol of IBS_DAILY_SYMBOLS) {
+      await persistIbsDecision({ symbol, activationId: attestation.activationId, bar: null, ibs: null, action: "blocked", reason });
+    }
+    return params.openBotCount;
+  }
+  if (!params.entryGuardAllowed) return params.openBotCount;
+
+  let openBotCount = params.openBotCount;
+  const occupiedSymbols = new Set(openTrades.map((trade) => normalizeBrokerSymbol(trade.symbol)));
+  for (const symbol of IBS_DAILY_SYMBOLS) {
+    const rawBars = await loadRaynerDailyBars(symbol);
+    const bars = completedDailyBars(rawBars, true, nyCalendarYmd());
+    const latest = bars[bars.length - 1] ?? null;
+    const ibs = latest ? computeIbs(latest) : null;
+    if (!latest) {
+      await persistIbsDecision({ symbol, activationId: attestation.activationId, bar: null, ibs: null, action: "skipped", reason: "No completed daily bar is available." });
+      continue;
+    }
+    if (openBotCount >= MAX_OPEN_TRADES) {
+      await persistIbsDecision({ symbol, activationId: attestation.activationId, bar: latest, ibs, action: "skipped", reason: `Global max open trade cap ${MAX_OPEN_TRADES} is reached.` });
+      continue;
+    }
+    const entryEligibility = assessIbsEntryEligibility({
+      symbol,
+      ibs,
+      activationId: attestation.activationId,
+      hasOpenPosition: occupiedSymbols.has(symbol),
+      openIbsPositions: openIbsTrades.length,
+      exitedOnCompletedBar: exitedSymbols.has(symbol),
+    });
+    if (!entryEligibility.allowed) {
+      await persistIbsDecision({ symbol, activationId: attestation.activationId, bar: latest, ibs, action: "skipped", reason: entryEligibility.reason });
+      continue;
+    }
+    const priceData = await getRaynerExecutionPriceData(symbol, rawBars);
+    if (!priceData || !(priceData.price > 0)) {
+      await persistIbsDecision({ symbol, activationId: attestation.activationId, bar: latest, ibs, action: "blocked", reason: "No executable paper price is available." });
+      continue;
+    }
+    const signal: StrategySignal = {
+      symbol,
+      assetType: "stock",
+      referencePrice: priceData.price,
+      direction: "bullish",
+      strength: 1,
+      strategy: IBS_DAILY_STRATEGY,
+      reason: `IBS daily entry: ${ibs!.toFixed(4)} < ${IBS_DAILY_ENTRY_THRESHOLD} on completed bar ${latest.t}.`,
+      paperActivationId: attestation.activationId,
+      auditMetadata: ibsAuditPayload({ symbol, activationId: attestation.activationId, bar: latest, ibs, action: "entered", reason: "Validated IBS entry condition met." }),
+    };
+    const created = await executeTrade(signal, priceData, {
+      minEffectiveConfidenceOverride: 0,
+      minSignalStrengthOverride: 0,
+      paperExecutionGate: params.paperExecutionGate,
+      fixedQuantity: IBS_DAILY_QUANTITY,
+    });
+    if (created) {
+      openBotCount += 1;
+      openIbsTrades.push(created);
+      occupiedSymbols.add(symbol);
+    }
+  }
   return openBotCount;
 }
 
@@ -1974,6 +2199,7 @@ function wouldRouteSignalToListedOptions(signal: StrategySignal): boolean {
   return (
     OPTIONS_TRADING_ENABLED &&
     signal.strategy !== RAYNER_RSI_PULLBACK_STRATEGY &&
+    signal.strategy !== IBS_DAILY_STRATEGY &&
     !signal.symbol.includes("/") &&
     WATCHLIST_STOCKS.includes(signal.symbol) &&
     (signal.strategy === "options" || PREFER_LISTED_OPTIONS)
@@ -1984,6 +2210,7 @@ function wouldRouteSignalToListedOptionsWithoutMasterLock(signal: StrategySignal
   return (
     OPTIONS_TRADING_CONFIG_ENABLED &&
     signal.strategy !== RAYNER_RSI_PULLBACK_STRATEGY &&
+    signal.strategy !== IBS_DAILY_STRATEGY &&
     !signal.symbol.includes("/") &&
     WATCHLIST_STOCKS.includes(signal.symbol) &&
     (signal.strategy === "options" || PREFER_LISTED_OPTIONS)
@@ -2117,6 +2344,9 @@ export interface StrategySignal {
   shadowEvaluationId?: number | null;
   explorationTrade?: boolean;
   regimeOverride?: boolean;
+  paperActivationId?: number | null;
+  auditMetadata?: Record<string, unknown> | null;
+  kronosCheck?: KronosSignalCheck | null;
 }
 
 interface ShadowDecisionSnapshot {
@@ -2129,6 +2359,7 @@ interface ShadowDecisionSnapshot {
   heuristicDecision: "trade" | "skip";
   logisticDecision: "trade" | "skip" | "unknown";
   agreedOnDecision: boolean;
+  kronos?: KronosSnapshot | null;
   bypassReason?: string;
 }
 
@@ -2217,6 +2448,7 @@ function serializeShadowSnapshot(snapshot?: ShadowDecisionSnapshot | null): stri
       opportunityDecision: snapshot.opportunityPrediction?.decision ?? null,
       opportunityThreshold: snapshot.opportunityPrediction?.threshold ?? null,
       opportunitySummary: snapshot.opportunityPrediction?.summary ?? null,
+      kronos: snapshot.kronos ?? null,
       bypassReason: snapshot.bypassReason,
     });
   } catch {
@@ -2240,14 +2472,22 @@ function buildSignalSnapshotFields(
 }
 
 function buildSignalPersistenceMetadata(
-  signal: Pick<StrategySignal, "symbol" | "baseSymbol" | "assetType" | "referencePrice" | "mlFeatures">,
+  signal: Pick<StrategySignal, "symbol" | "baseSymbol" | "assetType" | "referencePrice" | "mlFeatures" | "auditMetadata">,
   shadowSnapshot?: ShadowDecisionSnapshot | null,
 ) {
+  const kronos = shadowSnapshot?.kronos ?? null;
+  const featureSnapshot = signal.auditMetadata
+    ? { mlFeatures: signal.mlFeatures ?? null, strategyAudit: signal.auditMetadata, kronos }
+    : signal.mlFeatures
+      ? { ...signal.mlFeatures, kronos }
+      : kronos
+        ? { kronos }
+        : null;
   return {
     baseSymbol: signal.baseSymbol ?? signal.symbol,
     assetType: signal.assetType ?? (signal.symbol.includes("/") ? "crypto" as const : "stock" as const),
     referencePrice: signal.referencePrice ?? null,
-    featureSnapshotJson: serializeMlFeatures(signal.mlFeatures),
+    featureSnapshotJson: featureSnapshot ? JSON.stringify(featureSnapshot) : null,
     shadowSnapshotJson: serializeShadowSnapshot(shadowSnapshot),
   };
 }
@@ -2628,6 +2868,7 @@ async function executeTrade(
     minEffectiveConfidenceOverride?: number;
     minSignalStrengthOverride?: number;
     paperExecutionGate?: PaperExecutionGateSnapshot;
+    fixedQuantity?: number;
   } = {},
 ) {
   const minSignalStrength = params.minSignalStrengthOverride ?? TRADE_MIN_SIGNAL_STRENGTH;
@@ -2637,6 +2878,37 @@ async function executeTrade(
   maybeLogRegimeDebug(signal.symbol, marketRegime);
   const mlTelemetry = buildMlTelemetryFields(signal.mlPrediction);
   const isCryptoSignal = signal.symbol.includes("/");
+  const disabledStrategyReason = getDisabledStrategyReason(signal.strategy);
+  if (disabledStrategyReason) {
+    logDisabledStrategySkip(signal.strategy);
+    await storage.createSignal({
+      symbol: signal.symbol,
+      strategy: signal.strategy,
+      ...buildSignalPersistenceMetadata(signal),
+      reason: appendRegimeContext(
+        `EXECUTION BLOCKED: ${disabledStrategyReason}. ${signal.reason}`,
+        marketRegime,
+      ),
+      ...buildSignalSnapshotFields(signal, "execution_blocked"),
+      timestamp: new Date().toISOString(),
+    }, currentEngineUserId());
+    return null;
+  }
+  if (signal.strategy === "options") {
+    console.warn(`[TRADE] ${OPTIONS_EXECUTION_SUSPENDED_REASON}`);
+    await storage.createSignal({
+      symbol: signal.symbol,
+      strategy: signal.strategy,
+      ...buildSignalPersistenceMetadata(signal),
+      reason: appendRegimeContext(
+        `EXECUTION BLOCKED: ${OPTIONS_EXECUTION_SUSPENDED_REASON}. ${signal.reason}`,
+        marketRegime,
+      ),
+      ...buildSignalSnapshotFields(signal, "execution_blocked"),
+      timestamp: new Date().toISOString(),
+    }, currentEngineUserId());
+    return null;
+  }
   const entryGuard = await getEntryGuardStatus();
   if (!entryGuard.allowed) {
     await storage.incrementCircuitBreakerBlockedTrades(torontoTodayYmd(), currentEngineUserId());
@@ -2670,6 +2942,22 @@ async function executeTrade(
       timestamp: new Date().toISOString(),
     }, currentEngineUserId());
     return null;
+  }
+  const activePaperActivationId = paperStrategyDecision.activation?.id ?? signal.paperActivationId ?? null;
+  if (signal.strategy === IBS_DAILY_STRATEGY) {
+    const ibsActivation = await storage.getPaperStrategyActivation(currentEngineUserId(), IBS_DAILY_STRATEGY);
+    const ibsAttestation = attestIbsPaperActivation(ibsActivation);
+    if (!ibsAttestation.allowed || ibsAttestation.activationId == null || ibsAttestation.activationId !== activePaperActivationId) {
+      await storage.createSignal({
+        symbol: signal.symbol,
+        strategy: signal.strategy,
+        ...buildSignalPersistenceMetadata(signal),
+        reason: `EXECUTION BLOCKED: ${ibsAttestation.reason ?? "IBS activation ID is missing or mismatched."}. ${signal.reason}`,
+        ...buildSignalSnapshotFields(signal, "execution_blocked"),
+        timestamp: new Date().toISOString(),
+      }, currentEngineUserId());
+      return null;
+    }
   }
 
   if (isCryptoSignal) {
@@ -2920,12 +3208,17 @@ async function executeTrade(
       return null;
     }
 
-    const tryListedOptions =
+    const wouldTryListedOptions =
       OPTIONS_TRADING_ENABLED &&
       signal.strategy !== RAYNER_RSI_PULLBACK_STRATEGY &&
+      signal.strategy !== IBS_DAILY_STRATEGY &&
       (signal.strategy === "options" || PREFER_LISTED_OPTIONS) &&
       !isCrypto &&
       WATCHLIST_STOCKS.includes(signal.symbol);
+    const tryListedOptions = wouldTryListedOptions && !OPTIONS_EXECUTION_SUSPENDED;
+    if (wouldTryListedOptions && OPTIONS_EXECUTION_SUSPENDED) {
+      console.warn(`[TRADE] ${OPTIONS_EXECUTION_SUSPENDED_REASON}; using underlying stock route for ${signal.symbol}`);
+    }
 
     let orderSymbol = signal.symbol;
     let quantity = Math.max(1, Math.floor(maxBudget / priceData.price));
@@ -2987,6 +3280,27 @@ async function executeTrade(
       tradeType = isCrypto ? "crypto" : "stock";
       orderType = "market";
       limitPrice = undefined;
+    }
+
+    if (params.fixedQuantity != null) {
+      if (
+        signal.strategy !== IBS_DAILY_STRATEGY ||
+        !isIbsPaperStockOrder({
+          symbol: signal.symbol,
+          quantity: params.fixedQuantity,
+          side: orderSide,
+          assetType: tradeType,
+          paperMode: true,
+        })
+      ) {
+        throw new Error("Fixed quantity execution is reserved for the immutable IBS paper stock strategy.");
+      }
+      quantity = params.fixedQuantity;
+    } else if (activePaperActivationId != null && tradeType === "stock" && quantity > 1) {
+      console.log(
+        `[TRADE] Paper activation #${activePaperActivationId} using conservative initial sizing: reducing ${orderSymbol} from ${quantity} shares to 1 share`,
+      );
+      quantity = 1;
     }
 
     const baseUnderlying = resolveUnderlyingSymbolKey(orderSymbol);
@@ -3186,7 +3500,7 @@ async function executeTrade(
         relatedTradeId: created.id,
         strategy: created.strategy,
         configJson: JSON.stringify({ tradeType, effectiveConfidence, mlSizeMultiplier }),
-        activationId: null,
+        activationId: activePaperActivationId,
         macroRegime: marketRegime?.regime ?? "unknown",
         eventContextJson: null,
         rawBrokerPayloadJson: JSON.stringify(order),
@@ -4178,9 +4492,13 @@ async function endOfDayPass(): Promise<void> {
     const ymd = nyCalendarYmd();
     if (ymd !== lastFullAlpacaFlattenNyYmd) {
       lastFullAlpacaFlattenNyYmd = ymd;
+      const externalSymbols = new Set(
+        (await storage.getActiveExternalBrokerPositions(currentEngineUserId()))
+          .map((position) => normalizeBrokerSymbol(position.symbol)),
+      );
       console.log("[EOD] EOD_FLATTEN_ALL_ALPACA=true — one-shot flatten of non-crypto Alpaca positions");
       await flattenAllAlpacaPositions("End of day broker flatten", {
-        skipSymbols: raynerOvernightSymbols,
+        skipSymbols: new Set([...Array.from(raynerOvernightSymbols), ...Array.from(externalSymbols)]),
       });
     }
   }
@@ -4235,6 +4553,7 @@ async function checkAndCloseTrades() {
       await maybeCloseRaynerRsiTrade(trade, positions);
       continue;
     }
+    if (isIbsDailyTrade(trade)) continue;
 
     const priceData = getSymbolPrice(trade.symbol);
     if (!priceData) continue;
@@ -4405,6 +4724,10 @@ export async function syncAlpacaState() {
 async function syncPositionsFromBroker(): Promise<void> {
   const brokerPositions = [...cachedAlpacaPositions];
   const openTrades = await storage.getOpenTrades(currentEngineUserId());
+  const externalSymbols = new Set(
+    (await storage.getActiveExternalBrokerPositions(currentEngineUserId()))
+      .map((position) => normalizeBrokerSymbol(position.symbol)),
+  );
   const nowIso = new Date().toISOString();
   let staleTradesClosed = 0;
   let untrackedBrokerPositions = 0;
@@ -4440,6 +4763,10 @@ async function syncPositionsFromBroker(): Promise<void> {
   }
 
   for (const position of brokerPositions) {
+    if (externalSymbols.has(normalizeBrokerSymbol(position.symbol))) {
+      console.log(`[SYNC EXTERNAL] ${position.symbol} is acknowledged unmanaged external exposure; bot will not import or manage it.`);
+      continue;
+    }
     if (isCryptoDustPosition(position)) {
       console.log(`[SYNC SKIP] ${position.symbol} - ignoring crypto dust residual at broker during startup sync`);
       continue;
@@ -4468,6 +4795,10 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
   const brokerPositions = [...cachedAlpacaPositions];
   const verboseSummary = options?.verboseSummary ?? true;
   const checkedAt = new Date().toISOString();
+  const externalSymbols = new Set(
+    (await storage.getActiveExternalBrokerPositions(userId))
+      .map((position) => normalizeBrokerSymbol(position.symbol)),
+  );
 
   const roundQty = (value: number): number => Math.round(value * 10000) / 10000;
 
@@ -4475,6 +4806,7 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
     const dbPositions = await storage.getOpenTrades(userId);
     const brokerBySymbol = new Map<string, { symbol: string; qty: number }>();
     for (const position of brokerPositions) {
+      if (externalSymbols.has(normalizeBrokerSymbol(position.symbol))) continue;
       if (isCryptoDustPosition(position)) continue;
       brokerBySymbol.set(normalizeBrokerSymbol(position.symbol), {
         symbol: position.symbol,
@@ -4561,6 +4893,10 @@ async function syncPositionsFromBrokerSafely(options?: { verboseSummary?: boolea
     }
 
     for (const position of brokerPositions) {
+      if (externalSymbols.has(normalizeBrokerSymbol(position.symbol))) {
+        console.log(`[SYNC EXTERNAL] ${position.symbol} is acknowledged unmanaged external exposure; skipping recovery import.`);
+        continue;
+      }
       if (isCryptoDustPosition(position)) {
         console.log(`[SYNC SKIP] ${position.symbol} - ignoring crypto dust residual at broker`);
         continue;
@@ -4932,6 +5268,8 @@ export async function startTradingEngine(userId = 1) {
         console.warn(`[PAPER GATE] ${paperExecutionGate.reason}`);
       }
       const runtimeConfig = await storage.getMlRuntimeConfig(currentEngineUserId());
+      const mlGateEnabled = runtimeConfig.mlRole === "gate";
+      const mlSizerEnabled = runtimeConfig.mlRole === "sizer";
       const configuredLogisticModelVersion = resolveConfiguredLogisticModelVersion(runtimeConfig);
       const latestMlModel = configuredLogisticModelVersion
         ? await storage.getMlModel(configuredLogisticModelVersion, currentEngineUserId())
@@ -4961,6 +5299,11 @@ export async function startTradingEngine(userId = 1) {
       openBotCount = await evaluateAndExecuteRaynerRsiPullbacks({
         openBotCount,
         todayTrades,
+        entryGuardAllowed: entryGuard.allowed,
+        paperExecutionGate,
+      });
+      openBotCount = await evaluateAndExecuteIbsDailyMeanReversion({
+        openBotCount,
         entryGuardAllowed: entryGuard.allowed,
         paperExecutionGate,
       });
@@ -4996,12 +5339,22 @@ export async function startTradingEngine(userId = 1) {
         const stockEntryCutoffActive = !symbol.includes("/") &&
           (isAfterStockEntryCutoff() || isPreCloseEodWindow());
 
-        const strategySignals = [
-          momentumStrategy(priceData),
-          meanReversionStrategy(priceData),
-          sentimentStrategy(priceData),
+        const strategySignalFactories: Array<[string, () => StrategySignal]> = [
+          ["momentum", () => momentumStrategy(priceData)],
+          ["mean_reversion", () => meanReversionStrategy(priceData)],
+          ["sentiment", () => sentimentStrategy(priceData)],
         ];
-        if (!symbol.includes("/")) strategySignals.push(optionsStrategy(priceData));
+        if (!symbol.includes("/")) {
+          strategySignalFactories.push(["options", () => optionsStrategy(priceData)]);
+        }
+        const strategySignals: StrategySignal[] = [];
+        for (const [strategyName, buildSignal] of strategySignalFactories) {
+          if (getDisabledStrategyReason(strategyName)) {
+            logDisabledStrategySkip(strategyName);
+            continue;
+          }
+          strategySignals.push(buildSignal());
+        }
         const marketRegime = getSymbolMarketRegime(symbol);
         maybeLogRegimeDebug(symbol, marketRegime);
         const relativeStrength = !symbol.includes("/") ? rsRankings.get(symbol) ?? null : null;
@@ -5016,6 +5369,27 @@ export async function startTradingEngine(userId = 1) {
           const currentRegime = resolveRegimeGuardLabel(marketRegime);
           const isUncertainRegime =
             currentRegime === "uncertain" || currentRegime === "insufficient_data";
+          if (sig.strategy === "options") {
+            const blockedSignal: StrategySignal = {
+              ...sig,
+              reason: `${sig.reason} [${OPTIONS_EXECUTION_SUSPENDED_REASON}]`,
+              relativeStrengthTier: relativeStrength?.tier ?? "neutral",
+              relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            };
+            return {
+              signal: blockedSignal,
+              allowed: false,
+              status: "execution_blocked" as const,
+              direction: blockedSignal.direction,
+              strength: blockedSignal.strength,
+              mlProbability: null,
+              reason: appendRegimeContext(
+                `EXECUTION BLOCKED: ${OPTIONS_EXECUTION_SUSPENDED_REASON}. ${blockedSignal.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot: null,
+            };
+          }
           if (stockEntryCutoffActive) {
             const blockedSignal: StrategySignal = {
               ...sig,
@@ -5257,6 +5631,7 @@ export async function startTradingEngine(userId = 1) {
               ? dailyTradeTargetState?.uncertainExplorationRate ?? ML_UNCERTAIN_EXPLORATION_RATE
               : dailyTradeTargetState?.explorationRate ?? ML_EXPLORATION_RATE;
           if (
+            mlGateEnabled &&
             runtimeConfig.liveModel === "logistic-v1" &&
             shadowSnapshot.logisticDecision === "skip" &&
             shadowSnapshot.heuristicDecision === "trade" &&
@@ -5284,7 +5659,7 @@ export async function startTradingEngine(userId = 1) {
               opportunityPrediction,
             };
           }
-          if (runtimeConfig.mlRole === "sizer" && logisticPrediction) {
+          if (mlSizerEnabled && logisticPrediction) {
             const confidenceMultiplier = clampNumber(
               logisticPrediction.confidenceMultiplier ?? 1,
               0.5,
@@ -5301,10 +5676,26 @@ export async function startTradingEngine(userId = 1) {
             };
             runtimeNotes.push(`ML sizer x${confidenceMultiplier.toFixed(1)} from ${logisticPrediction.model}`);
           }
+          const kronosCheck = await checkSignalWithKronos({
+            userId: currentEngineUserId(),
+            symbol: sig.symbol,
+            baseSymbol: sig.baseSymbol,
+            assetType: sig.assetType ?? (sig.symbol.includes("/") ? "crypto" : "stock"),
+            strategy: sig.strategy,
+            direction: sig.direction,
+            referencePrice: sig.referencePrice ?? priceData.price,
+          });
+          shadowSnapshot = {
+            ...shadowSnapshot,
+            kronos: kronosCheck.snapshot,
+          };
+          if (kronosCheck.snapshot.status !== "disabled") {
+            runtimeNotes.push(`Kronos ${kronosCheck.snapshot.status}: ${kronosCheck.snapshot.gateAction}`);
+          }
           const estimatedExpectedValuePct =
             livePrediction.probability * TAKE_PROFIT_PCT -
             (1 - livePrediction.probability) * STOP_LOSS_PCT;
-          if (estimatedExpectedValuePct < TRADE_MIN_EXPECTED_VALUE_PCT) {
+          if (mlGateEnabled && estimatedExpectedValuePct < TRADE_MIN_EXPECTED_VALUE_PCT) {
             const blockedSignal: StrategySignal = {
               ...sig,
               reason: `${sig.reason} [EV ${(estimatedExpectedValuePct * 100).toFixed(2)}% below ${(TRADE_MIN_EXPECTED_VALUE_PCT * 100).toFixed(2)}% floor]`,
@@ -5325,7 +5716,7 @@ export async function startTradingEngine(userId = 1) {
               shadowSnapshot,
             };
           }
-          if (sig.strategy === "momentum") {
+          if (mlGateEnabled && sig.strategy === "momentum") {
             const momentumProbabilityFloor = sig.symbol.includes("/")
               ? CRYPTO_MOMENTUM_MIN_ML_PROBABILITY
               : MOMENTUM_MIN_ML_PROBABILITY;
@@ -5353,7 +5744,7 @@ export async function startTradingEngine(userId = 1) {
           }
           const signalWithMl: StrategySignal = {
             ...sig,
-            reason: `${sig.reason} [ML ${(livePrediction.probability * 100).toFixed(0)}%]${
+            reason: `${sig.reason} [ML ${runtimeConfig.mlRole} ${(livePrediction.probability * 100).toFixed(0)}%]${
               runtimeNotes.length > 0 ? ` [${runtimeNotes.join(" | ")}]` : ""
             }`,
             mlPrediction: livePrediction,
@@ -5362,11 +5753,31 @@ export async function startTradingEngine(userId = 1) {
             regimeOverride: momentumOverrideActive,
             relativeStrengthTier: relativeStrength?.tier ?? "neutral",
             relativeStrengthDelta: relativeStrength?.vsSpyDelta ?? null,
+            paperActivationId: paperStrategyDecision.activation?.id ?? null,
+            kronosCheck,
           };
+          if (!kronosCheck.allowed) {
+            const status = kronosCheck.snapshot.gateAction === "block" ? "filtered" as const : "execution_blocked" as const;
+            const prefix = status === "filtered" ? "FILTERED" : "EXECUTION BLOCKED";
+            return {
+              signal: signalWithMl,
+              allowed: false,
+              status,
+              direction: status === "filtered" ? ("neutral" as const) : signalWithMl.direction,
+              strength: status === "filtered" ? 0 : signalWithMl.strength,
+              mlProbability: livePrediction.probability,
+              reason: appendRegimeContext(
+                `${prefix}: ${kronosCheck.snapshot.reason}. ${signalWithMl.reason}`,
+                marketRegime,
+              ),
+              shadowSnapshot,
+            };
+          }
           const compatibility = momentumOverrideActive
             ? { allowed: true, reason: null }
             : assessStrategyCompatibility(sig.strategy, marketRegime, sig.strength);
-          if (compatibility.allowed && livePrediction.decision === "allow") {
+          const mlAllowsTrade = !mlGateEnabled || livePrediction.decision === "allow";
+          if (compatibility.allowed && mlAllowsTrade) {
             const executionFeasibility = assessImmediateExecutionFeasibility({
               signal: signalWithMl,
               marketRegime,
@@ -5510,7 +5921,8 @@ export async function startTradingEngine(userId = 1) {
             sig.strategy,
             marketRegime,
           );
-          const score = sig.strength * weight * (0.5 + (evaluated.mlProbability ?? 0.5) * 0.5);
+          const kronosRankMultiplier = sig.kronosCheck?.rankMultiplier ?? 1;
+          const score = sig.strength * weight * (0.5 + (evaluated.mlProbability ?? 0.5) * 0.5) * kronosRankMultiplier;
           if (sig.direction !== "neutral" && score > bestScore) {
             bestScore = score;
             bestSignal = sig;
@@ -5666,9 +6078,12 @@ export function getWatchlistConfig() {
   return {
     stocks: [...WATCHLIST_STOCKS],
     crypto: [...CRYPTO_SYMBOLS],
-    optionsEnabled: OPTIONS_TRADING_ENABLED,
+    optionsEnabled: OPTIONS_TRADING_ENABLED && !OPTIONS_EXECUTION_SUSPENDED,
+    optionsExecutionSuspended: OPTIONS_EXECUTION_SUSPENDED,
+    optionsExecutionSuspendedReason: OPTIONS_EXECUTION_SUSPENDED_REASON,
     preferListedOptions: PREFER_LISTED_OPTIONS,
     maxOptionContracts: MAX_OPTION_CONTRACTS,
+    disabledStrategies: Array.from(DISABLED_STRATEGIES),
     raynerRsiPullback: {
       enabled: RAYNER_RSI_PULLBACK_ENABLED,
       symbols: [...RAYNER_RSI_PULLBACK_SYMBOLS],

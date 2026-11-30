@@ -2,7 +2,7 @@ import type { InsertResearchEvent, InsertResearchMarketBar, ResearchEventRow, Re
 import type { IStorage } from "../storage-types";
 import type { HistoricalBar } from "../backtest/types";
 
-export type ResearchBarSource = "alpaca" | "polygon";
+export type ResearchBarSource = "alpaca" | "polygon" | "yahoo";
 export type ResearchEventCategory =
   | "earnings"
   | "economic_event"
@@ -84,7 +84,9 @@ export function mapHistoricalBarsToResearchRows(params: {
 }): InsertResearchMarketBar[] {
   const availabilityDelayMs = Math.max(0, params.availabilityDelayMs ?? 0);
   return params.bars.map((bar) => {
-    const availableAt = new Date(new Date(bar.t).getTime() + availabilityDelayMs).toISOString();
+    const availableAt = availabilityDelayMs === 0
+      ? bar.t
+      : new Date(new Date(bar.t).getTime() + availabilityDelayMs).toISOString();
     return {
       userId: params.userId,
       symbol: params.symbol,

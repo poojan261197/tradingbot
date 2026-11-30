@@ -67,6 +67,7 @@ function storageFixture(overrides: {
   circuitStatus?: string;
   reconciliationStatus?: string;
   divergenceCount?: number;
+  externalPositions?: any[];
 } = {}) {
   return {
     getOpenTrades: async () => overrides.openTrades ?? [],
@@ -100,6 +101,7 @@ function storageFixture(overrides: {
       resolvedCount: 0,
       errorMessage: null,
     }),
+    getActiveExternalBrokerPositions: async () => overrides.externalPositions ?? [],
   };
 }
 
@@ -127,6 +129,20 @@ describe("pre-restart reconciliation check", () => {
     expect(report.status).toBe("fail");
     expect(report.brokerOnlyPositions.map((position) => position.symbol)).toEqual(["SMH"]);
     expect(report.restartRecommendation).toContain("Do not perform an ordinary restart");
+  });
+
+  it("passes acknowledged unmanaged broker positions without treating them as bot exposure", async () => {
+    const report = await buildPreRestartCheckReport(storageFixture({
+      externalPositions: [{ symbol: "SMH" }],
+    }), {
+      now: new Date("2026-05-19T14:00:00.000Z"),
+      brokerPositions: [brokerPosition({ symbol: "SMH", qty: "1", market_value: "537" })],
+      overlappingTickWarningLines: [],
+    });
+
+    expect(report.status).toBe("pass");
+    expect(report.brokerOnlyPositions).toHaveLength(0);
+    expect(report.acknowledgedExternalPositions.map((position) => position.symbol)).toEqual(["SMH"]);
   });
 
   it("reports same-day recovery block for broker-only symbols with closed trades", async () => {

@@ -294,7 +294,7 @@ export const mlRuntimeConfig = sqliteTable("ml_runtime_config", {
   shadowModel: text("shadow_model"),
   shadowModeEnabled: integer("shadow_mode_enabled").notNull().default(1),
   gateMode: text("gate_mode").notNull().default("rank"),
-  mlRole: text("ml_role").notNull().default("sizer"),
+  mlRole: text("ml_role").notNull().default("logging_only"),
   promotedAt: text("promoted_at"),
   updatedAt: text("updated_at").notNull(),
 });
@@ -376,6 +376,28 @@ export const reconciliationLog = sqliteTable("reconciliation_log", {
   resolvedCount: integer("resolved_count").notNull().default(0),
   errorMessage: text("error_message"),
 });
+
+/** Broker positions explicitly acknowledged as external to the bot. */
+export const externalBrokerPositions = sqliteTable(
+  "external_broker_positions",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().references(() => users.id),
+    symbol: text("symbol").notNull(),
+    side: text("side").notNull(),
+    quantity: real("quantity").notNull(),
+    assetClass: text("asset_class").notNull(),
+    disposition: text("disposition").notNull().default("unmanaged_external"),
+    reason: text("reason").notNull(),
+    brokerObservedAt: text("broker_observed_at").notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    resolvedAt: text("resolved_at"),
+  },
+  (table) => ({
+    userSymbolIdx: index("external_broker_positions_user_symbol_idx").on(table.userId, table.symbol, table.resolvedAt),
+  }),
+);
 
 export const regimeState = sqliteTable("regime_state", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -806,6 +828,7 @@ export const insertCircuitBreakerStateSchema = createInsertSchema(circuitBreaker
 export const insertDeferredLiquidationSchema = createInsertSchema(deferredLiquidations).omit({ id: true });
 export const insertWeightRecommendationLogSchema = createInsertSchema(weightRecommendationLog).omit({ id: true });
 export const insertReconciliationLogSchema = createInsertSchema(reconciliationLog).omit({ id: true });
+export const insertExternalBrokerPositionSchema = createInsertSchema(externalBrokerPositions).omit({ id: true });
 export const insertRegimeStateSchema = createInsertSchema(regimeState).omit({ id: true });
 export const insertMlSummaryCacheSchema = createInsertSchema(mlSummaryCache).omit({ id: true });
 export const insertSignalHealthCacheSchema = createInsertSchema(signalHealthCache).omit({ id: true });
@@ -826,6 +849,8 @@ export type WeightRecommendationLogRow = typeof weightRecommendationLog.$inferSe
 export type InsertWeightRecommendationLog = z.infer<typeof insertWeightRecommendationLogSchema>;
 export type ReconciliationLogRow = typeof reconciliationLog.$inferSelect;
 export type InsertReconciliationLog = z.infer<typeof insertReconciliationLogSchema>;
+export type ExternalBrokerPositionRow = typeof externalBrokerPositions.$inferSelect;
+export type InsertExternalBrokerPosition = z.infer<typeof insertExternalBrokerPositionSchema>;
 export type RegimeStateRow = typeof regimeState.$inferSelect;
 export type InsertRegimeState = z.infer<typeof insertRegimeStateSchema>;
 export type MlSummaryCacheRow = typeof mlSummaryCache.$inferSelect;
@@ -947,6 +972,76 @@ export const strategyHealthMetrics = sqliteTable(
   }),
 );
 
+export const strategyEvaluations = sqliteTable(
+  "strategy_evaluations",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    type: text("type").notNull().default("performance"),
+    strategy: text("strategy").notNull(),
+    evaluatedAt: text("evaluated_at").notNull(),
+    windowDays: integer("window_days").notNull(),
+    tradeCount: integer("trade_count"),
+    winRate: real("win_rate"),
+    avgPnl: real("avg_pnl"),
+    totalPnl: real("total_pnl"),
+    profitFactor: real("profit_factor"),
+    sharpeRatio: real("sharpe_ratio"),
+    recommendation: text("recommendation"),
+    recommendationReason: text("recommendation_reason"),
+  },
+  (table) => ({
+    evaluatedAtIdx: index("strategy_evaluations_evaluated_at_idx").on(table.userId, table.evaluatedAt),
+    strategyIdx: index("strategy_evaluations_strategy_idx").on(table.userId, table.strategy, table.evaluatedAt),
+  }),
+);
+
+export const strategyResearchStatus = sqliteTable(
+  "strategy_research_status",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().references(() => users.id),
+    strategyName: text("strategy_name").notNull(),
+    status: text("status").notNull(),
+    lastBacktestId: integer("last_backtest_id").references(() => backtestRuns.id),
+    lastWalkforwardId: integer("last_walkforward_id").references(() => backtestRuns.id),
+    lastTournamentId: integer("last_tournament_id").references(() => strategyTournamentRuns.id),
+    paperActivationId: integer("paper_activation_id"),
+    blockingReason: text("blocking_reason"),
+    dataRequirements: text("data_requirements").notNull().default("[]"),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => ({
+    uniqueStrategyIdx: uniqueIndex("strategy_research_status_user_strategy_idx").on(
+      table.userId,
+      table.strategyName,
+    ),
+    userStatusIdx: index("strategy_research_status_user_status_idx").on(table.userId, table.status, table.updatedAt),
+  }),
+);
+
+export const signalGateRecommendationActions = sqliteTable(
+  "signal_gate_recommendation_actions",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: integer("user_id").notNull().default(1).references(() => users.id),
+    recommendationId: text("recommendation_id").notNull(),
+    generatedAt: text("generated_at").notNull(),
+    strategy: text("strategy").notNull(),
+    gateAction: text("gate_action").notNull(),
+    action: text("action").notNull(),
+    actionAt: text("action_at").notNull(),
+    appliedBy: text("applied_by").notNull(),
+    status: text("status").notNull(),
+    evidenceJson: text("evidence_json").notNull(),
+    resultJson: text("result_json"),
+  },
+  (table) => ({
+    userActionAtIdx: index("signal_gate_recommendation_actions_user_action_at_idx").on(table.userId, table.actionAt),
+    userRecommendationIdx: index("signal_gate_recommendation_actions_user_recommendation_idx").on(table.userId, table.recommendationId, table.actionAt),
+  }),
+);
+
 // ============================================================
 // PORTFOLIO OPTIMIZATION HISTORY - Track portfolio optimization decisions
 // ============================================================
@@ -1041,6 +1136,9 @@ export const insertStrategyAllocationHistorySchema = createInsertSchema(strategy
 export const insertEnsemblePredictionSchema = createInsertSchema(ensemblePredictions).omit({ id: true });
 export const insertModelPerformanceHistorySchema = createInsertSchema(modelPerformanceHistory).omit({ id: true });
 export const insertStrategyHealthMetricsSchema = createInsertSchema(strategyHealthMetrics).omit({ id: true });
+export const insertStrategyEvaluationSchema = createInsertSchema(strategyEvaluations).omit({ id: true });
+export const insertStrategyResearchStatusSchema = createInsertSchema(strategyResearchStatus).omit({ id: true });
+export const insertSignalGateRecommendationActionSchema = createInsertSchema(signalGateRecommendationActions).omit({ id: true });
 export const insertPortfolioOptimizationHistorySchema = createInsertSchema(portfolioOptimizationHistory).omit({ id: true });
 export const insertTradeRationaleSchema = createInsertSchema(tradeRationale).omit({ id: true });
 export const insertRegimeTransitionEventSchema = createInsertSchema(regimeTransitionEvents).omit({ id: true });
@@ -1056,6 +1154,15 @@ export type InsertModelPerformanceHistory = z.infer<typeof insertModelPerformanc
 
 export type StrategyHealthMetricsRow = typeof strategyHealthMetrics.$inferSelect;
 export type InsertStrategyHealthMetrics = z.infer<typeof insertStrategyHealthMetricsSchema>;
+
+export type StrategyEvaluationRow = typeof strategyEvaluations.$inferSelect;
+export type InsertStrategyEvaluation = z.infer<typeof insertStrategyEvaluationSchema>;
+
+export type StrategyResearchStatusRow = typeof strategyResearchStatus.$inferSelect;
+export type InsertStrategyResearchStatus = z.infer<typeof insertStrategyResearchStatusSchema>;
+
+export type SignalGateRecommendationActionRow = typeof signalGateRecommendationActions.$inferSelect;
+export type InsertSignalGateRecommendationAction = z.infer<typeof insertSignalGateRecommendationActionSchema>;
 
 export type PortfolioOptimizationHistoryRow = typeof portfolioOptimizationHistory.$inferSelect;
 export type InsertPortfolioOptimizationHistory = z.infer<typeof insertPortfolioOptimizationHistorySchema>;

@@ -89,6 +89,15 @@ const DATA_QUALITY_METHOD = "research_data_quality";
 const DEFAULT_SYMBOLS = ["AAPL", "MSFT", "NVDA", "SPY"];
 const DEFAULT_TIMEFRAME = "5Min";
 const DEFAULT_SOURCE = "alpaca";
+const nyFormatter = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/New_York",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
 
 function isoDaysAgo(days: number, asOfIso: string): string {
   return new Date(new Date(asOfIso).getTime() - days * 24 * 60 * 60_000).toISOString();
@@ -144,6 +153,32 @@ function timeframeMinutes(timeframe: string): number | null {
   const match = normalized.match(/^(\d+)\s*min$/);
   if (match) return Number(match[1]);
   return null;
+}
+
+function marketSessionInfo(timestamp: string): { day: string; minutes: number } | null {
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return null;
+  const parts = new Map(nyFormatter.formatToParts(date).map((part) => [part.type, part.value]));
+  const hour = Number(parts.get("hour"));
+  const minute = Number(parts.get("minute"));
+  if (!Number.isFinite(hour) || !Number.isFinite(minute)) return null;
+  return {
+    day: `${parts.get("year")}-${parts.get("month")}-${parts.get("day")}`,
+    minutes: hour * 60 + minute,
+  };
+}
+
+function isUnexpectedIntradayGap(previousTimestamp: string, timestamp: string, timeframe: string): boolean {
+  const interval = timeframeMinutes(timeframe);
+  if (interval == null || interval >= 24 * 60) return true;
+  const previous = marketSessionInfo(previousTimestamp);
+  const current = marketSessionInfo(timestamp);
+  if (!previous || !current) return false;
+  const regularSessionStart = 9 * 60 + 30;
+  const regularSessionEnd = 16 * 60;
+  return previous.day === current.day &&
+    previous.minutes >= regularSessionStart && previous.minutes < regularSessionEnd &&
+    current.minutes >= regularSessionStart && current.minutes < regularSessionEnd;
 }
 
 function issue(params: Omit<DataQualityIssue, "severity"> & { severity?: DataQualityStatus }): DataQualityIssue {
@@ -245,7 +280,11 @@ export function analyzeResearchBars(params: {
     }
     if (previous && interval != null) {
       const gapMinutes = minutesBetween(previous.timestamp, bar.timestamp);
-      if (gapMinutes != null && gapMinutes > interval * 1.75) {
+      if (
+        gapMinutes != null &&
+        gapMinutes > interval * 1.75 &&
+        isUnexpectedIntradayGap(previous.timestamp, bar.timestamp, params.timeframe)
+      ) {
         const range = { start: previous.timestamp, end: bar.timestamp };
         missingRanges.push(range);
         issues.push(issue({

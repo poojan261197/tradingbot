@@ -42,6 +42,7 @@ function parseIntEnv(
 export const userTuningSettingsSchema = z.object({
   tradeWatchlistStocks: z.string(),
   tradeCryptoSymbols: z.string(),
+  disabledStrategies: z.array(z.string().min(1)),
   alpacaStockStreamMaxSymbols: z.number().int().min(1).max(500),
   tradeMaxPositionFraction: z.number().min(0.0001).max(1),
   tradeStopLossPct: z.number().min(0.0001).max(0.99),
@@ -126,6 +127,17 @@ const partialUserTuningSettingsSchema = userTuningSettingsSchema.partial();
 
 export type UserTuningSettings = z.infer<typeof userTuningSettingsSchema>;
 
+const DEFAULT_DISABLED_STRATEGIES = ["sentiment", "momentum", "options", "mean_reversion"] as const;
+
+function parseStringListEnv(key: string, fallback: readonly string[]): string[] {
+  const raw = process.env[key];
+  if (raw == null || raw.trim() === "") return [...fallback];
+  return raw
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
+
 export function getDefaultUserTuningSettings(): UserTuningSettings {
   return {
     tradeWatchlistStocks:
@@ -137,6 +149,7 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
       process.env.WATCHLIST_CRYPTO?.trim() ||
       process.env.CRYPTO_SYMBOLS?.trim() ||
       DEFAULT_CRYPTO_WATCHLIST.join(","),
+    disabledStrategies: parseStringListEnv("DISABLED_STRATEGIES", DEFAULT_DISABLED_STRATEGIES),
     alpacaStockStreamMaxSymbols: parseIntEnv("ALPACA_STOCK_STREAM_MAX_SYMBOLS", 30, {
       min: 1,
       max: 500,
@@ -362,7 +375,18 @@ export function getDefaultUserTuningSettings(): UserTuningSettings {
 export function parseStoredUserTuningSettings(settingsJson: string | null | undefined): UserTuningSettings | null {
   if (!settingsJson) return null;
   try {
-    const parsed = partialUserTuningSettingsSchema.parse(JSON.parse(settingsJson));
+    const raw = JSON.parse(settingsJson);
+    if (
+      raw &&
+      typeof raw === "object" &&
+      !Array.isArray(raw) &&
+      !("disabledStrategies" in raw) &&
+      Array.isArray((raw as { disabled_strategies?: unknown }).disabled_strategies)
+    ) {
+      (raw as { disabledStrategies?: unknown }).disabledStrategies =
+        (raw as { disabled_strategies: unknown }).disabled_strategies;
+    }
+    const parsed = partialUserTuningSettingsSchema.parse(raw);
     return userTuningSettingsSchema.parse({
       ...getDefaultUserTuningSettings(),
       ...parsed,
@@ -373,7 +397,10 @@ export function parseStoredUserTuningSettings(settingsJson: string | null | unde
 }
 
 export function serializeUserTuningSettings(settings: UserTuningSettings): string {
-  return JSON.stringify(settings);
+  return JSON.stringify({
+    ...settings,
+    disabled_strategies: settings.disabledStrategies,
+  });
 }
 
 export function resolveEffectiveUserTuningSettings(settingsJson: string | null | undefined): UserTuningSettings {
@@ -401,6 +428,9 @@ export async function ensureTuningKeysExist(
       const parsed = JSON.parse(existing.settingsJson);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         rawSettings = parsed as Record<string, unknown>;
+        if (!("disabledStrategies" in rawSettings) && Array.isArray(rawSettings.disabled_strategies)) {
+          rawSettings.disabledStrategies = rawSettings.disabled_strategies;
+        }
         parsedRaw = true;
       }
     } catch {
@@ -438,6 +468,7 @@ export async function ensureTuningKeysExist(
 export function applyUserTuningSettingsToEnv(settings: UserTuningSettings): void {
   process.env.TRADE_WATCHLIST = settings.tradeWatchlistStocks;
   process.env.TRADE_CRYPTO_SYMBOLS = settings.tradeCryptoSymbols;
+  process.env.DISABLED_STRATEGIES = settings.disabledStrategies.join(",");
   process.env.ALPACA_STOCK_STREAM_MAX_SYMBOLS = String(settings.alpacaStockStreamMaxSymbols);
   process.env.TRADE_MAX_POSITION_FRACTION = String(settings.tradeMaxPositionFraction);
   process.env.TRADE_STOP_LOSS_PCT = String(settings.tradeStopLossPct);

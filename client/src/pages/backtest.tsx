@@ -1320,6 +1320,16 @@ export default function BacktestPage() {
     enabled: false,
   });
 
+  const kronosHealthQuery = useQuery<Record<string, unknown> | null>({
+    queryKey: ["/api/ml/kronos/health"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/ml/kronos/health");
+      if (!res.ok) return null;
+      return res.json();
+    },
+    refetchInterval: 30_000,
+  });
+
   const buildBacktestPayload = () => ({
     symbols: symbols
       .split(/[,\n]/)
@@ -3473,6 +3483,41 @@ export default function BacktestPage() {
                 </Card>
               </div>
             )}
+
+            {/* Kronos sidecar status */}
+            <Card className="border-border/60 bg-card/70">
+              <CardHeader>
+                <CardTitle>Kronos Live Gate</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <Badge
+                    variant="outline"
+                    className={
+                      kronosHealthQuery.data?.ok
+                        ? "border-green-500/30 text-green-500"
+                        : "border-red-500/30 text-red-500"
+                    }
+                  >
+                    {kronosHealthQuery.data?.ok ? "Available" : "Unavailable"}
+                  </Badge>
+                  <Button variant="outline" size="sm" onClick={() => kronosHealthQuery.refetch()} disabled={kronosHealthQuery.isFetching}>
+                    {kronosHealthQuery.isFetching ? "Checking..." : "Check Kronos"}
+                  </Button>
+                </div>
+                <div className="grid gap-2 text-xs text-muted-foreground sm:grid-cols-2 lg:grid-cols-4">
+                  <div>Model: <span className="font-mono text-foreground">{String(kronosHealthQuery.data?.model ?? "--")}</span></div>
+                  <div>Tokenizer: <span className="font-mono text-foreground">{String(kronosHealthQuery.data?.tokenizer ?? "--")}</span></div>
+                  <div>Device: <span className="font-mono text-foreground">{String(kronosHealthQuery.data?.device ?? "--")}</span></div>
+                  <div>Mode: <span className="font-mono text-foreground">{kronosHealthQuery.data?.deterministic ? "deterministic" : "model"}</span></div>
+                </div>
+                {kronosHealthQuery.data?.load_error ? (
+                  <div className="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-500">
+                    {String(kronosHealthQuery.data.load_error)}
+                  </div>
+                ) : null}
+              </CardContent>
+            </Card>
 
             {/* LightGBM Feature Importance Panel */}
             <Card className="border-border/60 bg-card/70">

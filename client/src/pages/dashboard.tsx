@@ -14,6 +14,11 @@ import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TopNav } from "@/components/top-nav";
+import { DataStatusPanel } from "@/components/DataStatusPanel";
+import { DisabledStrategiesPanel } from "@/components/DisabledStrategiesPanel";
+import { MarketRegimePanel } from "@/components/MarketRegimePanel";
+import { PaperTradeActivityPanel } from "@/components/PaperTradeActivityPanel";
+import { ResearchPipelinePanel } from "@/components/ResearchPipelinePanel";
 import {
   Tooltip as UiTooltip,
   TooltipContent as UiTooltipContent,
@@ -113,6 +118,13 @@ interface DashboardData {
     kellyMultiplier: number;
     kellyRecommendedMaxPositionPct: number;
     kellyEnoughHistory: boolean;
+    legacyPositionsWindingDown: {
+      active: boolean;
+      count: number;
+      unrealizedPnl: number;
+      disabledStrategies: string[];
+      strategies: string[];
+    };
   };
   circuitBreaker: {
     id: number;
@@ -335,6 +347,19 @@ interface DashboardData {
     mlDecision: "allow" | "block" | "unknown";
     mlThreshold: number | null;
     mlModel: string | null;
+    kronos: {
+      status?: "agree" | "disagree" | "neutral" | "unavailable" | "insufficient_context" | "disabled";
+      gateAction?: "allow" | "block" | "rank_boost" | "rank_penalty" | "execution_blocked";
+      model?: string | null;
+      timeframe?: "5Min" | "1Day" | null;
+      predLen?: number | null;
+      forecastReturnPct?: number | null;
+      directionalReturnPct?: number | null;
+      edgeAtr?: number | null;
+      confidence?: "low" | "medium" | "high" | null;
+      reason?: string;
+      latencyMs?: number | null;
+    } | null;
     relativeStrengthTier: "leader" | "neutral" | "laggard";
     relativeStrengthDelta: number | null;
   }>;
@@ -376,6 +401,9 @@ interface DashboardData {
     stocks: string[];
     crypto: string[];
     optionsEnabled: boolean;
+    optionsExecutionSuspended?: boolean;
+    optionsExecutionSuspendedReason?: string;
+    disabledStrategies?: string[];
     preferListedOptions: boolean;
     maxOptionContracts: number;
     symbolSource: "environment" | "defaults";
@@ -405,6 +433,93 @@ type DashboardSignalsData = Pick<DashboardData, "signals">;
 type DashboardSignalRow = DashboardSignalsData["signals"][number];
 type DashboardMlData = Pick<DashboardData, "mlSummary" | "mlTrainingReport" | "shadowSummary">;
 type DashboardAnalyticsData = Pick<DashboardData, "equityCurve">;
+
+interface CurrentResearchRegime {
+  trend: "bull" | "bear" | "sideways" | "unknown";
+  volatility?: "low" | "normal" | "elevated" | "crisis";
+  breadth?: "expanding" | "contracting" | "neutral";
+  vix: number;
+  spyAbove20MA?: boolean | null;
+  spyAbove50MA?: boolean | null;
+  breadthPct?: number | null;
+  recommendedStrategies?: string[];
+  avoidStrategies?: string[];
+  computedAt: string;
+  dataQuality: "full" | "partial" | "insufficient";
+  missingData: string[];
+  message?: string;
+  reasons?: string[];
+}
+
+const EMPTY_CURRENT_RESEARCH_REGIME: CurrentResearchRegime = {
+  trend: "unknown",
+  vix: 0,
+  computedAt: new Date(0).toISOString(),
+  dataQuality: "insufficient",
+  missingData: [],
+  message: "Loading regime inputs",
+};
+
+type ResearchPipelineStatus =
+  | "waiting"
+  | "ready"
+  | "queued"
+  | "running"
+  | "backtest_ok"
+  | "backtest_fail"
+  | "wf_ok"
+  | "wf_fail"
+  | "tournament"
+  | "paper_queue"
+  | "paper_active"
+  | "suspended"
+  | "blocked";
+
+interface ResearchPipelineStrategy {
+  strategyName: string;
+  label: string;
+  status: ResearchPipelineStatus;
+  missingData: string[];
+  blockingReason: string | null;
+  nextActionRequired: string;
+}
+
+interface ResearchPipelineStatusResponse {
+  ok: true;
+  generatedAt: string;
+  strategies: ResearchPipelineStrategy[];
+}
+
+interface ResearchDataStatusResponse {
+  ok: true;
+  generatedAt: string;
+  dataAvailability: {
+    dailyBars: { rows: number; symbols: number; ready: boolean };
+    thirtyMinuteBars: { rows: number; symbols: number; ready: boolean };
+    fiveMinuteBars: { rows: number; symbols: number; ready: boolean };
+    vixBars: { rows: number; ready: boolean };
+    earningsEvents: { rows: number; ready: boolean };
+  };
+}
+
+interface ResearchBackfillJob {
+  id: string;
+  type: "30min" | "vix" | "earnings";
+  status: "running" | "completed" | "failed";
+  startedAt: string;
+  completedAt: string | null;
+  lastMessage: string | null;
+  logs: string[];
+}
+
+interface ResearchBackfillStatusResponse {
+  ok: true;
+  jobs: {
+    "30min": ResearchBackfillJob | null;
+    vix: ResearchBackfillJob | null;
+    earnings: ResearchBackfillJob | null;
+  };
+}
 
 const EMPTY_ML_SUMMARY: DashboardData["mlSummary"] = {
   model: "heuristic-v1",
@@ -521,6 +636,7 @@ interface AlpacaAdminStatus {
 interface UserTuningSettings {
   tradeWatchlistStocks: string;
   tradeCryptoSymbols: string;
+  disabledStrategies: string[];
   alpacaStockStreamMaxSymbols: number;
   tradeMaxPositionFraction: number;
   tradeStopLossPct: number;
@@ -781,7 +897,7 @@ interface CanadaPaperSummary {
 }
 
 type TuningFieldKey = keyof UserTuningSettings;
-type TuningFieldKind = "number" | "integer" | "boolean" | "text";
+type TuningFieldKind = "number" | "integer" | "boolean" | "text" | "strategy-list";
 type TuningFormState = Record<TuningFieldKey, string | boolean>;
 
 interface TuningFieldDefinition {
@@ -805,6 +921,7 @@ const TUNING_SECTIONS: Array<{
     fields: [
       { key: "tradeWatchlistStocks", label: "Stock watchlist", description: "Comma-separated stock and ETF symbols.", kind: "text" },
       { key: "tradeCryptoSymbols", label: "Crypto watchlist", description: "Comma-separated crypto pairs like BTC/USD.", kind: "text" },
+      { key: "disabledStrategies", label: "Disabled strategies", description: "Comma-separated strategies blocked from new entries.", kind: "strategy-list" },
       { key: "alpacaStockStreamMaxSymbols", label: "Max streamed stock symbols", description: "Caps live stock stream subscriptions for this user.", kind: "integer", step: "1", min: 1, max: 500 },
     ],
   },
@@ -935,7 +1052,11 @@ function tuningSettingsToFormState(settings: UserTuningSettings): TuningFormStat
   return Object.fromEntries(
     TUNING_FIELDS.map((field) => [
       field.key,
-      field.kind === "boolean" ? settings[field.key] : String(settings[field.key]),
+      field.kind === "boolean"
+        ? settings[field.key]
+        : field.kind === "strategy-list"
+          ? (settings[field.key] as string[]).join(",")
+          : String(settings[field.key]),
     ]),
   ) as TuningFormState;
 }
@@ -950,6 +1071,13 @@ function tuningFormStateToSettings(form: TuningFormState): UserTuningSettings {
     }
     if (field.kind === "text") {
       next[field.key] = String(raw).trim() as never;
+      continue;
+    }
+    if (field.kind === "strategy-list") {
+      next[field.key] = String(raw)
+        .split(",")
+        .map((value) => value.trim())
+        .filter(Boolean) as never;
       continue;
     }
     const parsed = field.kind === "integer" ? parseInt(String(raw), 10) : Number(raw);
@@ -1001,6 +1129,37 @@ interface BotTradeRecord {
   confidence: number;
   timestamp: string;
   closedAt: string | null;
+}
+
+interface PaperTradeActivityResponse {
+  ok: true;
+  calendarDay: string;
+  generatedAt: string;
+  events: Array<{
+    id: string;
+    tradeId: number;
+    timestamp: string;
+    symbol: string;
+    action: string;
+    quantity: number;
+    price: number;
+    strategy: string;
+    status: string;
+    pnl: number | null;
+  }>;
+  summary: {
+    todayPnl: number;
+    openPositions: number;
+    openPaperPositions: number;
+    activeStrategies: string[];
+    activeStrategyPnl: number;
+    closedTradesToday: number;
+    expectation: {
+      status: "no_active_paper_strategy" | "collecting" | "on_track" | "watch" | "behind";
+      label: string;
+      detail: string;
+    };
+  };
 }
 
 interface AttributionBucket {
@@ -1392,6 +1551,10 @@ function formatTuningValuePreview(
     const text = String(value);
     return text.length > 72 ? `${text.slice(0, 72)}...` : text;
   }
+  if (field.kind === "strategy-list") {
+    const text = Array.isArray(value) ? value.join(", ") : String(value);
+    return text.length > 72 ? `${text.slice(0, 72)}...` : text;
+  }
   return String(value);
 }
 
@@ -1401,6 +1564,11 @@ const STRATEGY_COLORS: Record<string, string> = {
   mean_reversion: "#f59e0b",
   options: "#06b6d4",
   existing: "#6b7280",
+  relative_strength_rotation: "#22c55e",
+  opening_range_breakout: "#0ea5e9",
+  earnings_drift: "#a855f7",
+  vix_mean_reversion: "#f59e0b",
+  statistical_pairs_trading: "#14b8a6",
 };
 
 const STRATEGY_LABELS: Record<string, string> = {
@@ -1409,7 +1577,19 @@ const STRATEGY_LABELS: Record<string, string> = {
   mean_reversion: "Mean Rev.",
   options: "Options",
   existing: "Not from bot",
+  relative_strength_rotation: "Relative Strength Rotation",
+  opening_range_breakout: "Opening Range Breakout",
+  earnings_drift: "Earnings Drift",
+  vix_mean_reversion: "VIX Mean Reversion",
+  statistical_pairs_trading: "Statistical Pairs Trading",
 };
+
+const DISABLED_STRATEGY_AUDIT = [
+  { strategy: "mean_reversion", label: "mean_reversion", trades: 337, winRate: 0.251, pnl: -12314, status: "DISABLED" },
+  { strategy: "momentum", label: "momentum", trades: 739, winRate: 0.337, pnl: -2254, status: "DISABLED" },
+  { strategy: "options", label: "options", trades: 226, winRate: 0.195, pnl: -2871, status: "SUSPENDED" },
+  { strategy: "sentiment", label: "sentiment", trades: 284, winRate: 0.13, pnl: -2049, status: "DISABLED" },
+];
 
 const POSITION_SOURCE_COLORS: Record<string, string> = {
   bot: "#22c55e",
@@ -1456,6 +1636,79 @@ function getRegimeBadgeClass(
   return "border-slate-500/30 bg-slate-500/10 text-slate-500";
 }
 
+function getResearchTrendTone(trend: CurrentResearchRegime["trend"]): string {
+  if (trend === "bull") return "border-green-500/30 bg-green-500/10 text-green-500";
+  if (trend === "bear") return "border-red-500/30 bg-red-500/10 text-red-500";
+  if (trend === "sideways") return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  return "border-border/50 bg-muted/20 text-muted-foreground";
+}
+
+function getResearchVolatilityTone(volatility: CurrentResearchRegime["volatility"]): string {
+  if (volatility === "crisis") return "border-red-500/40 bg-red-500/10 text-red-500";
+  if (volatility === "elevated") return "border-orange-500/30 bg-orange-500/10 text-orange-500";
+  if (volatility === "normal") return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  if (volatility === "low") return "border-sky-500/30 bg-sky-500/10 text-sky-500";
+  return "border-border/50 bg-muted/20 text-muted-foreground";
+}
+
+function getResearchBreadthTone(breadth: CurrentResearchRegime["breadth"]): string {
+  if (breadth === "expanding") return "border-green-500/30 bg-green-500/10 text-green-500";
+  if (breadth === "contracting") return "border-red-500/30 bg-red-500/10 text-red-500";
+  if (breadth === "neutral") return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  return "border-border/50 bg-muted/20 text-muted-foreground";
+}
+
+function getResearchPanelClass(regime: CurrentResearchRegime | undefined): string {
+  if (regime?.volatility === "crisis") return "border-red-500/60 bg-red-500/5 animate-pulse";
+  if (regime?.trend === "unknown" || regime?.dataQuality === "insufficient") return "border-border/50 bg-muted/10";
+  return "border-border/50";
+}
+
+function formatResearchPct(value: number | null | undefined): string {
+  if (value == null) return "—";
+  return `${Math.round(value * 100)}%`;
+}
+
+function formatResearchStrategy(strategy: string): string {
+  return STRATEGY_LABELS[strategy] ?? strategy;
+}
+
+function getPipelineStatusMeta(status: ResearchPipelineStatus): { label: string; className: string } {
+  if (status === "queued") return { label: "QUEUED", className: "border-blue-500/30 bg-blue-500/10 text-blue-500" };
+  if (status === "blocked") return { label: "BLOCKED", className: "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500" };
+  if (status === "waiting") return { label: "⏳ WAITING", className: "border-slate-500/30 bg-slate-500/10 text-slate-500" };
+  if (status === "ready") return { label: "🔵 READY", className: "border-blue-500/30 bg-blue-500/10 text-blue-500" };
+  if (status === "running") return { label: "🔄 RUNNING", className: "border-blue-500/30 bg-blue-500/10 text-blue-500" };
+  if (status === "backtest_ok") return { label: "✅ BACKTEST OK", className: "border-green-500/30 bg-green-500/10 text-green-500" };
+  if (status === "backtest_fail") return { label: "❌ BACKTEST FAIL", className: "border-red-500/30 bg-red-500/10 text-red-500" };
+  if (status === "wf_ok") return { label: "✅ WF OK", className: "border-green-500/30 bg-green-500/10 text-green-500" };
+  if (status === "wf_fail") return { label: "❌ WF FAIL", className: "border-red-500/30 bg-red-500/10 text-red-500" };
+  if (status === "tournament") return { label: "🏆 TOURNAMENT", className: "border-purple-500/30 bg-purple-500/10 text-purple-500" };
+  if (status === "paper_queue") return { label: "📋 PAPER QUEUE", className: "border-cyan-500/30 bg-cyan-500/10 text-cyan-500" };
+  if (status === "paper_active") return { label: "🟢 PAPER ACTIVE", className: "border-green-500/30 bg-green-500/10 text-green-500" };
+  return { label: "⛔ SUSPENDED", className: "border-red-500/30 bg-red-500/10 text-red-500" };
+}
+
+function getPaperExpectationClass(status: PaperTradeActivityResponse["summary"]["expectation"]["status"]): string {
+  if (status === "on_track") return "border-green-500/30 bg-green-500/10 text-green-500";
+  if (status === "watch" || status === "collecting") return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  if (status === "behind") return "border-red-500/30 bg-red-500/10 text-red-500";
+  return "border-border/50 bg-muted/20 text-muted-foreground";
+}
+
+function getResearchDataStatusClass(ready: boolean): string {
+  return ready
+    ? "border-green-500/30 bg-green-500/10 text-green-500"
+    : "border-red-500/30 bg-red-500/10 text-red-500";
+}
+
+function getBackfillJobLabel(job: ResearchBackfillJob | null): string {
+  if (!job) return "Idle";
+  if (job.status === "running") return "Running";
+  if (job.status === "completed") return "Complete";
+  return "Failed";
+}
+
 function getSignalStatusBadgeClass(status: DashboardData["signals"][number]["status"]): string {
   if (status === "executed") return "border-green-500/30 bg-green-500/10 text-green-500";
   if (status === "filtered") return "border-red-500/30 bg-red-500/10 text-red-500";
@@ -1470,6 +1723,30 @@ function getSignalStatusLabel(status: DashboardData["signals"][number]["status"]
   if (status === "filtered") return "Filtered";
   if (status === "execution_blocked") return "Execution Blocked";
   return "Candidate";
+}
+
+function getKronosBadgeClass(kronos: DashboardData["signals"][number]["kronos"]): string {
+  if (!kronos || kronos.status === "disabled") return "border-border/50 bg-muted/20 text-muted-foreground";
+  if (kronos.gateAction === "block" || kronos.status === "disagree") return "border-red-500/30 bg-red-500/10 text-red-500";
+  if (kronos.gateAction === "execution_blocked" || kronos.status === "unavailable" || kronos.status === "insufficient_context") {
+    return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-500";
+  }
+  if (kronos.status === "agree") return "border-green-500/30 bg-green-500/10 text-green-500";
+  return "border-blue-500/30 bg-blue-500/10 text-blue-500";
+}
+
+function getKronosLabel(kronos: DashboardData["signals"][number]["kronos"]): string {
+  if (!kronos) return "None";
+  if (kronos.status === "insufficient_context") return "Context";
+  if (kronos.status === "unavailable") return "Down";
+  return kronos.status ? kronos.status.replace("_", " ") : "None";
+}
+
+function getKronosTitle(kronos: DashboardData["signals"][number]["kronos"]): string {
+  if (!kronos) return "No Kronos snapshot";
+  const directional = kronos.directionalReturnPct == null ? "n/a" : `${(kronos.directionalReturnPct * 100).toFixed(2)}%`;
+  const edge = kronos.edgeAtr == null ? "n/a" : kronos.edgeAtr.toFixed(2);
+  return `${kronos.model ?? "Kronos"} ${kronos.timeframe ?? ""} ${kronos.gateAction ?? ""} | directional ${directional} | edge ${edge} ATR | ${kronos.reason ?? ""}`;
 }
 
 function getRelativeStrengthBadgeClass(tier: DashboardData["signals"][number]["relativeStrengthTier"]): string {
@@ -1616,6 +1893,103 @@ export default function Dashboard() {
     refetchIntervalInBackground: false,
   });
 
+  const { data: currentResearchRegime = EMPTY_CURRENT_RESEARCH_REGIME } = useQuery<CurrentResearchRegime>({
+    queryKey: ["/api/research/current-regime"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/research/current-regime");
+      return res.json();
+    },
+    placeholderData: (previousData) => previousData,
+    staleTime: 60_000,
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
+  });
+
+  const { data: researchPipeline } = useQuery<ResearchPipelineStatusResponse>({
+    queryKey: ["/api/research/strategy-pipeline"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/research/strategy-pipeline");
+      return res.json();
+    },
+    placeholderData: (previousData) => previousData,
+    staleTime: 60_000,
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
+  });
+
+  const { data: researchDataStatus } = useQuery<ResearchDataStatusResponse>({
+    queryKey: ["/api/research/pipeline-status"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/research/pipeline-status");
+      return res.json();
+    },
+    placeholderData: (previousData) => previousData,
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  });
+
+  const { data: researchBackfillStatus } = useQuery<ResearchBackfillStatusResponse>({
+    queryKey: ["/api/research/backfill/status"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/research/backfill/status");
+      return res.json();
+    },
+    placeholderData: (previousData) => previousData,
+    staleTime: 5_000,
+    refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
+  });
+
+  const startResearchBackfill = useMutation({
+    mutationFn: async (type: "30min" | "vix" | "earnings") => {
+      const res = await apiRequest("POST", `/api/research/backfill/${type}`);
+      return res.json();
+    },
+    onSuccess: async (_payload, type) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["/api/research/backfill/status"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/research/pipeline-status"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/research/strategy-pipeline"] }),
+      ]);
+      toast({
+        title: "Backfill started",
+        description: `${type === "30min" ? "30Min bars" : type === "vix" ? "VIX history" : "Earnings events"} job is running in the background.`,
+      });
+    },
+    onError: (error: Error) => {
+      toast({
+        title: "Backfill failed to start",
+        description: error.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const runStrategyBacktest = useMutation({
+    mutationFn: async (strategyName: string) => {
+      const res = await apiRequest("POST", `/api/research/strategy-pipeline/${encodeURIComponent(strategyName)}/run-backtest`, {
+        strategy: strategyName,
+      });
+      return res.json();
+    },
+    onSuccess: async (payload: { runId?: number; jobId?: number }, strategyName) => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/research/strategy-pipeline"] });
+      toast({
+        title: "Backtest queued",
+        description: `${formatResearchStrategy(strategyName)} job ${payload.runId ?? payload.jobId ?? ""}`.trim(),
+      });
+    },
+    onError: async (error: Error) => {
+      await queryClient.invalidateQueries({ queryKey: ["/api/research/strategy-pipeline"] });
+      toast({
+        title: "Backtest not queued",
+        description: error.message,
+        variant: "destructive",
+      });
+    },
+  });
+
   // Bot trades opened on the selected Toronto calendar day
   const { data: botTrades } = useQuery<BotTradeRecord[]>({
     queryKey: ["/api/trades", signalsTradesDay],
@@ -1627,6 +2001,39 @@ export default function Dashboard() {
     placeholderData: (previousData) => previousData,
     staleTime: 30_000,
     refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  });
+
+  const emptyPaperTradeActivity: PaperTradeActivityResponse = {
+    ok: true,
+    calendarDay: signalsTradesDay,
+    generatedAt: new Date(0).toISOString(),
+    events: [],
+    summary: {
+      todayPnl: 0,
+      openPositions: 0,
+      openPaperPositions: 0,
+      activeStrategies: [],
+      activeStrategyPnl: 0,
+      closedTradesToday: 0,
+      expectation: {
+        status: "no_active_paper_strategy",
+        label: "LOADING",
+        detail: "",
+      },
+    },
+  };
+
+  const { data: paperTradeActivity = emptyPaperTradeActivity } = useQuery<PaperTradeActivityResponse>({
+    queryKey: ["/api/research/paper-trade-activity", signalsTradesDay],
+    queryFn: async () => {
+      const q = `?day=${encodeURIComponent(signalsTradesDay)}&limit=8`;
+      const res = await apiRequest("GET", `/api/research/paper-trade-activity${q}`);
+      return res.json();
+    },
+    placeholderData: (previousData) => previousData,
+    staleTime: 15_000,
+    refetchInterval: 15_000,
     refetchIntervalInBackground: false,
   });
 
@@ -2200,6 +2607,87 @@ export default function Dashboard() {
   const sentimentHighlights = Object.values(watchlistSentiment ?? {})
     .sort((a, b) => Math.abs(b.score) - Math.abs(a.score))
     .slice(0, 6);
+  const researchPipelineStrategies = researchPipeline?.strategies ?? [
+    {
+      strategyName: "relative_strength_rotation",
+      label: "Relative Strength Rotation",
+      status: currentResearchRegime?.dataQuality === "insufficient" ? "waiting" : "ready",
+      nextActionRequired: currentResearchRegime?.dataQuality === "insufficient" ? "Need daily bars" : "Run backtest",
+      missingData: currentResearchRegime?.dataQuality === "insufficient" ? ["daily_bars"] : [],
+      blockingReason: null,
+    },
+    {
+      strategyName: "opening_range_breakout",
+      label: "Opening Range Breakout",
+      status: "waiting",
+      nextActionRequired: "Need 30min bars",
+      missingData: ["30min_bars"],
+      blockingReason: null,
+    },
+    {
+      strategyName: "earnings_drift",
+      label: "Earnings Drift",
+      status: "waiting",
+      nextActionRequired: "Need earnings events",
+      missingData: ["earnings_events"],
+      blockingReason: null,
+    },
+    {
+      strategyName: "vix_mean_reversion",
+      label: "VIX Mean Reversion",
+      status: currentResearchRegime?.missingData?.includes("vix_bars") ? "waiting" : "ready",
+      nextActionRequired: currentResearchRegime?.missingData?.includes("vix_bars") ? "Need VIX" : "Run backtest",
+      missingData: currentResearchRegime?.missingData?.includes("vix_bars") ? ["vix_bars"] : [],
+      blockingReason: null,
+    },
+    {
+      strategyName: "statistical_pairs_trading",
+      label: "Statistical Pairs Trading",
+      status: currentResearchRegime?.dataQuality === "insufficient" ? "waiting" : "ready",
+      nextActionRequired: currentResearchRegime?.dataQuality === "insufficient" ? "Need daily bars" : "Run backtest",
+      missingData: currentResearchRegime?.dataQuality === "insufficient" ? ["daily_bars"] : [],
+      blockingReason: null,
+    },
+  ] satisfies ResearchPipelineStrategy[];
+  const researchPipelineMissingData = Array.from(
+    new Set(researchPipelineStrategies.flatMap((strategy) => strategy.missingData)),
+  );
+  const dataAvailability = researchDataStatus?.dataAvailability;
+  const researchDataRows = [
+    {
+      label: "Daily bars",
+      rows: dataAvailability?.dailyBars.rows ?? 0,
+      symbols: dataAvailability?.dailyBars.symbols ?? null,
+      ready: dataAvailability?.dailyBars.ready ?? false,
+    },
+    {
+      label: "30Min bars",
+      rows: dataAvailability?.thirtyMinuteBars.rows ?? 0,
+      symbols: dataAvailability?.thirtyMinuteBars.symbols ?? null,
+      ready: dataAvailability?.thirtyMinuteBars.ready ?? false,
+    },
+    {
+      label: "5Min bars",
+      rows: dataAvailability?.fiveMinuteBars.rows ?? 0,
+      symbols: dataAvailability?.fiveMinuteBars.symbols ?? null,
+      ready: dataAvailability?.fiveMinuteBars.ready ?? false,
+    },
+    {
+      label: "VIX history",
+      rows: dataAvailability?.vixBars.rows ?? 0,
+      symbols: null,
+      ready: dataAvailability?.vixBars.ready ?? false,
+    },
+    {
+      label: "Earnings events",
+      rows: dataAvailability?.earningsEvents.rows ?? 0,
+      symbols: null,
+      ready: dataAvailability?.earningsEvents.ready ?? false,
+    },
+  ];
+  const backfill30MinJob = researchBackfillStatus?.jobs["30min"] ?? null;
+  const backfillVixJob = researchBackfillStatus?.jobs.vix ?? null;
+  const backfillEarningsJob = researchBackfillStatus?.jobs.earnings ?? null;
 
   return (
     <div className="min-h-screen bg-background">
@@ -2404,6 +2892,466 @@ export default function Dashboard() {
             </CardContent>
           </Card>
         </div>
+
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+          <DisabledStrategiesPanel />
+          <DataStatusPanel
+            generatedAt={researchDataStatus?.generatedAt ?? null}
+            rows={researchDataRows}
+            jobs={{
+              "30min": backfill30MinJob,
+              vix: backfillVixJob,
+              earnings: backfillEarningsJob,
+            }}
+            isBackfillPending={startResearchBackfill.isPending}
+            onBackfill={(type) => startResearchBackfill.mutate(type)}
+            formatTimestampAge={formatTimestampAge}
+          />
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(320px,0.9fr)_minmax(420px,1.1fr)]">
+          <MarketRegimePanel
+            regime={currentResearchRegime}
+            formatTimestampAge={formatTimestampAge}
+            formatStrategy={formatResearchStrategy}
+          />
+          <ResearchPipelinePanel
+            generatedAt={researchPipeline?.generatedAt ?? null}
+            strategies={researchPipelineStrategies}
+            missingData={researchPipelineMissingData}
+            strategyColors={STRATEGY_COLORS}
+            isRunPending={runStrategyBacktest.isPending}
+            onRunBacktest={(strategyName) => runStrategyBacktest.mutate(strategyName)}
+            formatTimestampAge={formatTimestampAge}
+          />
+        </div>
+
+        <PaperTradeActivityPanel
+          activity={paperTradeActivity}
+          calendarDay={signalsTradesDay}
+          strategyColors={STRATEGY_COLORS}
+          strategyLabels={STRATEGY_LABELS}
+          formatTime={formatTime}
+          formatQuantity={formatTradeQuantity}
+          formatCurrency={formatCurrency}
+        />
+
+        {false && currentResearchRegime && paperTradeActivity && (
+        <>
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+          <Card className="border-border/50" data-testid="disabled-strategies-audit-panel">
+            <CardHeader className="py-3 px-4">
+              <CardTitle className="text-sm font-medium">Disabled Strategies</CardTitle>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                Historical evidence behind the current kill switches.
+              </p>
+            </CardHeader>
+            <CardContent className="px-4 pb-4">
+              <div className="overflow-x-auto rounded-lg border border-border/50">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-border/50 bg-muted/20">
+                      <th className="p-3 text-left font-medium text-muted-foreground">Strategy</th>
+                      <th className="p-3 text-right font-medium text-muted-foreground">Trades</th>
+                      <th className="p-3 text-right font-medium text-muted-foreground">Win%</th>
+                      <th className="p-3 text-right font-medium text-muted-foreground">P&amp;L</th>
+                      <th className="p-3 text-left font-medium text-muted-foreground">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {DISABLED_STRATEGY_AUDIT.map((row) => (
+                      <tr key={row.strategy} className="border-b border-border/30 last:border-b-0">
+                        <td className="p-3 font-medium">{row.label}</td>
+                        <td className="p-3 text-right tabular-nums">{row.trades.toLocaleString()}</td>
+                        <td className="p-3 text-right tabular-nums">{formatRatioPctCompact(row.winRate)}</td>
+                        <td className="p-3 text-right tabular-nums text-loss">{formatCurrency(row.pnl)}</td>
+                        <td className="p-3">
+                          <Badge
+                            variant="outline"
+                            className={`text-[10px] ${row.status === "SUSPENDED" ? "border-amber-500/30 text-amber-600 dark:text-amber-500" : "border-red-500/30 text-red-500"}`}
+                          >
+                            {row.status}
+                          </Badge>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="mt-3 rounded-lg border border-border/50 bg-muted/10 p-3 text-xs">
+                <p className="font-medium text-foreground">Options: Suspended - no validated native strategy</p>
+                <p className="mt-1 text-muted-foreground">Re-enable: only via validated walk-forward result and paper activation gate.</p>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className="border-border/50" data-testid="research-data-status-panel">
+            <CardHeader className="py-3 px-4">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <CardTitle className="text-sm font-medium">Research Data Status</CardTitle>
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    Data readiness for candidate strategy research.
+                  </p>
+                </div>
+                <span className="text-[10px] text-muted-foreground">
+                  Updated {formatTimestampAge(researchDataStatus?.generatedAt ?? null)}
+                </span>
+              </div>
+            </CardHeader>
+            <CardContent className="px-4 pb-4">
+              <div className="space-y-2">
+                {researchDataRows.map((row) => (
+                  <div key={row.label} className="grid grid-cols-[120px_1fr_auto] items-center gap-3 rounded-lg border border-border/50 bg-muted/10 px-3 py-2 text-xs">
+                    <span className="font-medium">{row.label}</span>
+                    <span className="text-muted-foreground tabular-nums">
+                      {row.rows.toLocaleString()} rows{row.symbols == null ? "" : ` · ${row.symbols.toLocaleString()} symbols`}
+                    </span>
+                    <Badge variant="outline" className={`text-[10px] ${getResearchDataStatusClass(row.ready)}`}>
+                      {row.ready ? "READY" : "MISSING"}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={startResearchBackfill.isPending || backfill30MinJob?.status === "running"}
+                  onClick={() => startResearchBackfill.mutate("30min")}
+                >
+                  Backfill 30Min
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={startResearchBackfill.isPending || backfillVixJob?.status === "running"}
+                  onClick={() => startResearchBackfill.mutate("vix")}
+                >
+                  Backfill VIX
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={startResearchBackfill.isPending || backfillEarningsJob?.status === "running"}
+                  onClick={() => startResearchBackfill.mutate("earnings")}
+                >
+                  Backfill Earnings
+                </Button>
+              </div>
+
+              <div className="mt-3 grid gap-2 text-[11px] md:grid-cols-3">
+                {[
+                  { label: "30Min", strategy: "Opening Range Breakout", job: backfill30MinJob },
+                  { label: "VIX", strategy: "VIX Mean Reversion", job: backfillVixJob },
+                  { label: "Earnings", strategy: "Earnings Drift (PEAD)", job: backfillEarningsJob },
+                ].map((item) => (
+                  <div key={item.label} className="rounded-lg border border-border/50 bg-background/40 p-3">
+                    <p className="font-medium">{item.label}</p>
+                    <p className="mt-1 text-muted-foreground">{item.strategy}</p>
+                    <p className="mt-2 text-[10px] text-muted-foreground">
+                      Job: {getBackfillJobLabel(item.job)}
+                      {item.job?.lastMessage ? ` · ${item.job.lastMessage}` : ""}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(320px,0.9fr)_minmax(420px,1.1fr)]">
+          <Card className={getResearchPanelClass(currentResearchRegime)} data-testid="market-regime-panel">
+            <CardHeader className="py-3 px-4">
+              <div className="flex items-center justify-between gap-3">
+                <CardTitle className="text-sm font-medium">Market Regime</CardTitle>
+                <Badge variant="outline" className="text-[10px] uppercase">
+                  {currentResearchRegime?.dataQuality ?? "loading"}
+                </Badge>
+              </div>
+            </CardHeader>
+            <CardContent className="px-4 pb-4">
+              {!currentResearchRegime ? (
+                <div className="rounded-lg border border-border/50 bg-muted/20 p-4 text-sm text-muted-foreground">
+                  Loading regime inputs...
+                </div>
+              ) : currentResearchRegime.dataQuality === "insufficient" || currentResearchRegime.trend === "unknown" ? (
+                <div className="space-y-3">
+                  <div className="rounded-lg border border-border/50 bg-muted/20 p-4">
+                    <div className="flex items-center gap-2">
+                      <Badge variant="outline" className={getResearchTrendTone("unknown")}>
+                        DATA NEEDED
+                      </Badge>
+                      <span className="text-sm font-medium">Regime unknown</span>
+                    </div>
+                    <p className="mt-2 text-xs text-muted-foreground">
+                      {currentResearchRegime.message ?? "Run backfill scripts before regime detection is reliable"}
+                    </p>
+                  </div>
+                  {currentResearchRegime.missingData && currentResearchRegime.missingData.length > 0 ? (
+                    <div className="flex flex-wrap gap-2">
+                      {currentResearchRegime.missingData.map((item) => (
+                        <Badge key={item} variant="outline" className="text-[10px] text-muted-foreground">
+                          {item.replace(/_/g, " ")}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="rounded-lg border border-border/50 bg-muted/10 p-3">
+                      <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Trend</p>
+                      <Badge variant="outline" className={`mt-2 text-[10px] ${getResearchTrendTone(currentResearchRegime.trend)}`}>
+                        {currentResearchRegime.trend === "bull" ? "BULL" : currentResearchRegime.trend === "bear" ? "BEAR" : "SIDEWAYS"}
+                      </Badge>
+                      <p className="mt-2 text-[10px] text-muted-foreground">
+                        20MA {currentResearchRegime.spyAbove20MA ? "above" : "below"} / 50MA {currentResearchRegime.spyAbove50MA ? "above" : "below"}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-border/50 bg-muted/10 p-3">
+                      <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Volatility</p>
+                      <Badge variant="outline" className={`mt-2 text-[10px] ${getResearchVolatilityTone(currentResearchRegime.volatility)}`}>
+                        {(currentResearchRegime.volatility ?? "unknown").toUpperCase()}
+                      </Badge>
+                      <p className="mt-2 text-[10px] text-muted-foreground">
+                        VIX {currentResearchRegime.vix == null ? "—" : currentResearchRegime.vix.toFixed(1)}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-border/50 bg-muted/10 p-3">
+                      <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Breadth</p>
+                      <Badge variant="outline" className={`mt-2 text-[10px] ${getResearchBreadthTone(currentResearchRegime.breadth)}`}>
+                        {(currentResearchRegime.breadth ?? "unknown").toUpperCase()}
+                      </Badge>
+                      <p className="mt-2 text-[10px] text-muted-foreground">
+                        {formatResearchPct(currentResearchRegime.breadthPct)} above MA
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                      <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Active For</p>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {(currentResearchRegime.recommendedStrategies ?? []).length === 0 ? (
+                          <span className="text-xs text-muted-foreground">Cash only</span>
+                        ) : (
+                          (currentResearchRegime.recommendedStrategies ?? []).map((strategy) => (
+                            <Badge key={strategy} variant="outline" className="text-[10px] border-green-500/30 bg-green-500/10 text-green-500">
+                              {formatResearchStrategy(strategy)}
+                            </Badge>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border/50 bg-background/40 p-3">
+                      <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Avoid</p>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {(currentResearchRegime.avoidStrategies ?? []).length === 0 ? (
+                          <span className="text-xs text-muted-foreground">No explicit avoids</span>
+                        ) : (
+                          (currentResearchRegime.avoidStrategies ?? []).map((strategy) => (
+                            <Badge key={strategy} variant="outline" className="text-[10px] border-red-500/30 bg-red-500/10 text-red-500">
+                              {formatResearchStrategy(strategy)}
+                            </Badge>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <p className="text-[10px] text-muted-foreground">
+                    Updated {formatTimestampAge(currentResearchRegime.computedAt)}
+                  </p>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card className="border-border/50" data-testid="research-pipeline-panel">
+            <CardHeader className="py-3 px-4">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <CardTitle className="text-sm font-medium">Strategy Research Pipeline</CardTitle>
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    Data readiness and next validation step for candidate strategies.
+                  </p>
+                </div>
+                <span className="text-[10px] text-muted-foreground">
+                  Updated {formatTimestampAge(researchPipeline?.generatedAt ?? null)}
+                </span>
+              </div>
+            </CardHeader>
+            <CardContent className="px-4 pb-4">
+              <div className="overflow-x-auto rounded-lg border border-border/50">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-border/50 bg-muted/20">
+                      <th className="p-3 text-left font-medium text-muted-foreground">Strategy</th>
+                      <th className="p-3 text-left font-medium text-muted-foreground">Status</th>
+                      <th className="p-3 text-left font-medium text-muted-foreground">Next Step</th>
+                      <th className="p-3 text-right font-medium text-muted-foreground">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {researchPipelineStrategies.map((row) => {
+                      const status = getPipelineStatusMeta(row.status);
+                      return (
+                        <tr key={row.strategyName} className="border-b border-border/30 last:border-b-0">
+                          <td className="p-3">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className="h-2.5 w-2.5 rounded-full"
+                                style={{ backgroundColor: STRATEGY_COLORS[row.strategyName] ?? "#6b7280" }}
+                              />
+                              <span className="font-medium">{row.label}</span>
+                            </div>
+                          </td>
+                          <td className="p-3">
+                            <Badge variant="outline" className={`text-[10px] ${status.className}`}>
+                              {status.label}
+                            </Badge>
+                          </td>
+                          <td className="p-3 text-muted-foreground">
+                            <div className="flex flex-col gap-1">
+                              <span>{row.nextActionRequired}</span>
+                              {row.blockingReason ? (
+                                <span className="text-[10px] text-amber-600 dark:text-amber-500">{row.blockingReason}</span>
+                              ) : null}
+                            </div>
+                          </td>
+                          <td className="p-3 text-right">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={runStrategyBacktest.isPending || row.status === "queued" || row.status === "running"}
+                              onClick={() => runStrategyBacktest.mutate(row.strategyName)}
+                            >
+                              {runStrategyBacktest.isPending ? "Starting" : "Run"}
+                            </Button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" onClick={() => { window.location.href = "/backtest"; }}>
+                  Run Backtest
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => { window.location.href = "/backtest"; }}>
+                  Run Walk-Forward
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => { window.location.href = "/backtest"; }}>
+                  View Results
+                </Button>
+              </div>
+              {researchPipeline ? (
+                <div className="mt-3 flex flex-wrap gap-2 text-[10px] text-muted-foreground">
+                  {researchPipelineMissingData.length > 0 ? (
+                    <span>Missing data: {researchPipelineMissingData.join(", ")}</span>
+                  ) : (
+                    <span>All tracked candidate data requirements are currently satisfied.</span>
+                  )}
+                </div>
+              ) : null}
+            </CardContent>
+          </Card>
+        </div>
+
+        <Card className="border-border/50" data-testid="paper-trade-activity-panel">
+          <CardHeader className="py-3 px-4">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <CardTitle className="text-sm font-medium">Paper Trade Activity</CardTitle>
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  Entries and exits from the paper trade ledger for {signalsTradesDay}.
+                </p>
+              </div>
+              <Badge
+                variant="outline"
+                className={`text-[10px] ${getPaperExpectationClass(paperTradeActivity?.summary.expectation.status ?? "no_active_paper_strategy")}`}
+              >
+                {paperTradeActivity?.summary.expectation.label ?? "LOADING"}
+              </Badge>
+            </div>
+          </CardHeader>
+          <CardContent className="px-4 pb-4">
+            {!paperTradeActivity ? (
+              <div className="rounded-lg border border-border/50 bg-muted/20 p-6 text-sm text-muted-foreground">
+                Loading paper trade activity...
+              </div>
+            ) : paperTradeActivity.events.length === 0 ? (
+              <div className="rounded-lg border border-border/50 bg-muted/20 p-6 text-sm text-muted-foreground">
+                No paper trade activity for this day yet. Once a validated strategy is activated, entries and exits will appear here.
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-lg border border-border/50">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-border/50 bg-muted/20">
+                      <th className="p-3 text-left font-medium text-muted-foreground">Time</th>
+                      <th className="p-3 text-left font-medium text-muted-foreground">Symbol</th>
+                      <th className="p-3 text-left font-medium text-muted-foreground">Action</th>
+                      <th className="p-3 text-right font-medium text-muted-foreground">Qty</th>
+                      <th className="p-3 text-right font-medium text-muted-foreground">Price</th>
+                      <th className="p-3 text-left font-medium text-muted-foreground">Strategy</th>
+                      <th className="p-3 text-right font-medium text-muted-foreground">P&amp;L</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {paperTradeActivity.events.map((event) => (
+                      <tr key={event.id} className="border-b border-border/30 last:border-b-0">
+                        <td className="p-3 text-muted-foreground tabular-nums">{formatTime(event.timestamp)}</td>
+                        <td className="p-3 font-medium">{event.symbol}</td>
+                        <td className="p-3">
+                          <Badge
+                            variant="outline"
+                            className={`text-[10px] ${event.action.startsWith("BUY") ? "border-green-500/30 text-green-500" : "border-red-500/30 text-red-500"}`}
+                          >
+                            {event.action}
+                          </Badge>
+                        </td>
+                        <td className="p-3 text-right tabular-nums">{formatTradeQuantity(event.quantity)}</td>
+                        <td className="p-3 text-right tabular-nums">{formatCurrency(event.price)}</td>
+                        <td className="p-3">
+                          <Badge variant="secondary" className="text-[10px]" style={{ color: STRATEGY_COLORS[event.strategy] }}>
+                            {STRATEGY_LABELS[event.strategy] ?? event.strategy}
+                          </Badge>
+                        </td>
+                        <td className={`p-3 text-right tabular-nums ${event.pnl == null ? "text-muted-foreground" : event.pnl >= 0 ? "text-profit" : "text-loss"}`}>
+                          {event.pnl == null ? "-" : formatCurrency(event.pnl)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <div className="mt-3 grid gap-3 md:grid-cols-3">
+              <div className="rounded-lg border border-border/50 bg-muted/10 p-3 text-[11px]">
+                <p className="text-muted-foreground">Today</p>
+                <p className={`mt-1 text-lg font-semibold tabular-nums ${(paperTradeActivity?.summary.todayPnl ?? 0) >= 0 ? "text-profit" : "text-loss"}`}>
+                  {formatCurrency(paperTradeActivity?.summary.todayPnl ?? 0)}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border/50 bg-muted/10 p-3 text-[11px]">
+                <p className="text-muted-foreground">Open Positions</p>
+                <p className="mt-1 text-lg font-semibold tabular-nums">{paperTradeActivity?.summary.openPaperPositions ?? 0}</p>
+              </div>
+              <div className="rounded-lg border border-border/50 bg-muted/10 p-3 text-[11px]">
+                <p className="text-muted-foreground">Strategy P&amp;L vs Walk-Forward</p>
+                <p className="mt-1 text-sm font-medium">{paperTradeActivity?.summary.expectation.label ?? "Loading"}</p>
+                <p className="mt-1 text-[10px] text-muted-foreground">{paperTradeActivity?.summary.expectation.detail ?? ""}</p>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+        </>
+        )}
 
         {/* Charts Row */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -2626,6 +3574,25 @@ export default function Dashboard() {
           {/* Stock Positions */}
           <TabsContent value="positions" className="mt-3">
             <div className="space-y-4">
+            {riskSummary.legacyPositionsWindingDown.active ? (
+              <div className="flex flex-col gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                  <div>
+                    <p className="font-medium text-foreground">Legacy positions winding down</p>
+                    <p className="text-muted-foreground">
+                      {riskSummary.legacyPositionsWindingDown.count} open from disabled strategies
+                      {riskSummary.legacyPositionsWindingDown.strategies.length > 0
+                        ? ` (${riskSummary.legacyPositionsWindingDown.strategies.join(", ")})`
+                        : ""}
+                    </p>
+                  </div>
+                </div>
+                <div className={`tabular-nums font-semibold ${riskSummary.legacyPositionsWindingDown.unrealizedPnl >= 0 ? "text-profit" : "text-loss"}`}>
+                  {formatCurrency(riskSummary.legacyPositionsWindingDown.unrealizedPnl)}
+                </div>
+              </div>
+            ) : null}
             <div className="grid grid-cols-2 xl:grid-cols-7 gap-3">
               <Card className="border-border/50">
                 <CardContent className="p-4">
@@ -4044,6 +5011,7 @@ export default function Dashboard() {
                           <th className="text-left p-3 text-muted-foreground font-medium">Strength</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Status</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">ML</th>
+                          <th className="text-left p-3 text-muted-foreground font-medium">Kronos</th>
                           <th className="text-left p-3 text-muted-foreground font-medium">Reason</th>
                         </tr>
                       </thead>
@@ -4126,6 +5094,15 @@ export default function Dashboard() {
                                   {(sig.mlProbability * 100).toFixed(0)}%
                                 </Badge>
                               )}
+                            </td>
+                            <td className="p-3">
+                              <Badge
+                                variant="outline"
+                                title={getKronosTitle(sig.kronos)}
+                                className={`text-[10px] uppercase ${getKronosBadgeClass(sig.kronos)}`}
+                              >
+                                {getKronosLabel(sig.kronos)}
+                              </Badge>
                             </td>
                             <td
                               className="p-3 text-muted-foreground max-w-[420px] truncate"

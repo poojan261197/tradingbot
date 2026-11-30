@@ -29,6 +29,7 @@ export interface PreRestartCheckReport {
   status: PreRestartStatus;
   restartRecommendation: string;
   brokerOnlyPositions: NormalizedBrokerPosition[];
+  acknowledgedExternalPositions: NormalizedBrokerPosition[];
   dbOnlyPositions: NormalizedDbPosition[];
   matchedPositions: Array<{
     symbol: string;
@@ -176,6 +177,7 @@ export async function buildPreRestartCheckReport(
     | "getTradesForTorontoDay"
     | "getCircuitBreakerState"
     | "getLatestReconciliation"
+    | "getActiveExternalBrokerPositions"
   >,
   options: BuildPreRestartCheckOptions = {},
 ): Promise<PreRestartCheckReport> {
@@ -191,12 +193,14 @@ export async function buildPreRestartCheckReport(
     todayTrades,
     circuitBreaker,
     latestReconciliation,
+    externalPositions,
     brokerPositionsRaw,
   ] = await Promise.all([
     storage.getOpenTrades(userId),
     storage.getTradesForTorontoDay(day, userId),
     storage.getCircuitBreakerState(day, userId),
     storage.getLatestReconciliation(userId),
+    storage.getActiveExternalBrokerPositions(userId),
     options.brokerPositions
       ? Promise.resolve(options.brokerPositions)
       : options.getBrokerPositions
@@ -210,10 +214,18 @@ export async function buildPreRestartCheckReport(
   const brokerBySymbol = new Map(brokerPositions.map((position) => [position.symbol, position]));
 
   const brokerOnlyPositions: NormalizedBrokerPosition[] = [];
+  const acknowledgedExternalPositions: NormalizedBrokerPosition[] = [];
   const ignoredBrokerDustPositions: NormalizedBrokerPosition[] = [];
   const matchedPositions: PreRestartCheckReport["matchedPositions"] = [];
 
   for (const brokerPosition of brokerPositions) {
+    const isAcknowledgedExternal = externalPositions.some(
+      (external) => normalizeSymbol(external.symbol) === brokerPosition.symbol,
+    );
+    if (isAcknowledgedExternal) {
+      acknowledgedExternalPositions.push(brokerPosition);
+      continue;
+    }
     const dbPosition = dbBySymbol.get(brokerPosition.symbol);
     if (!dbPosition || Math.abs(dbPosition.qty) <= POSITION_QTY_EPSILON) {
       if (isCryptoDust(brokerPosition)) {
@@ -354,6 +366,7 @@ export async function buildPreRestartCheckReport(
     status,
     restartRecommendation,
     brokerOnlyPositions,
+    acknowledgedExternalPositions,
     dbOnlyPositions,
     matchedPositions,
     ignoredBrokerDustPositions,

@@ -12,6 +12,8 @@ import {
 import { queueBacktestAutomation } from "./backtest/auto-runner";
 import { updateStrategyHealthMetrics } from "./monitoring/strategy-health";
 import { calculateStrategyAllocations } from "./portfolio/strategy-allocator";
+import { evaluateStrategyPerformance } from "./research/strategy-evaluator";
+import { runPaperOutcomeValidation } from "./research/paper-outcome-drift";
 
 type WorkerMessage =
   | { type: "started"; userId: number }
@@ -55,6 +57,7 @@ let canadaPaperTimer: ReturnType<typeof setInterval> | null = null;
 let nightlyBacktestTimer: ReturnType<typeof setInterval> | null = null;
 let strategyHealthTimer: ReturnType<typeof setInterval> | null = null;
 let strategyAllocationTimer: ReturnType<typeof setInterval> | null = null;
+let strategyEvaluationTimer: ReturnType<typeof setInterval> | null = null;
 let shuttingDown = false;
 let tradingEngine: Awaited<typeof import("./trading-engine")> | null = null;
 
@@ -161,6 +164,44 @@ function startNightlyBacktestScheduler(): void {
   console.log(`[NIGHTLY] Nightly backtest scheduler armed for ${nightlyHour}:00 Toronto time.`);
 }
 
+function startNightlyStrategyEvaluationScheduler(): void {
+  const nightlyHour = parseInt(process.env.STRATEGY_EVALUATOR_NIGHTLY_HOUR ?? "21", 10);
+  if (!Number.isFinite(nightlyHour) || nightlyHour < 0 || nightlyHour > 23) return;
+
+  let lastTriggeredDate: string | null = null;
+  strategyEvaluationTimer = setInterval(() => {
+    const now = new Date();
+    const torontoParts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Toronto",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(now);
+    const year = torontoParts.find((p) => p.type === "year")?.value ?? "";
+    const month = torontoParts.find((p) => p.type === "month")?.value ?? "";
+    const day = torontoParts.find((p) => p.type === "day")?.value ?? "";
+    const hour = Number(torontoParts.find((p) => p.type === "hour")?.value ?? "-1");
+    const dateKey = `${year}-${month}-${day}`;
+
+    if (hour === nightlyHour && lastTriggeredDate !== dateKey) {
+      lastTriggeredDate = dateKey;
+      void evaluateStrategyPerformance(userId).then(async (result) => {
+        console.log(`[EVALUATOR] Saved ${result.evaluations.length} strategy evaluations for ${result.windowDays}d window.`);
+        const validation = await runPaperOutcomeValidation(storage, userId);
+        if (validation.reports.length > 0) {
+          console.log(`[EVALUATOR] Ran paper validation for ${validation.reports.length} active paper activation(s).`);
+        }
+      }).catch((error) => {
+        console.warn(`[EVALUATOR] Nightly strategy evaluation failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+  }, 60_000);
+  strategyEvaluationTimer.unref?.();
+  console.log(`[EVALUATOR] Nightly strategy evaluator armed for ${nightlyHour}:00 Toronto time.`);
+}
+
 function startCanadaPaperRefresher(): void {
   const config = getCanadaConfig();
   if (!config.signalsEnabled) return;
@@ -209,6 +250,10 @@ async function shutdown(): Promise<void> {
     clearInterval(strategyAllocationTimer);
     strategyAllocationTimer = null;
   }
+  if (strategyEvaluationTimer) {
+    clearInterval(strategyEvaluationTimer);
+    strategyEvaluationTimer = null;
+  }
   try {
     tradingEngine?.stopTradingEngine();
     send({ type: "stopped", userId });
@@ -228,6 +273,7 @@ async function main(): Promise<void> {
   startDashboardCacheRefreshers();
   startCanadaPaperRefresher();
   startNightlyBacktestScheduler();
+  startNightlyStrategyEvaluationScheduler();
   snapshotTimer = setInterval(() => {
     void publishSnapshot();
   }, 10_000);

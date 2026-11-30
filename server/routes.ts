@@ -4,6 +4,7 @@ import { z } from "zod";
 import { spawn } from "child_process";
 import { join } from "path";
 import { CHART_PAGE_SYMBOLS } from "@shared/chart-symbols";
+import { DEFAULT_STOCK_WATCHLIST } from "./default-watchlists";
 import { isValidCalendarDayParam, torontoDayUtcRange, torontoTodayYmd } from "@shared/toronto-time";
 import { storage } from "./storage";
 import { attachChartWebSocket } from "./chart-ws";
@@ -32,6 +33,11 @@ import {
   labelPendingSignalOutcomes,
   trainSignalOpportunityModel,
 } from "./ml/signal-learning";
+import {
+  getKronosHealth,
+  readKronosConfigFromEnv,
+  requestKronosCheck,
+} from "./ml/kronos-client";
 import { buildSignalShadowReport } from "./ml/signal-shadow-report";
 import { buildSignalGateRecommendationReport } from "./ml/signal-gate-recommendations";
 import { getSignalShadowScheduler } from "./ml/signal-shadow-scheduler";
@@ -104,7 +110,7 @@ import { evaluateLiveReadiness } from "./backtest/readiness-evaluator";
 import { startBacktestRun, startWalkForwardRun, getBacktestJobStatus } from "./backtest/run-manager";
 import { generateTrainingDataFromRun } from "./backtest/training-generator";
 import { getBacktestAutomationStatus, queueBacktestAutomation, stopBacktestAutomation } from "./backtest/auto-runner";
-import type { BacktestRunKind } from "./backtest/types";
+import type { BacktestConfig, BacktestRunKind } from "./backtest/types";
 import { runTournamentFromBacktestRun } from "./research/tournament-runner";
 import {
   activatePaperStrategy,
@@ -155,6 +161,23 @@ import {
   runDataQualityReport,
 } from "./research/data-quality";
 import {
+  evaluateStrategyPerformance,
+} from "./research/strategy-evaluator";
+import {
+  buildCurrentResearchMarketRegime,
+} from "./research/regime-detector";
+import { DEFAULT_RESEARCH_STOCK_UNIVERSE } from "./research/research-universe";
+import {
+  buildResearchPipelineStatus,
+} from "./research/pipeline-status";
+import {
+  assertCandidateStrategy,
+  buildStrategyPipeline,
+  missingDataForStrategy,
+  type CandidateStrategyName,
+  type StrategyPipelineStatus,
+} from "./research/strategy-pipeline";
+import {
   buildEvidenceExportBundle,
   renderEvidenceBundleMarkdown,
 } from "./research/evidence-export";
@@ -202,6 +225,26 @@ const mlTrainBodySchema = z.object({
   backtestRunId: z.number().int().positive().optional(),
 });
 
+const kronosBarSchema = z.object({
+  t: z.string().trim().min(1),
+  o: z.number().finite().positive(),
+  h: z.number().finite().positive(),
+  l: z.number().finite().positive(),
+  c: z.number().finite().positive(),
+  v: z.number().finite().nonnegative().optional().default(0),
+});
+
+const kronosCheckBodySchema = z.object({
+  symbol: z.string().trim().min(1),
+  assetType: z.enum(["stock", "crypto"]),
+  timeframe: z.enum(["5Min", "1Day"]),
+  signalDirection: z.enum(["bullish", "bearish"]),
+  referencePrice: z.number().finite().positive(),
+  bars: z.array(kronosBarSchema).min(2).max(2048),
+  predLen: z.number().int().positive().max(500),
+  sampleCount: z.number().int().positive().max(20),
+});
+
 const signalOutcomeBackfillBodySchema = z.object({
   limit: z.number().int().positive().max(5000).optional(),
   actionableOnly: z.boolean().optional(),
@@ -220,6 +263,17 @@ const signalShadowReportBodySchema = z.object({
 const signalGateRecommendationQuerySchema = z.object({
   limit: z.coerce.number().int().positive().max(50_000).optional(),
   minClearSamples: z.coerce.number().int().positive().max(500).optional(),
+});
+
+const signalGateRecommendationActionBodySchema = z.object({
+  limit: z.number().int().positive().max(50_000).optional(),
+  minClearSamples: z.number().int().positive().max(500).optional(),
+  symbols: z.union([
+    z.string().trim().min(1),
+    z.array(z.string().trim().min(1)).min(1),
+  ]).optional(),
+  start: z.string().trim().min(1).optional(),
+  end: z.string().trim().min(1).optional(),
 });
 
 const signalModelTrainBodySchema = z.object({
@@ -308,7 +362,7 @@ const backtestConfigSchema = z.object({
   symbols: z.array(z.string().trim().min(1)).min(1).max(100),
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  strategies: z.array(z.enum(["momentum", "mean_reversion", "mean_reversion_long", "sentiment", "options", "rayner_rsi_pullback"])).min(1),
+  strategies: z.array(z.enum(["momentum", "mean_reversion", "mean_reversion_long", "sentiment", "options", "rayner_rsi_pullback", "relative_strength_rotation", "opening_range_breakout", "vix_mean_reversion", "trend_following_pullback", "qqe_ssl_hybrid", "ibs_mean_reversion", "rsi2_mean_reversion", "cumulative_rsi2_mean_reversion", "connors_3day_low", "month_turn_spy"])).min(1),
   useLatestModel: z.boolean().optional(),
   mlThreshold: z.number().min(0).max(1).optional(),
   strategyMlThresholds: z.object({
@@ -317,6 +371,11 @@ const backtestConfigSchema = z.object({
     sentiment: z.number().min(0).max(1).optional(),
     options: z.number().min(0).max(1).optional(),
     rayner_rsi_pullback: z.number().min(0).max(1).optional(),
+    relative_strength_rotation: z.number().min(0).max(1).optional(),
+    opening_range_breakout: z.number().min(0).max(1).optional(),
+    vix_mean_reversion: z.number().min(0).max(1).optional(),
+    trend_following_pullback: z.number().min(0).max(1).optional(),
+    qqe_ssl_hybrid: z.number().min(0).max(1).optional(),
   }).optional(),
   minSignalStrength: z.number().min(0).max(1).optional(),
   slippagePct: z.number().min(0).max(0.1),
@@ -341,6 +400,64 @@ const backtestConfigSchema = z.object({
   raynerEntryRsi: z.number().min(1).max(99).optional(),
   raynerExitRsi: z.number().min(1).max(99).optional(),
   raynerMaxHoldDays: z.number().int().min(1).max(60).optional(),
+  relativeStrengthLookbackDays: z.number().int().min(10).max(120).optional(),
+  relativeStrengthRankPercentile: z.number().min(0.01).max(0.5).optional(),
+  relativeStrengthMaxFiveDayRunupPct: z.number().min(0.01).max(0.5).optional(),
+  relativeStrengthMarketFilter: z.enum(["spy_above_20ma", "spy_above_50ma"]).optional(),
+  relativeStrengthMaxHoldDays: z.number().int().min(1).max(60).optional(),
+  openingRangeVolumeMultiplier: z.number().min(1).max(10).optional(),
+  openingRangeMaxWidthPct: z.number().min(0.001).max(0.1).optional(),
+  openingRangeTargetMultiple: z.number().min(0.5).max(10).optional(),
+  openingRangeRiskPerTradePct: z.number().min(0.0001).max(0.02).optional(),
+  vixRise3dPctMin: z.number().min(0.05).max(1).optional(),
+  vixLevelMin: z.number().min(10).max(100).optional(),
+  vixStopRisePct: z.number().min(0.01).max(0.5).optional(),
+  vixMaxHoldDays: z.number().int().min(1).max(30).optional(),
+  vixMaxAccountPct: z.number().min(0.001).max(0.02).optional(),
+  trendAdxMin: z.number().min(10).max(100).optional(),
+  trendPullbackLookbackDays: z.number().int().min(3).max(30).optional(),
+  trendMaxHoldDays: z.number().int().min(5).max(90).optional(),
+  trendRiskPerTradePct: z.number().min(0.001).max(0.02).optional(),
+  trendRewardRisk: z.number().min(1).max(5).optional(),
+  hybridAtrStopMultiple: z.number().min(0.5).max(5).optional(),
+  hybridMaxHoldDays: z.number().int().min(1).max(60).optional(),
+  hybridRiskPerTradePct: z.number().min(0.001).max(0.02).optional(),
+  hybridTimeframe: z.enum(["1Day", "5Min", "1Min"]).optional(),
+  hybridEntryOnSignalEdge: z.boolean().optional(),
+  ibsEntryThreshold: z.number().min(0.01).max(0.49).optional(),
+  ibsExitThreshold: z.number().min(0.51).max(0.99).optional(),
+  trendExitOnIbs: z.boolean().optional(),
+});
+
+const candidateBacktestBodySchema = z.object({
+  strategy: z.string().trim().min(1).optional(),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  symbols: z.array(z.string().trim().min(1)).min(1).max(200).optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
+});
+
+const relativeStrengthBacktestBodySchema = z.object({
+  strategy: z.literal("relative_strength_rotation"),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  symbols: z.array(z.string().trim().min(1)).min(1).max(200),
+  config: z.record(z.string(), z.unknown()).optional(),
+});
+
+const openingRangeBreakoutBacktestBodySchema = z.object({
+  strategy: z.literal("opening_range_breakout"),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  symbols: z.array(z.string().trim().min(1)).min(1).max(200),
+  config: z.record(z.string(), z.unknown()).optional(),
+});
+
+const vixMeanReversionBacktestBodySchema = z.object({
+  strategy: z.literal("vix_mean_reversion"),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  config: z.record(z.string(), z.unknown()).optional(),
 });
 
 const walkForwardConfigSchema = z.object({
@@ -1201,6 +1318,7 @@ async function buildDashboardPositionsPayload(userId: number) {
     alpacaPositions,
     alpacaAccount,
     portfolio,
+    savedTuning,
   ] = await Promise.all([
     storage.getAgentReward(userId),
     storage.getOpenTrades(userId),
@@ -1208,6 +1326,7 @@ async function buildDashboardPositionsPayload(userId: number) {
     withTimeout(alpaca.getPositions(userId).catch(() => []), DASHBOARD_BROKER_TIMEOUT_MS, []),
     withTimeout(alpaca.getAccount(userId).catch(() => null), DASHBOARD_BROKER_TIMEOUT_MS, null),
     storage.getPortfolio(userId),
+    storage.getUserTuningConfig(userId),
   ]);
 
   const visibleAlpacaPositions = alpacaPositions.filter(
@@ -1344,6 +1463,13 @@ async function buildDashboardPositionsPayload(userId: number) {
     kellyFraction: Number(process.env.KELLY_FRACTION ?? "0.3") || 0.3,
     baseMaxPositionPct: Number(process.env.TRADE_MAX_POSITION_FRACTION ?? "0.05") || 0.05,
   });
+  const disabledStrategies = new Set(
+    resolveEffectiveUserTuningSettings(savedTuning?.settingsJson).disabledStrategies
+      .map((strategy) => strategy.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const legacyPositions = positions.filter((pos) => disabledStrategies.has(pos.strategy.trim().toLowerCase()));
+  const legacyPositionsUnrealizedPnl = legacyPositions.reduce((sum, pos) => sum + pos.unrealizedPnl, 0);
   const avgDynamicStopLossPct =
     positions.length > 0
       ? positions.reduce((sum, pos) => sum + (pos.dynamicStopLossPct ?? 0), 0) / positions.length
@@ -1378,9 +1504,32 @@ async function buildDashboardPositionsPayload(userId: number) {
       kellyMultiplier: kellySnapshot.multiplier,
       kellyRecommendedMaxPositionPct: kellySnapshot.recommendedMaxPositionPct,
       kellyEnoughHistory: kellySnapshot.enoughHistory,
+      legacyPositionsWindingDown: {
+        active: legacyPositions.length > 0,
+        count: legacyPositions.length,
+        unrealizedPnl: Math.round(legacyPositionsUnrealizedPnl * 100) / 100,
+        disabledStrategies: Array.from(disabledStrategies),
+        strategies: Array.from(new Set(legacyPositions.map((pos) => pos.strategy))).sort(),
+      },
     },
     marketData,
   };
+}
+
+function ymdFromDate(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function addUtcDays(date: Date, days: number): Date {
+  const next = new Date(date);
+  next.setUTCDate(next.getUTCDate() + days);
+  return next;
+}
+
+function defaultResearchSweepDates(): { start: string; end: string } {
+  const end = addUtcDays(new Date(), -1);
+  const start = addUtcDays(end, -730);
+  return { start: ymdFromDate(start), end: ymdFromDate(end) };
 }
 
 async function buildDashboardSignalsPayload(userId: number, calendarDay: string) {
@@ -1406,10 +1555,20 @@ async function buildDashboardSignalsPayload(userId: number, calendarDay: string)
       mlDecision: normalizeMlDecision(signal.mlDecision),
       mlThreshold: signal.mlThreshold ?? null,
       mlModel: signal.mlModel ?? null,
+      kronos: extractKronosSnapshot(signal.shadowSnapshotJson),
       relativeStrengthTier: rsRankings.get(signal.symbol)?.tier ?? "neutral",
       relativeStrengthDelta: rsRankings.get(signal.symbol)?.vsSpyDelta ?? null,
     })),
   };
+}
+
+function extractKronosSnapshot(raw: string | null | undefined): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw ?? "null") as { kronos?: Record<string, unknown> | null } | null;
+    return parsed?.kronos && typeof parsed.kronos === "object" ? parsed.kronos : null;
+  } catch {
+    return null;
+  }
 }
 
 async function buildDashboardAnalyticsPayload(userId: number) {
@@ -1458,6 +1617,404 @@ function parseJsonColumn<T>(value: string | null | undefined): T | null {
     return JSON.parse(value) as T;
   } catch {
     return null;
+  }
+}
+
+const candidateBacktestRunnerBlockers: Record<CandidateStrategyName, string | null> = {
+  relative_strength_rotation: null,
+  opening_range_breakout: null,
+  earnings_drift: "Backtest runner not implemented for earnings_drift",
+  vix_mean_reversion: null,
+  trend_following_pullback: null,
+  qqe_ssl_hybrid: null,
+  ibs_mean_reversion: null,
+  rsi2_mean_reversion: null,
+  cumulative_rsi2_mean_reversion: null,
+  connors_3day_low: null,
+  month_turn_spy: null,
+  statistical_pairs_trading: "Backtest runner not implemented for statistical_pairs_trading",
+};
+
+function toFiniteNumber(value: unknown, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function defaultCandidateDates(): { startDate: string; endDate: string } {
+  const end = new Date();
+  const start = new Date(end);
+  start.setUTCMonth(start.getUTCMonth() - 18);
+  return {
+    startDate: start.toISOString().slice(0, 10),
+    endDate: end.toISOString().slice(0, 10),
+  };
+}
+
+function buildRelativeStrengthBacktestConfig(params: {
+  startDate?: string;
+  endDate?: string;
+  symbols?: string[];
+  config?: Record<string, unknown>;
+}): BacktestConfig {
+  const dates = defaultCandidateDates();
+  const input = params.config ?? {};
+  const marketFilter = input.marketFilter === "spy_above_50ma" ? "spy_above_50ma" : "spy_above_20ma";
+  return {
+    symbols: params.symbols?.length ? params.symbols : ["AAPL", "MSFT", "NVDA", "GOOGL", "META", "AMZN", "TSLA", "JPM", "V", "UNH"],
+    startDate: params.startDate ?? dates.startDate,
+    endDate: params.endDate ?? dates.endDate,
+    strategies: ["relative_strength_rotation"],
+    slippagePct: toFiniteNumber(input.slippagePct, 0.001),
+    commissionPerTrade: toFiniteNumber(input.commissionPerTrade, 0),
+    initialCapital: toFiniteNumber(input.initialCapital, 100_000),
+    maxOpenTrades: Math.max(1, Math.floor(toFiniteNumber(input.maxPositions, 5))),
+    stopLossPct: toFiniteNumber(input.stopLoss, 0.04),
+    takeProfitPct: toFiniteNumber(input.profitTarget, 0.08),
+    relativeStrengthLookbackDays: Math.max(10, Math.floor(toFiniteNumber(input.lookbackDays, 20))),
+    relativeStrengthRankPercentile: 0.1,
+    relativeStrengthMaxFiveDayRunupPct: 0.08,
+    relativeStrengthMarketFilter: marketFilter,
+    relativeStrengthMaxHoldDays: Math.max(1, Math.floor(toFiniteNumber(input.maxHoldDays, 15))),
+  };
+}
+
+function buildOpeningRangeBreakoutBacktestConfig(params: {
+  startDate?: string;
+  endDate?: string;
+  symbols?: string[];
+  config?: Record<string, unknown>;
+}): BacktestConfig {
+  const dates = defaultCandidateDates();
+  const input = params.config ?? {};
+  return {
+    symbols: params.symbols?.length ? params.symbols : ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "JPM"],
+    startDate: params.startDate ?? dates.startDate,
+    endDate: params.endDate ?? dates.endDate,
+    strategies: ["opening_range_breakout"],
+    slippagePct: toFiniteNumber(input.slippagePct, 0.001),
+    commissionPerTrade: toFiniteNumber(input.commissionPerTrade, 0),
+    initialCapital: toFiniteNumber(input.initialCapital, 100_000),
+    maxOpenTrades: Math.min(3, Math.max(1, Math.floor(toFiniteNumber(input.maxPositions, 3)))),
+    stopLossPct: 0.04,
+    takeProfitPct: 0.08,
+    openingRangeVolumeMultiplier: Math.max(1, toFiniteNumber(input.volumeMultiplier, 1.5)),
+    openingRangeMaxWidthPct: Math.min(0.1, Math.max(0.001, toFiniteNumber(input.maxOpeningRangeWidthPct, 0.02))),
+    openingRangeTargetMultiple: Math.max(0.5, toFiniteNumber(input.targetMultiple, 2)),
+    openingRangeRiskPerTradePct: Math.min(0.02, Math.max(0.0001, toFiniteNumber(input.riskPerTradePct, 0.005))),
+  };
+}
+
+function buildVixMeanReversionBacktestConfig(params: {
+  startDate?: string;
+  endDate?: string;
+  config?: Record<string, unknown>;
+}): BacktestConfig {
+  const dates = defaultCandidateDates();
+  const input = params.config ?? {};
+  return {
+    symbols: ["SPY"],
+    startDate: params.startDate ?? dates.startDate,
+    endDate: params.endDate ?? dates.endDate,
+    strategies: ["vix_mean_reversion"],
+    slippagePct: toFiniteNumber(input.slippagePct, 0.001),
+    commissionPerTrade: toFiniteNumber(input.commissionPerTrade, 0),
+    initialCapital: toFiniteNumber(input.initialCapital, 100_000),
+    maxOpenTrades: 1,
+    stopLossPct: 0.04,
+    takeProfitPct: 0.08,
+    vixRise3dPctMin: Math.max(0.05, toFiniteNumber(input.vixRise3dPctMin, 0.2)),
+    vixLevelMin: Math.max(10, toFiniteNumber(input.vixLevelMin, 25)),
+    vixStopRisePct: Math.min(0.5, Math.max(0.01, toFiniteNumber(input.vixStopRisePct, 0.15))),
+    vixMaxHoldDays: Math.min(30, Math.max(1, Math.floor(toFiniteNumber(input.vixMaxHoldDays, 10)))),
+    vixMaxAccountPct: Math.min(0.02, Math.max(0.001, toFiniteNumber(input.vixMaxAccountPct, 0.02))),
+  };
+}
+
+function buildTrendFollowingPullbackBacktestConfig(params: {
+  startDate?: string;
+  endDate?: string;
+  symbols?: string[];
+  config?: Record<string, unknown>;
+}): BacktestConfig {
+  const dates = defaultCandidateDates();
+  const input = params.config ?? {};
+  return {
+    symbols: params.symbols?.length ? params.symbols : DEFAULT_RESEARCH_STOCK_UNIVERSE,
+    startDate: params.startDate ?? dates.startDate,
+    endDate: params.endDate ?? dates.endDate,
+    strategies: ["trend_following_pullback"],
+    slippagePct: toFiniteNumber(input.slippagePct, 0.001),
+    commissionPerTrade: toFiniteNumber(input.commissionPerTrade, 0),
+    initialCapital: toFiniteNumber(input.initialCapital, 100_000),
+    maxOpenTrades: Math.max(1, Math.min(10, Math.floor(toFiniteNumber(input.maxPositions, 5)))),
+    stopLossPct: 0.04,
+    takeProfitPct: 0.08,
+    trendAdxMin: Math.max(10, toFiniteNumber(input.adxMin, 25)),
+    trendPullbackLookbackDays: Math.max(3, Math.min(30, Math.floor(toFiniteNumber(input.pullbackLookbackDays, 10)))),
+    trendMaxHoldDays: Math.max(5, Math.min(90, Math.floor(toFiniteNumber(input.maxHoldDays, 30)))),
+    trendRiskPerTradePct: Math.max(0.001, Math.min(0.02, toFiniteNumber(input.riskPerTradePct, 0.01))),
+    trendRewardRisk: Math.max(1, Math.min(5, toFiniteNumber(input.rewardRisk, 2))),
+    trendExitOnIbs: input.exitOnIbs === true,
+  };
+}
+
+function buildQqeSslHybridBacktestConfig(params: {
+  startDate?: string;
+  endDate?: string;
+  symbols?: string[];
+  config?: Record<string, unknown>;
+}): BacktestConfig {
+  const dates = defaultCandidateDates();
+  const input = params.config ?? {};
+  return {
+    symbols: params.symbols?.length ? params.symbols : DEFAULT_RESEARCH_STOCK_UNIVERSE,
+    startDate: params.startDate ?? dates.startDate,
+    endDate: params.endDate ?? dates.endDate,
+    strategies: ["qqe_ssl_hybrid"],
+    slippagePct: toFiniteNumber(input.slippagePct, 0.001),
+    commissionPerTrade: toFiniteNumber(input.commissionPerTrade, 0),
+    initialCapital: toFiniteNumber(input.initialCapital, 100_000),
+    maxOpenTrades: Math.max(1, Math.min(10, Math.floor(toFiniteNumber(input.maxPositions, 5)))),
+    stopLossPct: 0.04,
+    takeProfitPct: 0.08,
+    hybridAtrStopMultiple: Math.max(0.5, Math.min(5, toFiniteNumber(input.atrStopMultiple, 2))),
+    hybridMaxHoldDays: Math.max(1, Math.min(60, Math.floor(toFiniteNumber(input.maxHoldDays, 30)))),
+    hybridRiskPerTradePct: Math.max(0.001, Math.min(0.02, toFiniteNumber(input.riskPerTradePct, 0.01))),
+    hybridTimeframe: input.timeframe === "1Min" || input.timeframe === "5Min" ? input.timeframe : "1Day",
+    hybridEntryOnSignalEdge: input.entryOnSignalEdge === true,
+  };
+}
+
+function buildDailyEtfMeanReversionBacktestConfig(params: {
+  strategy: "ibs_mean_reversion" | "rsi2_mean_reversion" | "cumulative_rsi2_mean_reversion" | "connors_3day_low" | "month_turn_spy";
+  startDate?: string;
+  endDate?: string;
+  symbols?: string[];
+  config?: Record<string, unknown>;
+}): BacktestConfig {
+  const dates = defaultCandidateDates();
+  const input = params.config ?? {};
+  const isMonthTurn = params.strategy === "month_turn_spy";
+  return {
+    symbols: isMonthTurn ? ["SPY"] : (params.symbols?.length ? params.symbols : ["SPY", "QQQ", "IWM"]),
+    startDate: params.startDate ?? dates.startDate,
+    endDate: params.endDate ?? dates.endDate,
+    strategies: [params.strategy],
+    slippagePct: Math.max(0, Math.min(0.01, toFiniteNumber(input.slippagePct, 0.001))),
+    commissionPerTrade: Math.max(0, toFiniteNumber(input.commissionPerTrade, 0)),
+    initialCapital: Math.max(1_000, toFiniteNumber(input.initialCapital, 100_000)),
+    maxOpenTrades: isMonthTurn ? 1 : Math.max(1, Math.min(3, Math.floor(toFiniteNumber(input.maxPositions, 3)))),
+    stopLossPct: 0.04,
+    takeProfitPct: 0.08,
+    meanReversionEmergencyStopPct: Math.max(0.1, Math.min(0.2, toFiniteNumber(input.emergencyStopPct, 0.15))),
+    meanReversionMaxHoldDays: Math.max(5, Math.min(40, Math.floor(toFiniteNumber(input.maxHoldDays, 20)))),
+    meanReversionRiskPerTradePct: Math.max(0.001, Math.min(0.02, toFiniteNumber(input.riskPerTradePct, 0.01))),
+    ibsEntryThreshold: Math.max(0.01, Math.min(0.49, toFiniteNumber(input.ibsEntryThreshold, 0.2))),
+    ibsExitThreshold: Math.max(0.51, Math.min(0.99, toFiniteNumber(input.ibsExitThreshold, 0.8))),
+  };
+}
+
+function isDailyEtfMeanReversionStrategy(
+  strategyName: CandidateStrategyName,
+): strategyName is "ibs_mean_reversion" | "rsi2_mean_reversion" | "cumulative_rsi2_mean_reversion" | "connors_3day_low" | "month_turn_spy" {
+  return ["ibs_mean_reversion", "rsi2_mean_reversion", "cumulative_rsi2_mean_reversion", "connors_3day_low", "month_turn_spy"].includes(strategyName);
+}
+
+function scheduleCandidateBacktestStatusUpdate(userId: number, strategyName: CandidateStrategyName, runId: number): void {
+  const check = async () => {
+    const run = await storage.getBacktestRun(runId, userId);
+    if (!run || run.status === "queued" || run.status === "running") {
+      const timer = setTimeout(() => void check(), 5_000);
+      timer.unref?.();
+      return;
+    }
+    const summary = parseJsonColumn<{ totalTrades?: number; winRate?: number; profitFactor?: number; maxDrawdownPct?: number }>(run.summaryJson);
+    const passed =
+      run.status === "completed" &&
+      (summary?.totalTrades ?? 0) >= 100 &&
+      (summary?.winRate ?? 0) > 0.45 &&
+      (summary?.profitFactor ?? 0) > 1.2 &&
+      (summary?.maxDrawdownPct ?? 1) < 0.25;
+    await savePipelineStatus({
+      userId,
+      strategyName,
+      status: passed ? "backtest_ok" : "backtest_fail",
+      blockingReason: passed
+        ? null
+        : run.status === "completed"
+          ? "Backtest did not meet minimum trade count, win rate, profit factor, or drawdown criteria."
+          : run.errorMessage ?? "Backtest failed before completion.",
+      missingData: [],
+      lastBacktestId: runId,
+    });
+  };
+  const timer = setTimeout(() => void check(), 1_000);
+  timer.unref?.();
+}
+
+function backtestRunMatchesCandidate(run: { configJson: string }, strategyName: CandidateStrategyName): boolean {
+  const config = parseJsonColumn<any>(run.configJson);
+  if (!config) return false;
+  if (config.researchCandidateStrategy === strategyName) return true;
+  if (config.strategy === strategyName) return true;
+  if (Array.isArray(config.strategies) && config.strategies.includes(strategyName)) return true;
+  return false;
+}
+
+async function savePipelineStatus(params: {
+  userId: number;
+  strategyName: CandidateStrategyName;
+  status: StrategyPipelineStatus;
+  blockingReason?: string | null;
+  missingData?: string[];
+  lastBacktestId?: number | null;
+  lastWalkforwardId?: number | null;
+  lastTournamentId?: number | null;
+  paperActivationId?: number | null;
+}) {
+  const current = await storage.getStrategyResearchStatus(params.userId, params.strategyName);
+  return storage.upsertStrategyResearchStatus(params.userId, {
+    strategyName: params.strategyName,
+    status: params.status,
+    lastBacktestId: params.lastBacktestId ?? current?.lastBacktestId ?? null,
+    lastWalkforwardId: params.lastWalkforwardId ?? current?.lastWalkforwardId ?? null,
+    lastTournamentId: params.lastTournamentId ?? current?.lastTournamentId ?? null,
+    paperActivationId: params.paperActivationId ?? current?.paperActivationId ?? null,
+    blockingReason: params.blockingReason ?? null,
+    dataRequirements: JSON.stringify(params.missingData ?? []),
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+type ResearchBackfillJobStatus = "running" | "completed" | "failed";
+type ResearchBackfillJobType = "30min" | "vix" | "earnings";
+
+interface ResearchBackfillJob {
+  id: string;
+  type: ResearchBackfillJobType;
+  status: ResearchBackfillJobStatus;
+  startedAt: string;
+  completedAt: string | null;
+  command: string;
+  args: string[];
+  exitCode: number | null;
+  lastMessage: string | null;
+  logs: string[];
+}
+
+const researchBackfillJobs = new Map<string, ResearchBackfillJob>();
+
+function appendBackfillJobLog(job: ResearchBackfillJob, chunk: Buffer | string): void {
+  const lines = String(chunk)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    job.lastMessage = line;
+    job.logs.push(line);
+  }
+  if (job.logs.length > 80) job.logs.splice(0, job.logs.length - 80);
+}
+
+function latestBackfillJob(type: ResearchBackfillJobType): ResearchBackfillJob | null {
+  return Array.from(researchBackfillJobs.values())
+    .filter((job) => job.type === type)
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0] ?? null;
+}
+
+function startResearchBackfillJob(type: ResearchBackfillJobType): ResearchBackfillJob {
+  const running = latestBackfillJob(type);
+  if (running?.status === "running") return running;
+
+  const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
+  const scriptArgsByType: Record<ResearchBackfillJobType, string[]> = {
+    "30min": ["run", "research:backfill-bars", "--", "--interval=30min", "--lookback=365"],
+    vix: ["run", "research:backfill-vix", "--", "--lookback=365"],
+    earnings: ["run", "research:backfill-earnings", "--", "--lookback=365"],
+  };
+  const now = new Date().toISOString();
+  const job: ResearchBackfillJob = {
+    id: `${type}-${Date.now()}`,
+    type,
+    status: "running",
+    startedAt: now,
+    completedAt: null,
+    command: npmCommand,
+    args: scriptArgsByType[type],
+    exitCode: null,
+    lastMessage: "Queued",
+    logs: [],
+  };
+  researchBackfillJobs.set(job.id, job);
+  const child = spawn(npmCommand, job.args, {
+    cwd: process.cwd(),
+    env: process.env,
+    windowsHide: true,
+  });
+  child.stdout?.on("data", (chunk) => appendBackfillJobLog(job, chunk));
+  child.stderr?.on("data", (chunk) => appendBackfillJobLog(job, chunk));
+  child.on("error", (error) => {
+    job.status = "failed";
+    job.completedAt = new Date().toISOString();
+    job.lastMessage = error.message;
+    job.logs.push(error.message);
+  });
+  child.on("close", (code) => {
+    job.exitCode = code;
+    job.status = code === 0 ? "completed" : "failed";
+    job.completedAt = new Date().toISOString();
+    job.lastMessage ??= job.status;
+  });
+  return job;
+}
+
+function serializeBackfillJob(job: ResearchBackfillJob | null): ResearchBackfillJob | null {
+  if (!job) return null;
+  return {
+    ...job,
+    logs: job.logs.slice(-20),
+  };
+}
+
+async function logStrategyKillSwitchChanges(
+  userId: number,
+  previous: string[],
+  next: string[],
+): Promise<void> {
+  const previousSet = new Set(previous.map((strategy) => strategy.trim().toLowerCase()).filter(Boolean));
+  const nextSet = new Set(next.map((strategy) => strategy.trim().toLowerCase()).filter(Boolean));
+  const disabled = Array.from(nextSet).filter((strategy) => !previousSet.has(strategy)).sort();
+  const reenabled = Array.from(previousSet).filter((strategy) => !nextSet.has(strategy)).sort();
+  const now = new Date().toISOString();
+  for (const strategy of disabled) {
+    await storage.createSignal({
+      symbol: "__SYSTEM__",
+      baseSymbol: "__SYSTEM__",
+      assetType: "stock",
+      strategy: "strategy_kill_switch",
+      direction: "neutral",
+      strength: 0,
+      rawDirection: "neutral",
+      rawStrength: 0,
+      status: "filtered",
+      reason: `AUDIT: Strategy ${strategy} disabled by tuning config.`,
+      timestamp: now,
+    }, userId);
+  }
+  for (const strategy of reenabled) {
+    await storage.createSignal({
+      symbol: "__SYSTEM__",
+      baseSymbol: "__SYSTEM__",
+      assetType: "stock",
+      strategy: "strategy_kill_switch",
+      direction: "neutral",
+      strength: 0,
+      rawDirection: "neutral",
+      rawStrength: 0,
+      status: "candidate",
+      reason: `AUDIT: Strategy ${strategy} re-enabled by tuning config.`,
+      timestamp: now,
+    }, userId);
   }
 }
 
@@ -1983,11 +2540,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
     const userId = getRequestUserId(req);
     const engine = getUserEngine(userId);
+    const previousSettings = resolveEffectiveUserTuningSettings(
+      (await storage.getUserTuningConfig(userId))?.settingsJson,
+    );
     const normalizedSettings = {
       ...parsed.data,
       breakerResetCooldownMinutes: 0,
     };
     const row = await storage.saveUserTuningConfig(serializeUserTuningSettings(normalizedSettings), userId);
+    await logStrategyKillSwitchChanges(
+      userId,
+      previousSettings.disabledStrategies,
+      normalizedSettings.disabledStrategies,
+    );
     if (engine.running) {
       await restartUserEngine(userId);
     }
@@ -2007,12 +2572,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.delete("/api/admin/tuning-config", async (req, res) => {
     const userId = getRequestUserId(req);
     const engine = getUserEngine(userId);
+    const previousSettings = resolveEffectiveUserTuningSettings(
+      (await storage.getUserTuningConfig(userId))?.settingsJson,
+    );
     await storage.clearUserTuningConfig(userId);
+    const defaults = getDefaultUserTuningSettings();
+    await logStrategyKillSwitchChanges(
+      userId,
+      previousSettings.disabledStrategies,
+      defaults.disabledStrategies,
+    );
     if (engine.running) {
       await restartUserEngine(userId);
     }
     clearUserRouteCaches(userId);
-    const defaults = getDefaultUserTuningSettings();
     res.json({
       ok: true,
       restarted: engine.running,
@@ -2191,6 +2764,552 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  app.get("/api/research/current-regime", async (req, res) => {
+    try {
+      res.json(await buildCurrentResearchMarketRegime(storage, getRequestUserId(req)));
+    } catch (err) {
+      console.error("[research/current-regime]", err);
+      res.status(500).json({
+        error: "Failed to compute current research regime",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/research/pipeline-status", async (req, res) => {
+    try {
+      res.json(await buildResearchPipelineStatus(storage, getRequestUserId(req)));
+    } catch (err) {
+      console.error("[research/pipeline-status]", err);
+      res.status(500).json({
+        error: "Failed to load research pipeline status",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/research/backfill/status", async (_req, res) => {
+    res.json({
+      ok: true,
+      jobs: {
+        "30min": serializeBackfillJob(latestBackfillJob("30min")),
+        vix: serializeBackfillJob(latestBackfillJob("vix")),
+        earnings: serializeBackfillJob(latestBackfillJob("earnings")),
+      },
+    });
+  });
+
+  app.post("/api/research/backfill/30min", async (_req, res) => {
+    const job = startResearchBackfillJob("30min");
+    res.json({ ok: true, job: serializeBackfillJob(job) });
+  });
+
+  app.post("/api/research/backfill/vix", async (_req, res) => {
+    const job = startResearchBackfillJob("vix");
+    res.json({ ok: true, job: serializeBackfillJob(job) });
+  });
+
+  app.post("/api/research/backfill/earnings", async (_req, res) => {
+    const job = startResearchBackfillJob("earnings");
+    res.json({ ok: true, job: serializeBackfillJob(job) });
+  });
+
+  app.get("/api/research/strategy-pipeline", async (req, res) => {
+    try {
+      res.json(await buildStrategyPipeline(storage, getRequestUserId(req)));
+    } catch (err) {
+      console.error("[research/strategy-pipeline]", err);
+      res.status(500).json({
+        error: "Failed to load strategy research pipeline",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/research/strategy-pipeline/:strategyName/run-backtest", async (req, res) => {
+    let strategyName: CandidateStrategyName;
+    try {
+      strategyName = assertCandidateStrategy(req.params.strategyName);
+    } catch (err) {
+      return res.status(404).json({
+        ok: false,
+        error: "Unknown strategy",
+        message: (err as Error).message,
+      });
+    }
+
+    const parsed = candidateBacktestBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    if (parsed.data.strategy && parsed.data.strategy !== strategyName) {
+      return res.status(400).json({
+        ok: false,
+        error: "Strategy mismatch",
+        message: `Route strategy ${strategyName} does not match body strategy ${parsed.data.strategy}.`,
+      });
+    }
+
+    try {
+      const userId = getRequestUserId(req);
+      const missingData = await missingDataForStrategy(storage, userId, strategyName, {
+        startDate: parsed.data.startDate,
+        endDate: parsed.data.endDate,
+        symbols: parsed.data.symbols,
+      });
+      if (missingData.length > 0) {
+        await savePipelineStatus({
+          userId,
+          strategyName,
+          status: "waiting",
+          blockingReason: `Missing required data: ${missingData.join(", ")}`,
+          missingData,
+        });
+        return res.status(400).json({
+          ok: false,
+          error: "Missing required data",
+          strategyName,
+          missingData,
+          message: "Backtest was not queued because required research data is missing.",
+        });
+      }
+
+      const runnerBlocker = candidateBacktestRunnerBlockers[strategyName];
+      if (runnerBlocker) {
+        await savePipelineStatus({
+          userId,
+          strategyName,
+          status: "blocked",
+          blockingReason: runnerBlocker,
+          missingData: [],
+        });
+        return res.status(501).json({
+          ok: false,
+          error: "Backtest runner not implemented",
+          strategyName,
+          blockingReason: runnerBlocker,
+          message: "Implement and validate the strategy-specific backtest runner before paper activation.",
+        });
+      }
+
+      if (strategyName === "relative_strength_rotation") {
+        const config = buildRelativeStrengthBacktestConfig({
+          startDate: parsed.data.startDate,
+          endDate: parsed.data.endDate,
+          symbols: parsed.data.symbols,
+          config: parsed.data.config,
+        });
+        const result = await startBacktestRun(userId, config);
+        await savePipelineStatus({
+          userId,
+          strategyName,
+          status: "queued",
+          blockingReason: null,
+          missingData: [],
+          lastBacktestId: result.runId,
+        });
+        scheduleCandidateBacktestStatusUpdate(userId, strategyName, result.runId);
+        return res.status(202).json({
+          ok: true,
+          strategyName,
+          jobId: result.runId,
+          runId: result.runId,
+          config,
+        });
+      }
+
+      if (strategyName === "opening_range_breakout") {
+        const config = buildOpeningRangeBreakoutBacktestConfig({
+          startDate: parsed.data.startDate,
+          endDate: parsed.data.endDate,
+          symbols: parsed.data.symbols,
+          config: parsed.data.config,
+        });
+        const result = await startBacktestRun(userId, config);
+        await savePipelineStatus({
+          userId,
+          strategyName,
+          status: "queued",
+          blockingReason: null,
+          missingData: [],
+          lastBacktestId: result.runId,
+        });
+        scheduleCandidateBacktestStatusUpdate(userId, strategyName, result.runId);
+        return res.status(202).json({
+          ok: true,
+          strategyName,
+          jobId: result.runId,
+          runId: result.runId,
+          config,
+        });
+      }
+
+      if (strategyName === "vix_mean_reversion") {
+        const config = buildVixMeanReversionBacktestConfig({
+          startDate: parsed.data.startDate,
+          endDate: parsed.data.endDate,
+          config: parsed.data.config,
+        });
+        const result = await startBacktestRun(userId, config);
+        await savePipelineStatus({ userId, strategyName, status: "queued", blockingReason: null, missingData: [], lastBacktestId: result.runId });
+        scheduleCandidateBacktestStatusUpdate(userId, strategyName, result.runId);
+        return res.status(202).json({ ok: true, strategyName, jobId: result.runId, runId: result.runId, config });
+      }
+
+      if (strategyName === "trend_following_pullback") {
+        const config = buildTrendFollowingPullbackBacktestConfig({
+          startDate: parsed.data.startDate,
+          endDate: parsed.data.endDate,
+          symbols: parsed.data.symbols,
+          config: parsed.data.config,
+        });
+        const result = await startBacktestRun(userId, config);
+        await savePipelineStatus({ userId, strategyName, status: "queued", blockingReason: null, missingData: [], lastBacktestId: result.runId });
+        scheduleCandidateBacktestStatusUpdate(userId, strategyName, result.runId);
+        return res.status(202).json({ ok: true, strategyName, jobId: result.runId, runId: result.runId, config });
+      }
+
+      if (strategyName === "qqe_ssl_hybrid") {
+        const config = buildQqeSslHybridBacktestConfig({
+          startDate: parsed.data.startDate,
+          endDate: parsed.data.endDate,
+          symbols: parsed.data.symbols,
+          config: parsed.data.config,
+        });
+        const result = await startBacktestRun(userId, config);
+        await savePipelineStatus({ userId, strategyName, status: "queued", blockingReason: null, missingData: [], lastBacktestId: result.runId });
+        scheduleCandidateBacktestStatusUpdate(userId, strategyName, result.runId);
+        return res.status(202).json({ ok: true, strategyName, jobId: result.runId, runId: result.runId, config });
+      }
+
+      if (isDailyEtfMeanReversionStrategy(strategyName)) {
+        const config = buildDailyEtfMeanReversionBacktestConfig({
+          strategy: strategyName,
+          startDate: parsed.data.startDate,
+          endDate: parsed.data.endDate,
+          symbols: parsed.data.symbols,
+          config: parsed.data.config,
+        });
+        const result = await startBacktestRun(userId, config);
+        await savePipelineStatus({ userId, strategyName, status: "queued", blockingReason: null, missingData: [], lastBacktestId: result.runId });
+        scheduleCandidateBacktestStatusUpdate(userId, strategyName, result.runId);
+        return res.status(202).json({ ok: true, strategyName, jobId: result.runId, runId: result.runId, config });
+      }
+
+      return res.status(501).json({
+        ok: false,
+        error: "No candidate runner available",
+        strategyName,
+      });
+    } catch (err) {
+      console.error("[research/strategy-pipeline/run-backtest]", err);
+      res.status(500).json({
+        ok: false,
+        error: "Failed to start candidate backtest",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/research/strategy-pipeline/:strategyName/results", async (req, res) => {
+    let strategyName: CandidateStrategyName;
+    try {
+      strategyName = assertCandidateStrategy(req.params.strategyName);
+    } catch (err) {
+      return res.status(404).json({
+        ok: false,
+        error: "Unknown strategy",
+        message: (err as Error).message,
+      });
+    }
+
+    try {
+      const userId = getRequestUserId(req);
+      const status = await storage.getStrategyResearchStatus(userId, strategyName);
+      const backtestRuns = (await storage.listBacktestRuns(userId, { kind: "backtest", limit: 200 }))
+        .filter((run) => backtestRunMatchesCandidate(run, strategyName))
+        .map((run) => ({
+          run,
+          config: parseJsonColumn(run.configJson),
+          summary: parseJsonColumn(run.summaryJson),
+          result: parseJsonColumn(run.resultJson),
+          progress: parseJsonColumn(run.progressJson),
+        }));
+      const walkForwardRuns = (await storage.listBacktestRuns(userId, { kind: "walk_forward", limit: 200 }))
+        .filter((run) => backtestRunMatchesCandidate(run, strategyName))
+        .map((run) => ({
+          run,
+          config: parseJsonColumn(run.configJson),
+          summary: parseJsonColumn(run.summaryJson),
+          result: parseJsonColumn(run.resultJson),
+          progress: parseJsonColumn(run.progressJson),
+        }));
+      const tournament = status?.lastTournamentId
+        ? await storage.getStrategyTournamentRun(status.lastTournamentId, userId)
+        : undefined;
+      const paperActivation = status?.paperActivationId
+        ? await storage.getPaperStrategyActivation(userId, strategyName)
+        : null;
+      const paperValidationReports = paperActivation
+        ? await storage.listPaperValidationReports(userId, { activationId: paperActivation.id, limit: 100 })
+        : [];
+
+      res.json({
+        ok: true,
+        strategyName,
+        status,
+        backtestRuns,
+        walkForwardRuns,
+        tournament: tournament
+          ? {
+              run: tournament,
+              config: parseJsonColumn(tournament.configJson),
+              report: parseJsonColumn(tournament.reportJson),
+              failureReasons: parseJsonColumn(tournament.failureReasonsJson),
+            }
+          : null,
+        paperActivation,
+        paperValidationReports: paperValidationReports.map((report) => ({
+          report,
+          payload: parseJsonColumn(report.reportJson),
+          failureReasons: parseJsonColumn(report.failureReasonsJson),
+        })),
+      });
+    } catch (err) {
+      console.error("[research/strategy-pipeline/results]", err);
+      res.status(500).json({
+        ok: false,
+        error: "Failed to load candidate results",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/research/signal-gate-recommendations/review", async (req, res) => {
+    const parsed = signalGateRecommendationQuerySchema.safeParse(req.query ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid query",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      const userId = getRequestUserId(req);
+      const report = await buildSignalGateRecommendationReport(storage, userId, {
+        limit: parsed.data.limit,
+        minClearSamples: parsed.data.minClearSamples,
+      });
+      const sinceIso = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+      const actions = await storage.listSignalGateRecommendationActions(userId, {
+        sinceIso,
+        limit: 500,
+      });
+      const reviewed = new Map(actions.map((action) => [action.recommendationId, action]));
+      const pending = report.recommendations.filter((recommendation) => !reviewed.has(recommendation.id));
+      res.json({
+        ok: true,
+        generatedAt: report.generatedAt,
+        pending,
+        reviewed: actions.map((action) => ({
+          id: action.id,
+          recommendationId: action.recommendationId,
+          strategy: action.strategy,
+          gateAction: action.gateAction,
+          action: action.action,
+          actionAt: action.actionAt,
+          appliedBy: action.appliedBy,
+          status: action.status,
+          evidence: parseJsonColumn(action.evidenceJson),
+          result: parseJsonColumn(action.resultJson),
+        })),
+        summary: {
+          ...report.summary,
+          pending: pending.length,
+          reviewed: actions.length,
+        },
+        notes: report.notes,
+      });
+    } catch (err) {
+      console.error("[research/signal-gate-recommendations/review]", err);
+      res.status(500).json({
+        error: "Failed to load signal gate review queue",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/research/signal-gate-recommendations/:id/apply", async (req, res) => {
+    const parsed = signalGateRecommendationActionBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      const userId = getRequestUserId(req);
+      const report = await buildSignalGateRecommendationReport(storage, userId, {
+        limit: parsed.data.limit,
+        minClearSamples: parsed.data.minClearSamples,
+      });
+      const recommendation = report.recommendations.find((item) => item.id === req.params.id);
+      if (!recommendation) {
+        return res.status(404).json({ error: "Recommendation not found" });
+      }
+
+      const now = new Date().toISOString();
+      let result: Record<string, unknown> = {
+        applied: true,
+        message: "Recommendation recorded; no runtime gate was changed.",
+      };
+      if (recommendation.action === "create_research_sweep") {
+        if (!recommendation.suggestedSweep) {
+          return res.status(400).json({ error: "Recommendation does not include a sweep suggestion." });
+        }
+        const dates = defaultResearchSweepDates();
+        const symbols = parsed.data.symbols == null
+          ? Array.from(DEFAULT_STOCK_WATCHLIST).slice(0, 24)
+          : Array.isArray(parsed.data.symbols)
+            ? parsed.data.symbols
+            : parsed.data.symbols.split(",").map((symbol) => symbol.trim()).filter(Boolean);
+        const job = await sweepJobManager.start(storage, {
+          userId,
+          name: recommendation.suggestedSweep.name,
+          strategy: recommendation.suggestedSweep.strategy as any,
+          symbols,
+          start: parsed.data.start ?? dates.start,
+          end: parsed.data.end ?? dates.end,
+          grid: recommendation.suggestedSweep.grid,
+          preset: recommendation.suggestedSweep.preset,
+          maxVariants: recommendation.suggestedSweep.maxVariants,
+        });
+        result = {
+          applied: true,
+          sweepRunId: job.sweepRunId,
+          jobId: job.jobId,
+          status: job.status,
+          message: "Research sweep started from gate recommendation.",
+        };
+      }
+
+      const action = await storage.logSignalGateRecommendationAction(userId, {
+        recommendationId: recommendation.id,
+        generatedAt: report.generatedAt,
+        strategy: recommendation.strategy,
+        gateAction: recommendation.action,
+        action: "applied",
+        actionAt: now,
+        appliedBy: `user:${userId}`,
+        status: String(result.status ?? "recorded"),
+        evidenceJson: JSON.stringify(recommendation),
+        resultJson: JSON.stringify(result),
+      });
+      res.json({ ok: true, recommendation, action, result });
+    } catch (err) {
+      console.error("[research/signal-gate-recommendations/apply]", err);
+      res.status(500).json({
+        error: "Failed to apply signal gate recommendation",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/research/signal-gate-recommendations/:id/dismiss", async (req, res) => {
+    const parsed = signalGateRecommendationActionBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      const userId = getRequestUserId(req);
+      const report = await buildSignalGateRecommendationReport(storage, userId, {
+        limit: parsed.data.limit,
+        minClearSamples: parsed.data.minClearSamples,
+      });
+      const recommendation = report.recommendations.find((item) => item.id === req.params.id);
+      if (!recommendation) {
+        return res.status(404).json({ error: "Recommendation not found" });
+      }
+      const result = { dismissed: true, message: "Recommendation dismissed by reviewer." };
+      const action = await storage.logSignalGateRecommendationAction(userId, {
+        recommendationId: recommendation.id,
+        generatedAt: report.generatedAt,
+        strategy: recommendation.strategy,
+        gateAction: recommendation.action,
+        action: "dismissed",
+        actionAt: new Date().toISOString(),
+        appliedBy: `user:${userId}`,
+        status: "dismissed",
+        evidenceJson: JSON.stringify(recommendation),
+        resultJson: JSON.stringify(result),
+      });
+      res.json({ ok: true, recommendation, action, result });
+    } catch (err) {
+      console.error("[research/signal-gate-recommendations/dismiss]", err);
+      res.status(500).json({
+        error: "Failed to dismiss signal gate recommendation",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/research/strategy-evaluations", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const limit = parsePositiveIntQuery(req.query.limit, 50) ?? 50;
+      const strategy = typeof req.query.strategy === "string" && req.query.strategy.trim()
+        ? req.query.strategy.trim()
+        : undefined;
+      const type = typeof req.query.type === "string" && req.query.type.trim()
+        ? req.query.type.trim()
+        : undefined;
+      const evaluations = await storage.getStrategyEvaluations(userId, {
+        strategy,
+        type,
+        limit,
+      });
+      res.json({ ok: true, evaluations });
+    } catch (err) {
+      console.error("[research/strategy-evaluations]", err);
+      res.status(500).json({
+        error: "Failed to load strategy evaluations",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.post("/api/research/strategy-evaluations/run", async (req, res) => {
+    const bodySchema = z.object({
+      windowDays: z.number().int().positive().max(730).optional(),
+      minTrades: z.number().int().positive().max(1000).optional(),
+      minBucketTrades: z.number().int().positive().max(1000).optional(),
+    });
+    const parsed = bodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid body",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      const result = await evaluateStrategyPerformance(getRequestUserId(req), parsed.data, storage);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      console.error("[research/strategy-evaluations/run]", err);
+      res.status(500).json({
+        error: "Failed to run strategy evaluator",
+        message: (err as Error).message,
+      });
+    }
+  });
+
   app.get("/api/research/signal-shadow/scheduler", async (req, res) => {
     try {
       const scheduler = getSignalShadowScheduler(storage);
@@ -2355,7 +3474,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             ? runtimeConfig.shadowModel ?? "logistic-v2"
             : runtimeConfig.liveModel,
         shadowModeEnabled: 1,
-        mlRole: isHeuristicModel ? "gate" : runtimeConfig.mlRole,
+        mlRole: isHeuristicModel ? "logging_only" : runtimeConfig.mlRole,
         promotedAt,
       }, userId);
       const promotion = await storage.createModelPromotion({
@@ -2414,6 +3533,32 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       res.status(500).json({ error: "LightGBM evaluate failed", message: msg });
+    }
+  });
+
+  app.get("/api/ml/kronos/health", async (_req, res) => {
+    try {
+      res.json(await getKronosHealth(readKronosConfigFromEnv()));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(503).json({ ok: false, enabled: true, error: "Kronos health check failed", message: msg });
+    }
+  });
+
+  app.post("/api/ml/kronos/check-signal", async (req, res) => {
+    const parsed = kronosCheckBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid Kronos check body",
+        details: parsed.error.flatten(),
+      });
+    }
+    try {
+      const response = await requestKronosCheck(parsed.data, readKronosConfigFromEnv());
+      res.json(response);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(503).json({ ok: false, error: "Kronos signal check failed", message: msg });
     }
   });
 
@@ -2836,6 +3981,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           gateMode: runtimeConfig.gateMode,
           mlRole: runtimeConfig.mlRole,
           nimLiveSignalFeatures: (process.env.NIM_LIVE_SIGNAL_FEATURES ?? "false").trim().toLowerCase() === "true",
+          kronos: {
+            enabled: readKronosConfigFromEnv().enabled,
+            mode: readKronosConfigFromEnv().mode,
+            failOpen: readKronosConfigFromEnv().failOpen,
+          },
         },
         health: {
           engineStatus,
@@ -2879,7 +4029,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.post("/api/backtest/run", async (req, res) => {
     const parsed = backtestConfigSchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
+    const relativeStrengthParsed = parsed.success
+      ? null
+      : relativeStrengthBacktestBodySchema.safeParse(req.body ?? {});
+    const openingRangeParsed = parsed.success || relativeStrengthParsed?.success
+      ? null
+      : openingRangeBreakoutBacktestBodySchema.safeParse(req.body ?? {});
+    const vixMeanReversionParsed = parsed.success || relativeStrengthParsed?.success || openingRangeParsed?.success
+      ? null
+      : vixMeanReversionBacktestBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success && !relativeStrengthParsed?.success && !openingRangeParsed?.success && !vixMeanReversionParsed?.success) {
       return res.status(400).json({
         error: "Invalid body",
         details: parsed.error.flatten(),
@@ -2887,7 +4046,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     try {
-      const result = await startBacktestRun(getRequestUserId(req), parsed.data);
+      let config: BacktestConfig;
+      if (parsed.success) {
+        config = parsed.data;
+      } else if (relativeStrengthParsed && relativeStrengthParsed.success) {
+        config = buildRelativeStrengthBacktestConfig(relativeStrengthParsed.data);
+      } else if (openingRangeParsed && openingRangeParsed.success) {
+        config = buildOpeningRangeBreakoutBacktestConfig(openingRangeParsed.data);
+      } else if (vixMeanReversionParsed && vixMeanReversionParsed.success) {
+        config = buildVixMeanReversionBacktestConfig(vixMeanReversionParsed.data);
+      } else {
+        return res.status(400).json({ error: "Invalid body" });
+      }
+      const result = await startBacktestRun(getRequestUserId(req), config);
       res.json({
         ok: true,
         kind: "backtest",
@@ -3783,6 +4954,130 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     res.json(trades);
   });
 
+  app.get("/api/research/paper-trade-activity", async (req, res) => {
+    try {
+      const userId = getRequestUserId(req);
+      const calendarDay = resolveQueryCalendarDay(req.query.day);
+      const limit = parsePositiveIntQuery(req.query.limit, 20) ?? 20;
+      const { startIso, endIso } = torontoDayUtcRange(calendarDay);
+      const [allTrades, openTrades, activeActivations] = await Promise.all([
+        storage.getTrades(userId),
+        storage.getOpenTrades(userId),
+        storage.getPaperStrategyActivations(userId, { status: "paper_active", limit: 100 }),
+      ]);
+
+      const openedToday = allTrades.filter(
+        (trade) => trade.timestamp >= startIso && trade.timestamp < endIso,
+      );
+      const closedToday = allTrades.filter(
+        (trade) => trade.closedAt && trade.closedAt >= startIso && trade.closedAt < endIso,
+      );
+      const events = [
+        ...openedToday.map((trade) => ({
+          id: `entry-${trade.id}`,
+          tradeId: trade.id,
+          timestamp: trade.timestamp,
+          symbol: trade.symbol,
+          action: trade.side === "sell" ? "SELL_SHORT" : "BUY",
+          quantity: trade.quantity,
+          price: trade.entryPrice,
+          strategy: trade.strategy,
+          status: trade.status,
+          pnl: null as number | null,
+        })),
+        ...closedToday.map((trade) => ({
+          id: `exit-${trade.id}`,
+          tradeId: trade.id,
+          timestamp: trade.closedAt ?? trade.timestamp,
+          symbol: trade.symbol,
+          action: trade.side === "sell" ? "BUY_TO_COVER" : "SELL",
+          quantity: trade.quantity,
+          price: trade.exitPrice ?? trade.entryPrice,
+          strategy: trade.strategy,
+          status: "closed",
+          pnl: trade.pnl == null ? null : Math.round(Number(trade.pnl) * 100) / 100,
+        })),
+      ]
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+        .slice(0, limit);
+
+      const todayPnl = Math.round(
+        closedToday.reduce((sum, trade) => sum + Number(trade.pnl ?? 0), 0) * 100,
+      ) / 100;
+      const activeStrategies = Array.from(new Set(activeActivations.map((activation) => activation.strategy)));
+      const activeStrategyClosedTrades = activeStrategies.length > 0
+        ? closedToday.filter((trade) => activeStrategies.includes(trade.strategy))
+        : [];
+      const activeStrategyPnl = Math.round(
+        activeStrategyClosedTrades.reduce((sum, trade) => sum + Number(trade.pnl ?? 0), 0) * 100,
+      ) / 100;
+      const validationReports = (
+        await Promise.all(
+          activeActivations.map((activation) =>
+            storage.listPaperValidationReports(userId, { activationId: activation.id, limit: 1 }),
+          ),
+        )
+      ).flat();
+      const failingValidation = validationReports.find((report) =>
+        ["failed", "failed_validation", "auto_paused"].includes(report.status),
+      );
+      const expectation =
+        activeActivations.length === 0
+          ? {
+              status: "no_active_paper_strategy",
+              label: "NO ACTIVE PAPER STRATEGY",
+              detail: "A strategy will appear here after it passes backtest, walk-forward, tournament, and paper activation gates.",
+            }
+          : failingValidation
+            ? {
+                status: "behind",
+                label: "BEHIND",
+                detail: `${failingValidation.strategy} latest paper validation status is ${failingValidation.status}.`,
+              }
+            : activeStrategyClosedTrades.length === 0
+              ? {
+                  status: "collecting",
+                  label: "COLLECTING DATA",
+                  detail: "Active paper strategy has not closed a trade today.",
+                }
+              : activeStrategyPnl >= 0
+                ? {
+                    status: "on_track",
+                    label: "ON TRACK",
+                    detail: "Active paper strategy realized P&L is non-negative today.",
+                  }
+                : {
+                    status: "watch",
+                    label: "WATCH",
+                    detail: "Active paper strategy is negative today; nightly evaluator will compare against validation expectations.",
+                  };
+
+      res.json({
+        ok: true,
+        calendarDay,
+        generatedAt: new Date().toISOString(),
+        events,
+        summary: {
+          todayPnl,
+          openPositions: openTrades.length,
+          openPaperPositions: activeStrategies.length > 0
+            ? openTrades.filter((trade) => activeStrategies.includes(trade.strategy)).length
+            : openTrades.length,
+          activeStrategies,
+          activeStrategyPnl,
+          closedTradesToday: closedToday.length,
+          expectation,
+        },
+      });
+    } catch (err) {
+      console.error("[research/paper-trade-activity]", err);
+      res.status(500).json({
+        error: "Failed to load paper trade activity",
+        message: (err as Error).message,
+      });
+    }
+  });
+
   // Real Alpaca orders
   app.get("/api/orders", async (req, res) => {
     try {
@@ -4582,9 +5877,25 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const userId = getRequestUserId(req);
 
       const bodySchema = z.object({
-        tournamentRunId: z.number().int().positive(),
-        strategy: z.string().trim().min(1),
+        tournamentRunId: z.number().int().positive().optional(),
+        strategy: z.string().trim().min(1).optional(),
+        strategyName: z.string().trim().min(1).optional(),
+        paperOnly: z.literal(true).optional(),
+        initialSizeShares: z.number().int().positive().max(10_000).optional(),
+        maxPositions: z.number().int().positive().max(100).optional(),
+        minRunDays: z.number().int().positive().max(365).optional(),
+        autoPauseConfig: z.object({
+          maxDrawdownMultiple: z.number().positive().max(10).optional(),
+          minWinRateThreshold: z.number().min(0).max(1).optional(),
+        }).optional(),
+        evidenceChain: z.object({
+          backtestId: z.number().int().positive().optional(),
+          walkForwardId: z.number().int().positive().optional(),
+          tournamentId: z.number().int().positive().optional(),
+        }).optional(),
         notes: z.string().trim().max(2000).optional(),
+      }).refine((body) => body.strategy || body.strategyName, {
+        message: "strategy or strategyName is required",
       });
 
       const parsed = bodySchema.safeParse(req.body);
@@ -4595,7 +5906,45 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         });
       }
 
-      const result = await activatePaperStrategy(storage, userId, parsed.data);
+      const strategy = parsed.data.strategy ?? parsed.data.strategyName!;
+      const pipelineStatus = await storage.getStrategyResearchStatus(userId, strategy);
+      const tournamentRunId =
+        parsed.data.tournamentRunId ??
+        parsed.data.evidenceChain?.tournamentId ??
+        pipelineStatus?.lastTournamentId ??
+        null;
+      if (!tournamentRunId) {
+        return res.status(400).json({
+          error: "Paper activation requires tournament evidence",
+          message:
+            "Run and pass backtest, walk-forward, and tournament validation first. Provide tournamentRunId or store it in the strategy pipeline row.",
+          strategy,
+          evidenceChain: parsed.data.evidenceChain ?? null,
+        });
+      }
+
+      const result = await activatePaperStrategy(storage, userId, {
+        tournamentRunId,
+        strategy,
+        paperOnly: parsed.data.paperOnly ?? true,
+        initialSizeShares: parsed.data.initialSizeShares,
+        maxPositions: parsed.data.maxPositions,
+        minRunDays: parsed.data.minRunDays,
+        autoPauseConfig: parsed.data.autoPauseConfig,
+        evidenceChain: parsed.data.evidenceChain,
+        notes: parsed.data.notes,
+      });
+      await storage.upsertStrategyResearchStatus(userId, {
+        strategyName: strategy,
+        status: "paper_active",
+        lastBacktestId: parsed.data.evidenceChain?.backtestId ?? pipelineStatus?.lastBacktestId ?? result.activation.sourceBacktestRunId ?? null,
+        lastWalkforwardId: parsed.data.evidenceChain?.walkForwardId ?? pipelineStatus?.lastWalkforwardId ?? null,
+        lastTournamentId: tournamentRunId,
+        paperActivationId: result.activation.id,
+        blockingReason: null,
+        dataRequirements: "[]",
+        updatedAt: new Date().toISOString(),
+      });
       res.json({
         ok: true,
         reused: result.reused,

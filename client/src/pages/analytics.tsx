@@ -210,6 +210,19 @@ interface SignalReplayRow {
     opportunityDecision?: "promising" | "weak" | null;
     opportunityThreshold?: number | null;
     opportunitySummary?: string | null;
+    kronos?: {
+      status: "agree" | "disagree" | "neutral" | "unavailable" | "insufficient_context" | "disabled";
+      gateAction: "allow" | "block" | "rank_boost" | "rank_penalty" | "execution_blocked";
+      model: string | null;
+      timeframe: "5Min" | "1Day" | null;
+      predLen: number | null;
+      forecastReturnPct: number | null;
+      directionalReturnPct: number | null;
+      edgeAtr: number | null;
+      confidence: "low" | "medium" | "high" | null;
+      reason: string;
+      latencyMs: number | null;
+    } | null;
     bypassReason?: string;
   } | null;
 }
@@ -1623,6 +1636,20 @@ export default function AnalyticsPage() {
                         <div>Opportunity: <span className="font-medium text-slate-100">{selectedSignal.shadowSnapshot.opportunityProbability == null ? "-" : `${selectedSignal.shadowSnapshot.opportunityModel ?? "signal-model"} · ${formatRatioPct(selectedSignal.shadowSnapshot.opportunityProbability, 1)} / ${selectedSignal.shadowSnapshot.opportunityDecision ?? "n/a"}`}</span></div>
                         {selectedSignal.shadowSnapshot.opportunitySummary ? (
                           <div>Opportunity note: <span className="font-medium text-slate-100">{selectedSignal.shadowSnapshot.opportunitySummary}</span></div>
+                        ) : null}
+                        {selectedSignal.shadowSnapshot.kronos ? (
+                          <div>
+                            Kronos:{" "}
+                            <span className="font-medium text-slate-100">
+                              {selectedSignal.shadowSnapshot.kronos.status} / {selectedSignal.shadowSnapshot.kronos.gateAction}
+                              {selectedSignal.shadowSnapshot.kronos.directionalReturnPct == null
+                                ? ""
+                                : ` · ${formatSignedPct(selectedSignal.shadowSnapshot.kronos.directionalReturnPct, 2)}`}
+                              {selectedSignal.shadowSnapshot.kronos.edgeAtr == null
+                                ? ""
+                                : ` · ${selectedSignal.shadowSnapshot.kronos.edgeAtr.toFixed(2)} ATR`}
+                            </span>
+                          </div>
                         ) : null}
                         <div>Agreement: <span className="font-medium text-slate-100">{selectedSignal.shadowSnapshot.agreedOnDecision ? "Yes" : "No"}</span></div>
                         {selectedSignal.shadowSnapshot.bypassReason ? (

@@ -212,6 +212,7 @@ class RateLimiter {
       this.tokens -= 1;
       return;
     }
+    this.interval.ref?.();
     return new Promise((resolve) => {
       this.queue.push(resolve);
     });
@@ -221,6 +222,9 @@ class RateLimiter {
     while (this.tokens > 0 && this.queue.length > 0) {
       this.tokens -= 1;
       this.queue.shift()?.();
+    }
+    if (this.queue.length === 0) {
+      this.interval.unref?.();
     }
   }
 }
@@ -626,6 +630,11 @@ export interface StockBar {
   t: string;
 }
 
+export interface StockBarsRangeOptions {
+  feed?: string;
+  adjustment?: "raw" | "split" | "dividend" | "all";
+}
+
 export async function getStockBars(
   symbols: string[],
   timeframe: string = "1Day",
@@ -648,8 +657,9 @@ export async function getStockBarsRange(
   start: string,
   end: string,
   userId?: number,
+  options?: StockBarsRangeOptions,
 ): Promise<Map<string, StockBar[]>> {
-  const feed = process.env.ALPACA_STOCK_STREAM_FEED?.trim() || "iex";
+  const feed = options?.feed ?? (process.env.ALPACA_STOCK_STREAM_FEED?.trim() || "iex");
   const merged = new Map<string, StockBar[]>();
   let pageToken: string | undefined;
 
@@ -662,6 +672,7 @@ export async function getStockBarsRange(
       limit: "10000",
       feed,
     });
+    if (options?.adjustment) params.set("adjustment", options.adjustment);
     if (pageToken) params.set("page_token", pageToken);
     await barFetchLimiter.throttle();
     const data = await alpacaFetch(`${DATA_URL}/stocks/bars?${params.toString()}`, {}, userId);

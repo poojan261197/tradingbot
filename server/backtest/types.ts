@@ -4,7 +4,17 @@ export type BacktestStrategy =
   | "mean_reversion_long"
   | "sentiment"
   | "options"
-  | "rayner_rsi_pullback";
+  | "rayner_rsi_pullback"
+  | "relative_strength_rotation"
+  | "opening_range_breakout"
+  | "vix_mean_reversion"
+  | "trend_following_pullback"
+  | "qqe_ssl_hybrid"
+  | "ibs_mean_reversion"
+  | "rsi2_mean_reversion"
+  | "cumulative_rsi2_mean_reversion"
+  | "connors_3day_low"
+  | "month_turn_spy";
 export type BacktestRegimeType = "trending" | "ranging" | "uncertain";
 export type BacktestRegimeTrend = "bullish" | "bearish" | "sideways";
 export type BacktestRegimeVolatility = "high" | "normal" | "low";
@@ -72,6 +82,36 @@ export interface BacktestConfig {
   raynerEntryRsi?: number;
   raynerExitRsi?: number;
   raynerMaxHoldDays?: number;
+  relativeStrengthLookbackDays?: number;
+  relativeStrengthRankPercentile?: number;
+  relativeStrengthMaxFiveDayRunupPct?: number;
+  relativeStrengthMarketFilter?: "spy_above_20ma" | "spy_above_50ma";
+  relativeStrengthMaxHoldDays?: number;
+  openingRangeVolumeMultiplier?: number;
+  openingRangeMaxWidthPct?: number;
+  openingRangeTargetMultiple?: number;
+  openingRangeRiskPerTradePct?: number;
+  vixRise3dPctMin?: number;
+  vixLevelMin?: number;
+  vixStopRisePct?: number;
+  vixMaxHoldDays?: number;
+  vixMaxAccountPct?: number;
+  trendAdxMin?: number;
+  trendPullbackLookbackDays?: number;
+  trendMaxHoldDays?: number;
+  trendRiskPerTradePct?: number;
+  trendRewardRisk?: number;
+  hybridAtrStopMultiple?: number;
+  hybridMaxHoldDays?: number;
+  hybridRiskPerTradePct?: number;
+  hybridTimeframe?: "1Day" | "5Min" | "1Min";
+  hybridEntryOnSignalEdge?: boolean;
+  meanReversionEmergencyStopPct?: number;
+  meanReversionMaxHoldDays?: number;
+  meanReversionRiskPerTradePct?: number;
+  ibsEntryThreshold?: number;
+  ibsExitThreshold?: number;
+  trendExitOnIbs?: boolean;
   /** Use ATR-based dynamic exits instead of fixed pct stop/take. Default false. */
   useAtrExits?: boolean;
   /** ATR lookback in daily bars for stop/take sizing. Default 14. */

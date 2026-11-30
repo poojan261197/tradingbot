@@ -36,6 +36,19 @@ export interface SignalShadowSnapshot {
   opportunityDecision?: "promising" | "weak" | null;
   opportunityThreshold?: number | null;
   opportunitySummary?: string | null;
+  kronos?: {
+    status: "agree" | "disagree" | "neutral" | "unavailable" | "insufficient_context" | "disabled";
+    gateAction: "allow" | "block" | "rank_boost" | "rank_penalty" | "execution_blocked";
+    model: string | null;
+    timeframe: "5Min" | "1Day" | null;
+    predLen: number | null;
+    forecastReturnPct: number | null;
+    directionalReturnPct: number | null;
+    edgeAtr: number | null;
+    confidence: "low" | "medium" | "high" | null;
+    reason: string;
+    latencyMs: number | null;
+  } | null;
   bypassReason?: string;
 }
 

@@ -133,6 +133,13 @@ describe("paper strategy activation", () => {
       paperOnly: true,
       tournamentRunId: tournament.id,
       sourceBacktestRunId: 52,
+      minimumTradingDays: 30,
+      initialSizing: "broker_minimum",
+      monitoring: {
+        evaluator: "nightly_strategy_evaluator",
+        autoPauseOnDrawdownMultipleOfMaxWalkForwardFold: 2,
+        autoPauseOnWinRateBelowMinWalkForwardFold: true,
+      },
     });
     expect(JSON.parse(result.activation.promotionGateSnapshotJson)).toMatchObject({
       status: "paper_candidate",

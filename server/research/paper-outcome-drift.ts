@@ -5,6 +5,7 @@ import type {
   StrategyTournamentRunRow,
   Trade,
 } from "@shared/schema";
+import type { BacktestResult, WalkForwardReport } from "../backtest/types";
 import type { IStorage } from "../storage-types";
 import { getLatestMacroSnapshotAsOf } from "./macro-backfill";
 import { eventContextLabels, getEventWindowFlagsAsOf, type EventContextLabel } from "./event-context";
@@ -84,6 +85,12 @@ export interface PaperOutcomeDriftReport {
     byMacroRegime: Record<MacroRegimeLabel, { expectedExpectancy: number; paperExpectancy: number; driftPct: number | null; paperTradeCount: number }>;
     byEventContext: Partial<Record<EventContextLabel, { expectedExpectancy: number; paperExpectancy: number; driftPct: number | null; paperTradeCount: number }>>;
   };
+  autoPause: {
+    triggered: boolean;
+    reasons: string[];
+    walkForwardMaxFoldDrawdownPct: number | null;
+    walkForwardMinFoldWinRate: number | null;
+  };
   attributedTrades: AttributedPaperTrade[];
   failureReasons: string[];
   decision: string;
@@ -103,6 +110,7 @@ export interface PaperOutcomeValidationStorage
   extends Pick<
     IStorage,
     | "getPaperStrategyActivations"
+    | "getBacktestRun"
     | "getTrades"
     | "getStrategyTournamentRun"
     | "listStrategySweepRuns"
@@ -149,6 +157,27 @@ function parseJson<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function tradingDaysBetween(startIso: string, endIso: string): number {
+  const start = new Date(startIso);
+  const end = new Date(endIso);
+  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end < start) return 0;
+  let days = 0;
+  const cursor = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate()));
+  const last = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
+  while (cursor <= last) {
+    const dow = cursor.getUTCDay();
+    if (dow !== 0 && dow !== 6) days += 1;
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return days;
+}
+
+function minimumTradingDaysFromConfig(activation: PaperStrategyActivationRow): number {
+  const config = parseJson<{ minimumTradingDays?: unknown }>(activation.configSnapshotJson, {});
+  const value = Number(config.minimumTradingDays);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
 
 function readNumberEnv(name: string, fallback: number): number {
@@ -396,6 +425,75 @@ function evaluateDrift(params: {
   };
 }
 
+function extractWalkForwardGuardMetrics(resultJson: string | null | undefined): {
+  maxFoldDrawdownPct: number | null;
+  minFoldWinRate: number | null;
+} {
+  const report = parseJson<Partial<WalkForwardReport> | Partial<BacktestResult> | null>(resultJson, null);
+  if (!report || (report as { kind?: string }).kind !== "walk_forward") {
+    return { maxFoldDrawdownPct: null, minFoldWinRate: null };
+  }
+  const folds = Array.isArray((report as Partial<WalkForwardReport>).folds)
+    ? (report as Partial<WalkForwardReport>).folds ?? []
+    : [];
+  const foldSummaries = folds
+    .map((fold) => fold.testResult?.summary)
+    .filter((summary): summary is BacktestResult["summary"] => summary != null);
+  const drawdowns = foldSummaries
+    .map((summary) => Number(summary.maxDrawdownPct))
+    .filter(Number.isFinite);
+  const winRates = foldSummaries
+    .filter((summary) => Number(summary.totalTrades) > 0)
+    .map((summary) => Number(summary.winRate))
+    .filter(Number.isFinite);
+  return {
+    maxFoldDrawdownPct: drawdowns.length ? Math.max(...drawdowns) : null,
+    minFoldWinRate: winRates.length ? Math.min(...winRates) : null,
+  };
+}
+
+async function evaluateAutoPause(
+  storage: Pick<IStorage, "getBacktestRun">,
+  userId: number,
+  activation: PaperStrategyActivationRow,
+  report: PaperOutcomeDriftReport,
+  gates: PaperDriftGates,
+): Promise<PaperOutcomeDriftReport["autoPause"]> {
+  if (activation.sourceBacktestRunId == null || report.paper.tradeCount < Math.max(1, gates.minPaperTrades)) {
+    return {
+      triggered: false,
+      reasons: [],
+      walkForwardMaxFoldDrawdownPct: null,
+      walkForwardMinFoldWinRate: null,
+    };
+  }
+  const sourceRun = await storage.getBacktestRun(activation.sourceBacktestRunId, userId);
+  const metrics = extractWalkForwardGuardMetrics(sourceRun?.resultJson);
+  const reasons: string[] = [];
+  if (
+    metrics.maxFoldDrawdownPct != null &&
+    report.paper.maxDrawdownPct > metrics.maxFoldDrawdownPct * 2
+  ) {
+    reasons.push(
+      `paper drawdown ${report.paper.maxDrawdownPct} > 2x max walk-forward fold drawdown ${metrics.maxFoldDrawdownPct}`,
+    );
+  }
+  if (
+    metrics.minFoldWinRate != null &&
+    report.paper.winRate < metrics.minFoldWinRate
+  ) {
+    reasons.push(
+      `paper win rate ${report.paper.winRate} < minimum walk-forward fold win rate ${metrics.minFoldWinRate}`,
+    );
+  }
+  return {
+    triggered: reasons.length > 0,
+    reasons,
+    walkForwardMaxFoldDrawdownPct: metrics.maxFoldDrawdownPct,
+    walkForwardMinFoldWinRate: metrics.minFoldWinRate,
+  };
+}
+
 export async function buildPaperOutcomeDriftReport(
   storage: PaperOutcomeValidationStorage,
   userId: number,
@@ -426,10 +524,26 @@ export async function buildPaperOutcomeDriftReport(
     macroDrift,
     eventDrift,
   });
+  const minimumTradingDays = minimumTradingDaysFromConfig(activation);
+  const elapsedTradingDays = minimumTradingDays > 0
+    ? tradingDaysBetween(activation.activatedAt, generatedAt)
+    : minimumTradingDays;
+  const ageLimited =
+    minimumTradingDays > 0 && elapsedTradingDays < minimumTradingDays
+      ? {
+          status: "pending" as const,
+          failureReasons: [
+            ...evaluation.failureReasons,
+            `paper age ${elapsedTradingDays} trading days < required ${minimumTradingDays}`,
+          ],
+          decision:
+            `Paper validation pending because paper age ${elapsedTradingDays} trading days < required ${minimumTradingDays}.`,
+        }
+      : evaluation;
 
   return {
     generatedAt,
-    status: evaluation.status,
+    status: ageLimited.status,
     activation: {
       id: activation.id,
       strategy: activation.strategy,
@@ -463,8 +577,14 @@ export async function buildPaperOutcomeDriftReport(
       byEventContext: eventDrift,
     },
     attributedTrades,
-    failureReasons: evaluation.failureReasons,
-    decision: evaluation.decision,
+    autoPause: {
+      triggered: false,
+      reasons: [],
+      walkForwardMaxFoldDrawdownPct: null,
+      walkForwardMinFoldWinRate: null,
+    },
+    failureReasons: ageLimited.failureReasons,
+    decision: ageLimited.decision,
   };
 }
 
@@ -484,6 +604,11 @@ export async function runPaperOutcomeValidation(
   const parsedReports: PaperOutcomeDriftReport[] = [];
   for (const activation of targets) {
     const parsedReport = await buildPaperOutcomeDriftReport(storage, userId, activation, gates);
+    const autoPause = await evaluateAutoPause(storage, userId, activation, parsedReport, gates);
+    parsedReport.autoPause = autoPause;
+    if (autoPause.triggered) {
+      parsedReport.decision = `${parsedReport.decision} Auto-paused because ${autoPause.reasons.join("; ")}.`;
+    }
     const saved = await storage.savePaperValidationReport(userId, {
       activationId: activation.id,
       sourceTournamentRunId: activation.sourceTournamentRunId,
@@ -495,13 +620,21 @@ export async function runPaperOutcomeValidation(
       paperExpectancy: parsedReport.paper.expectancy,
       driftPct: parsedReport.drift.expectancyDriftPct,
       reportJson: JSON.stringify(parsedReport),
-      failureReasonsJson: JSON.stringify(parsedReport.failureReasons),
+      failureReasonsJson: JSON.stringify([...parsedReport.failureReasons, ...autoPause.reasons]),
       generatedAt: parsedReport.generatedAt,
     });
     savedReports.push(saved);
     parsedReports.push(parsedReport);
 
-    if (parsedReport.status === "failed" || parsedReport.status === "quarantined") {
+    if (autoPause.triggered) {
+      await storage.updatePaperStrategyActivation(activation.id, {
+        status: "paused",
+        updatedAt: parsedReport.generatedAt,
+        pausedAt: parsedReport.generatedAt,
+        latestValidationStatus: "auto_paused",
+        notes: [activation.notes, parsedReport.decision].filter(Boolean).join("\n"),
+      }, userId);
+    } else if (parsedReport.status === "failed" || parsedReport.status === "quarantined") {
       await storage.updatePaperStrategyActivation(activation.id, {
         status: "failed_validation",
         updatedAt: parsedReport.generatedAt,

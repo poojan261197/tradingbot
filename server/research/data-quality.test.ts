@@ -93,6 +93,40 @@ describe("research data quality gates", () => {
     expect(report.issues.some((issue) => issue.code === "duplicate_bar")).toBe(true);
   });
 
+  it("ignores expected overnight intraday session gaps but flags gaps during the regular session", () => {
+    const overnight = analyzeResearchBars({
+      bars: [
+        bar({ timestamp: "2026-05-18T19:55:00.000Z" } as any),
+        bar({ timestamp: "2026-05-19T13:30:00.000Z" } as any),
+      ],
+      symbol: "AAPL",
+      timeframe: "5Min",
+      source: "alpaca",
+      startIso: "2026-05-18T19:00:00.000Z",
+      endIso: NOW,
+      asOfIso: NOW,
+      maxBarStalenessMinutes: 60,
+      maxPriceJumpPct: 0.35,
+    });
+    const intraday = analyzeResearchBars({
+      bars: [
+        bar({ timestamp: "2026-05-19T14:30:00.000Z" } as any),
+        bar({ timestamp: "2026-05-19T14:45:00.000Z" } as any),
+      ],
+      symbol: "AAPL",
+      timeframe: "5Min",
+      source: "alpaca",
+      startIso: "2026-05-19T14:00:00.000Z",
+      endIso: NOW,
+      asOfIso: NOW,
+      maxBarStalenessMinutes: 60,
+      maxPriceJumpPct: 0.35,
+    });
+
+    expect(overnight.issues.some((item) => item.code === "missing_bar_range")).toBe(false);
+    expect(intraday.issues.some((item) => item.code === "missing_bar_range")).toBe(true);
+  });
+
   it("detects stale market bars", async () => {
     const storage = new MemStorage();
     await seedGoodContext(storage);

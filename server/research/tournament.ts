@@ -6,6 +6,7 @@ import type {
   WalkForwardReport,
 } from "../backtest/types";
 import type { EventContextLabel, EventRiskLevel } from "./event-context";
+import type { IbsTournamentBaselines } from "./ibs-tournament-baselines";
 
 export type PromotionStatus =
   | "rejected"
@@ -90,6 +91,7 @@ export interface StrategyTournamentReport {
     fallbackReason: string | null;
   };
   entries: StrategyTournamentEntry[];
+  baselines?: Record<string, IbsTournamentBaselines & { beatsRiskAdjustedSpy: boolean }>;
   winner: StrategyTournamentEntry | null;
   notes: string[];
 }
@@ -332,6 +334,8 @@ export function evaluatePromotion(params: {
   allowedMacroRegimes?: MacroRegimeLabel[];
   byEventContext?: Record<EventContextLabel, MacroRegimePerformance>;
   executionCostModel?: StrategyTournamentReport["executionCostModel"];
+  tournamentBaseline?: IbsTournamentBaselines & { beatsRiskAdjustedSpy: boolean };
+  requireTournamentBaseline?: boolean;
 }): { status: PromotionStatus; failureReasons: string[]; decision: string } {
   const gates = { ...DEFAULT_PROMOTION_GATES, ...params.gates };
   if (params.quarantined) {
@@ -426,6 +430,17 @@ export function evaluatePromotion(params: {
   if (gates.requirePositiveExpectancyAfterCosts && params.summary.expectancy <= 0) {
     failures.push(`post-cost expectancy ${params.summary.expectancy} <= 0`);
   }
+  if (params.requireTournamentBaseline && !params.tournamentBaseline) {
+    failures.push("required buy-and-hold and matched-random tournament baselines are missing");
+  }
+  if (params.tournamentBaseline) {
+    if (!params.tournamentBaseline.beatsRiskAdjustedSpy) {
+      failures.push("strategy does not beat the SPY buy-and-hold baseline on Sharpe ratio");
+    }
+    if (!params.tournamentBaseline.randomEntry.strategyBeatsP95) {
+      failures.push(`strategy profit factor ${params.tournamentBaseline.randomEntry.strategyProfitFactor} does not exceed random-entry p95 ${params.tournamentBaseline.randomEntry.p95ProfitFactor}`);
+    }
+  }
 
   if (failures.length > 0) {
     return {
@@ -449,6 +464,8 @@ export function buildStrategyTournamentReport(params: {
   quarantinedStrategies?: string[];
   macroRegimeByTradeKey?: Record<string, MacroRegimeLabel>;
   eventContextByTradeKey?: Record<string, EventContextLabel[]>;
+  baselinesByStrategy?: Record<string, IbsTournamentBaselines>;
+  requireTournamentBaselines?: boolean;
   generatedAt?: string;
 }): StrategyTournamentReport {
   const gates = { ...DEFAULT_PROMOTION_GATES, ...params.gates };
@@ -484,6 +501,15 @@ export function buildStrategyTournamentReport(params: {
     const byMacroRegime = summarizeByMacroRegime(trades, params.macroRegimeByTradeKey);
     const byEventContext = summarizeByEventContext(trades, params.eventContextByTradeKey);
     const allowedRegimes = allowedMacroRegimes(byMacroRegime, gates);
+    const sharpeLikeScore = params.backtestResult.summary.sharpeRatio;
+    const rawBaseline = params.baselinesByStrategy?.[strategy];
+    const tournamentBaseline = rawBaseline
+      ? {
+        ...rawBaseline,
+        beatsRiskAdjustedSpy: sharpeLikeScore > rawBaseline.buyAndHoldSpy.sharpeRatio ||
+          sharpeLikeScore > rawBaseline.buyAndHoldSpy.exposureAdjusted.sharpeRatio,
+      }
+      : undefined;
     const promotion = evaluatePromotion({
       summary,
       maxDrawdownPct: drawdown.maxDrawdownPct,
@@ -496,8 +522,9 @@ export function buildStrategyTournamentReport(params: {
       allowedMacroRegimes: allowedRegimes,
       byEventContext,
       executionCostModel,
+      tournamentBaseline,
+      requireTournamentBaseline: params.requireTournamentBaselines === true,
     });
-    const sharpeLikeScore = params.backtestResult.summary.sharpeRatio;
     return {
       strategy,
       promotionStatus: promotion.status,
@@ -547,6 +574,17 @@ export function buildStrategyTournamentReport(params: {
     gates,
     executionCostModel,
     entries,
+    baselines: params.baselinesByStrategy
+      ? Object.fromEntries(entries.flatMap((entry) => {
+        const baseline = params.baselinesByStrategy?.[entry.strategy];
+        if (!baseline) return [];
+        return [[entry.strategy, {
+          ...baseline,
+          beatsRiskAdjustedSpy: entry.sharpeLikeScore > baseline.buyAndHoldSpy.sharpeRatio ||
+            entry.sharpeLikeScore > baseline.buyAndHoldSpy.exposureAdjusted.sharpeRatio,
+        }]];
+      }))
+      : undefined,
     winner: entries.find((entry) => entry.promotionStatus === "paper_candidate") ?? entries[0] ?? null,
     notes: [
       "Tournament rankings are research-only; passing gates promotes a strategy to paper_candidate, never live trading.",

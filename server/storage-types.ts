@@ -29,6 +29,8 @@ import type {
   InsertWeightRecommendationLog,
   ReconciliationLogRow,
   InsertReconciliationLog,
+  ExternalBrokerPositionRow,
+  InsertExternalBrokerPosition,
   UserRow,
   InsertUser,
   SessionRow,
@@ -70,6 +72,12 @@ import type {
   InsertModelPerformanceHistory,
   StrategyHealthMetricsRow,
   InsertStrategyHealthMetrics,
+  StrategyEvaluationRow,
+  InsertStrategyEvaluation,
+  StrategyResearchStatusRow,
+  InsertStrategyResearchStatus,
+  SignalGateRecommendationActionRow,
+  InsertSignalGateRecommendationAction,
   PortfolioOptimizationHistoryRow,
   InsertPortfolioOptimizationHistory,
   TradeRationaleRow,
@@ -289,6 +297,9 @@ export interface IStorage {
   upsertReconciliationStatus(userId: number, entry: InsertReconciliationLog): Promise<void>;
   getLatestReconciliation(userId: number): Promise<ReconciliationLogRow | null>;
   getReconciliationHistory(userId: number, limit: number): Promise<ReconciliationLogRow[]>;
+  upsertExternalBrokerPosition(userId: number, entry: Omit<InsertExternalBrokerPosition, "userId">): Promise<ExternalBrokerPositionRow>;
+  getActiveExternalBrokerPositions(userId: number): Promise<ExternalBrokerPositionRow[]>;
+  resolveExternalBrokerPosition(userId: number, symbol: string, resolvedAt: string): Promise<void>;
 
   getHistoricalBars(
     userId: number,
@@ -474,6 +485,36 @@ export interface IStorage {
     userId: number,
     strategy: string,
   ): Promise<StrategyHealthMetricsRow | null>;
+
+  // Strategy performance evaluations
+  saveStrategyEvaluation(
+    userId: number,
+    entry: Omit<InsertStrategyEvaluation, "userId">,
+  ): Promise<StrategyEvaluationRow>;
+  getStrategyEvaluations(
+    userId: number,
+    options?: { strategy?: string; type?: string; limit?: number },
+  ): Promise<StrategyEvaluationRow[]>;
+
+  upsertStrategyResearchStatus(
+    userId: number,
+    entry: Omit<InsertStrategyResearchStatus, "userId">,
+  ): Promise<StrategyResearchStatusRow>;
+  getStrategyResearchStatus(
+    userId: number,
+    strategyName: string,
+  ): Promise<StrategyResearchStatusRow | null>;
+  listStrategyResearchStatuses(userId: number): Promise<StrategyResearchStatusRow[]>;
+
+  // Signal gate recommendation review actions
+  logSignalGateRecommendationAction(
+    userId: number,
+    entry: Omit<InsertSignalGateRecommendationAction, "userId">,
+  ): Promise<SignalGateRecommendationActionRow>;
+  listSignalGateRecommendationActions(
+    userId: number,
+    options?: { recommendationId?: string; limit?: number; sinceIso?: string },
+  ): Promise<SignalGateRecommendationActionRow[]>;
 
   // Portfolio optimization history
   savePortfolioOptimizationHistory(

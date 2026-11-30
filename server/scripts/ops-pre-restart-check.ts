@@ -57,6 +57,12 @@ async function main() {
         console.log(`- ${position.symbol}: qty=${position.qty}, marketValue=${position.marketValue}`);
       }
     }
+    if (report.acknowledgedExternalPositions.length) {
+      console.log("Acknowledged unmanaged external positions (excluded from bot accounting):");
+      for (const position of report.acknowledgedExternalPositions) {
+        console.log(`- ${position.symbol}: qty=${position.qty}, marketValue=${position.marketValue}`);
+      }
+    }
     if (report.dbOnlyPositions.length) {
       console.log("DB-only positions:");
       for (const position of report.dbOnlyPositions) {

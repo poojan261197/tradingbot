@@ -761,6 +761,48 @@ export async function runBacktest(
   progress?: ProgressHandler,
   options?: BacktestRunOptions,
 ): Promise<BacktestResult> {
+  if (
+    config.strategies.length === 1 &&
+    config.strategies[0] === "relative_strength_rotation"
+  ) {
+    const { runRelativeStrengthRotationBacktest } = await import("./relative-strength-rotation");
+    return runRelativeStrengthRotationBacktest(config, userId, progress);
+  }
+  if (
+    config.strategies.length === 1 &&
+    config.strategies[0] === "opening_range_breakout"
+  ) {
+    const { runOpeningRangeBreakoutBacktest } = await import("./opening-range-breakout");
+    return runOpeningRangeBreakoutBacktest(config, userId, progress);
+  }
+  if (
+    config.strategies.length === 1 &&
+    config.strategies[0] === "vix_mean_reversion"
+  ) {
+    const { runVixMeanReversionBacktest } = await import("./vix-mean-reversion");
+    return runVixMeanReversionBacktest(config, userId, progress);
+  }
+  if (
+    config.strategies.length === 1 &&
+    config.strategies[0] === "trend_following_pullback"
+  ) {
+    const { runTrendFollowingPullbackBacktest } = await import("./trend-following-pullback");
+    return runTrendFollowingPullbackBacktest(config, userId, progress);
+  }
+  if (
+    config.strategies.length === 1 &&
+    config.strategies[0] === "qqe_ssl_hybrid"
+  ) {
+    const { runQqeSslHybridBacktest } = await import("./qqe-ssl-hybrid");
+    return runQqeSslHybridBacktest(config, userId, progress);
+  }
+  if (
+    config.strategies.length === 1 &&
+    ["ibs_mean_reversion", "rsi2_mean_reversion", "cumulative_rsi2_mean_reversion", "connors_3day_low", "month_turn_spy"].includes(config.strategies[0])
+  ) {
+    const { runDailyEtfMeanReversionBacktest } = await import("./daily-etf-mean-reversion");
+    return runDailyEtfMeanReversionBacktest(config, userId, progress);
+  }
   const executionCostModel = await resolveExecutionCostModel(storage, userId, {
     asOfIso: new Date().toISOString(),
   });

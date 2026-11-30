@@ -258,6 +258,46 @@ describe("paper outcome drift monitoring", () => {
     expect(await storage.listPaperValidationReports(1)).toHaveLength(1);
   });
 
+  it("auto-pauses paper activation when paper results breach walk-forward safety stops", async () => {
+    const storage = new MemStorage();
+    const { activation } = await seedActivation(storage);
+    const sourceRun = await storage.createBacktestRun({
+      kind: "walk_forward",
+      status: "completed",
+      configJson: "{}",
+      resultJson: JSON.stringify({
+        kind: "walk_forward",
+        folds: [
+          { testResult: { summary: { totalTrades: 30, winRate: 0.55, maxDrawdownPct: 0.05 } } },
+          { testResult: { summary: { totalTrades: 30, winRate: 0.5, maxDrawdownPct: 0.06 } } },
+        ],
+      }),
+      summaryJson: "{}",
+      progressJson: null,
+      errorMessage: null,
+      createdAt: "2026-04-01T00:00:00.000Z",
+      startedAt: "2026-04-01T00:00:00.000Z",
+      completedAt: "2026-04-01T00:01:00.000Z",
+    }, 1);
+    await storage.updatePaperStrategyActivation(activation.id, {
+      sourceBacktestRunId: sourceRun.id,
+    }, 1);
+    await seedClosedTrade(storage, -10, "2026-04-03T14:30:00.000Z");
+    await seedClosedTrade(storage, -80, "2026-04-04T14:30:00.000Z");
+
+    const result = await runPaperOutcomeValidation(storage, 1, {
+      activationId: activation.id,
+      gates: { ...gates, maxPaperDrawdownPct: 0.8, minPaperProfitFactor: 0 },
+    });
+    const updated = (await storage.getPaperStrategyActivations(1, { limit: 10 }))
+      .find((row) => row.id === activation.id);
+
+    expect(result.parsedReports[0]!.autoPause.triggered).toBe(true);
+    expect(result.parsedReports[0]!.autoPause.reasons.join(" ")).toContain("minimum walk-forward fold win rate");
+    expect(updated?.status).toBe("paused");
+    expect(updated?.latestValidationStatus).toBe("auto_paused");
+  });
+
   it("supports quarantine override", async () => {
     const storage = new MemStorage();
     const { activation } = await seedActivation(storage);

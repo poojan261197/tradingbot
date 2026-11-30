@@ -10,6 +10,8 @@ import {
 } from "./tournament";
 import { getLatestMacroSnapshotAsOf } from "./macro-backfill";
 import { eventContextLabels, getEventWindowFlagsAsOf, type EventContextLabel, type EventRiskLevel } from "./event-context";
+import { fetchDailyHistoricalRange } from "../backtest/historical-fetcher";
+import { buildIbsTournamentBaselines, type IbsTournamentBaselines } from "./ibs-tournament-baselines";
 
 export interface RunTournamentOptions {
   runId: number;
@@ -243,12 +245,31 @@ export async function runTournamentFromBacktestRun(
   const gates = cleanOptionalGateNumbers({ ...readPromotionGatesFromEnv(), ...options.gates });
   const macroRegimeByTradeKey = await buildMacroRegimeLookupForTrades(storage, userId, backtestResult.trades);
   const eventContextByTradeKey = await buildEventContextLookupForTrades(storage, userId, backtestResult.trades);
+  const ibsTrades = backtestResult.trades.filter((trade) => trade.strategy === "ibs_mean_reversion");
+  const baselinesByStrategy: Record<string, IbsTournamentBaselines> = {};
+  if (ibsTrades.length > 0) {
+    const symbols = Array.from(new Set(ibsTrades.map((trade) => trade.symbol)));
+    const barsBySymbol = new Map(await Promise.all(symbols.map(async (symbol) => [
+      symbol,
+      await fetchDailyHistoricalRange(symbol, userId, {
+        startIso: `${backtestResult.config.startDate}T00:00:00.000Z`,
+        endIso: `${backtestResult.config.endDate}T23:59:59.999Z`,
+      }),
+    ] as const)));
+    baselinesByStrategy.ibs_mean_reversion = buildIbsTournamentBaselines({
+      config: backtestResult.config,
+      trades: ibsTrades,
+      barsBySymbol,
+    });
+  }
   const report = buildStrategyTournamentReport({
     backtestResult,
     walkForwardReport,
     gates,
     macroRegimeByTradeKey,
     eventContextByTradeKey,
+    baselinesByStrategy,
+    requireTournamentBaselines: ibsTrades.length > 0,
   });
   const now = new Date().toISOString();
 

@@ -18,13 +18,14 @@ if ($existing) {
 }
 
 $env:NODE_ENV = "production"
+$env:SESSION_COOKIE_SECURE = "false"
 
 Write-Host "Starting TradeBot..."
 $proc = Start-Process powershell -ArgumentList @(
   "-NoProfile",
   "-ExecutionPolicy", "Bypass",
   "-Command",
-  "cd '$AppDir'; & '$npmCmd' start *> logs\app-local.log"
+  "cd '$AppDir'; `$env:SESSION_COOKIE_SECURE='false'; & '$npmCmd' start *> logs\app-local.log"
 ) -PassThru -WindowStyle Minimized
 
 Start-Sleep -Seconds 6

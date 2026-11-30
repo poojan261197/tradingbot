@@ -25,6 +25,7 @@ import {
   deferredLiquidations,
   weightRecommendationLog,
   reconciliationLog,
+  externalBrokerPositions,
   regimeState,
   mlSummaryCache,
   signalHealthCache,
@@ -44,6 +45,9 @@ import {
   ensemblePredictions,
   modelPerformanceHistory,
   strategyHealthMetrics,
+  strategyEvaluations,
+  strategyResearchStatus,
+  signalGateRecommendationActions,
   portfolioOptimizationHistory,
   tradeRationale,
   regimeTransitionEvents,
@@ -87,6 +91,8 @@ import type {
   InsertWeightRecommendationLog,
   ReconciliationLogRow,
   InsertReconciliationLog,
+  ExternalBrokerPositionRow,
+  InsertExternalBrokerPosition,
   RegimeStateRow,
   MlSummaryCacheRow,
   SignalHealthCacheRow,
@@ -122,6 +128,12 @@ import type {
   InsertModelPerformanceHistory,
   StrategyHealthMetricsRow,
   InsertStrategyHealthMetrics,
+  StrategyEvaluationRow,
+  InsertStrategyEvaluation,
+  StrategyResearchStatusRow,
+  InsertStrategyResearchStatus,
+  SignalGateRecommendationActionRow,
+  InsertSignalGateRecommendationAction,
   PortfolioOptimizationHistoryRow,
   InsertPortfolioOptimizationHistory,
   TradeRationaleRow,
@@ -609,6 +621,22 @@ export class DbStorage implements IStorage {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_strategy_activations_active_source_strategy
         ON paper_strategy_activations(user_id, source_tournament_run_id, strategy)
         WHERE status = 'paper_active';
+      CREATE TABLE IF NOT EXISTS external_broker_positions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL,
+        quantity REAL NOT NULL,
+        asset_class TEXT NOT NULL,
+        disposition TEXT NOT NULL DEFAULT 'unmanaged_external',
+        reason TEXT NOT NULL,
+        broker_observed_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS external_broker_positions_user_symbol_idx
+        ON external_broker_positions(user_id, symbol, resolved_at);
       CREATE TABLE IF NOT EXISTS paper_validation_reports (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id),
@@ -643,9 +671,84 @@ export class DbStorage implements IStorage {
       );
       CREATE INDEX IF NOT EXISTS model_promotions_user_promoted_at_idx
         ON model_promotions(user_id, promoted_at);
+      CREATE TABLE IF NOT EXISTS strategy_evaluations (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL DEFAULT 1,
+        type TEXT NOT NULL DEFAULT 'performance',
+        strategy TEXT NOT NULL,
+        evaluated_at TEXT NOT NULL,
+        window_days INTEGER NOT NULL,
+        trade_count INTEGER,
+        win_rate REAL,
+        avg_pnl REAL,
+        total_pnl REAL,
+        profit_factor REAL,
+        sharpe_ratio REAL,
+        recommendation TEXT,
+        recommendation_reason TEXT
+      );
+      CREATE INDEX IF NOT EXISTS strategy_evaluations_evaluated_at_idx
+        ON strategy_evaluations(user_id, evaluated_at);
+      CREATE INDEX IF NOT EXISTS strategy_evaluations_strategy_idx
+        ON strategy_evaluations(user_id, strategy, evaluated_at);
+      CREATE TABLE IF NOT EXISTS strategy_research_status (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        strategy_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        last_backtest_id INTEGER,
+        last_walkforward_id INTEGER,
+        last_tournament_id INTEGER,
+        paper_activation_id INTEGER,
+        blocking_reason TEXT,
+        data_requirements TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL,
+        UNIQUE(user_id, strategy_name)
+      );
+      CREATE INDEX IF NOT EXISTS strategy_research_status_user_status_idx
+        ON strategy_research_status(user_id, status, updated_at);
+      CREATE TABLE IF NOT EXISTS signal_gate_recommendation_actions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id),
+        recommendation_id TEXT NOT NULL,
+        generated_at TEXT NOT NULL,
+        strategy TEXT NOT NULL,
+        gate_action TEXT NOT NULL,
+        action TEXT NOT NULL,
+        action_at TEXT NOT NULL,
+        applied_by TEXT NOT NULL,
+        status TEXT NOT NULL,
+        evidence_json TEXT NOT NULL,
+        result_json TEXT
+      );
+      CREATE INDEX IF NOT EXISTS signal_gate_recommendation_actions_user_action_at_idx
+        ON signal_gate_recommendation_actions(user_id, action_at);
+      CREATE INDEX IF NOT EXISTS signal_gate_recommendation_actions_user_recommendation_idx
+        ON signal_gate_recommendation_actions(user_id, recommendation_id, action_at);
     `);
+    this.ensureStrategyEvaluationColumns();
     this.ensureBacktestTrainingExampleNimColumns();
     this.ensureMlRuntimeConfigColumns();
+  }
+
+  private ensureStrategyEvaluationColumns(): void {
+    const table = this.sqlite
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'strategy_evaluations'`)
+      .get();
+    if (!table) return;
+    const columns = new Set(
+      (
+        this.sqlite
+          .prepare(`PRAGMA table_info(strategy_evaluations)`)
+          .all() as Array<{ name: string }>
+      ).map((column) => column.name),
+    );
+    if (!columns.has("type")) {
+      this.sqlite.prepare(`ALTER TABLE strategy_evaluations ADD COLUMN type TEXT DEFAULT 'performance' NOT NULL`).run();
+    }
+    if (!columns.has("user_id")) {
+      this.sqlite.prepare(`ALTER TABLE strategy_evaluations ADD COLUMN user_id INTEGER DEFAULT 1 NOT NULL`).run();
+    }
   }
 
   private ensureMlRuntimeConfigColumns(): void {
@@ -664,7 +767,7 @@ export class DbStorage implements IStorage {
       this.sqlite.prepare(`ALTER TABLE ml_runtime_config ADD COLUMN gate_mode TEXT DEFAULT 'rank' NOT NULL`).run();
     }
     if (!columns.has("ml_role")) {
-      this.sqlite.prepare(`ALTER TABLE ml_runtime_config ADD COLUMN ml_role TEXT DEFAULT 'sizer' NOT NULL`).run();
+      this.sqlite.prepare(`ALTER TABLE ml_runtime_config ADD COLUMN ml_role TEXT DEFAULT 'logging_only' NOT NULL`).run();
     }
   }
 
@@ -2094,7 +2197,7 @@ export class DbStorage implements IStorage {
         shadowModel: "logistic-v1",
         shadowModeEnabled: 1,
         gateMode: "rank",
-        mlRole: "sizer",
+        mlRole: "logging_only",
         promotedAt: null,
         updatedAt: now,
       }).run();
@@ -3757,6 +3860,174 @@ export class DbStorage implements IStorage {
       .limit(1)
       .get();
     return row ?? null;
+  }
+
+  async upsertExternalBrokerPosition(
+    userId: number,
+    entry: Omit<InsertExternalBrokerPosition, "userId">,
+  ): Promise<ExternalBrokerPositionRow> {
+    await this.init();
+    const existing = this.db
+      .select()
+      .from(externalBrokerPositions)
+      .where(and(
+        eq(externalBrokerPositions.userId, userId),
+        eq(externalBrokerPositions.symbol, entry.symbol),
+        sql`${externalBrokerPositions.resolvedAt} is null`,
+      ))
+      .orderBy(desc(externalBrokerPositions.id))
+      .limit(1)
+      .get();
+    if (existing) {
+      return this.db
+        .update(externalBrokerPositions)
+        .set({ ...entry, userId, createdAt: existing.createdAt })
+        .where(eq(externalBrokerPositions.id, existing.id))
+        .returning()
+        .get();
+    }
+    return this.db.insert(externalBrokerPositions).values({ ...entry, userId }).returning().get();
+  }
+
+  async getActiveExternalBrokerPositions(userId: number): Promise<ExternalBrokerPositionRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(externalBrokerPositions)
+      .where(and(eq(externalBrokerPositions.userId, userId), sql`${externalBrokerPositions.resolvedAt} is null`))
+      .orderBy(asc(externalBrokerPositions.symbol))
+      .all();
+  }
+
+  async resolveExternalBrokerPosition(userId: number, symbol: string, resolvedAt: string): Promise<void> {
+    await this.init();
+    this.db
+      .update(externalBrokerPositions)
+      .set({ resolvedAt, updatedAt: resolvedAt })
+      .where(and(
+        eq(externalBrokerPositions.userId, userId),
+        eq(externalBrokerPositions.symbol, symbol),
+        sql`${externalBrokerPositions.resolvedAt} is null`,
+      ))
+      .run();
+  }
+
+  async saveStrategyEvaluation(
+    userId: number,
+    entry: Omit<InsertStrategyEvaluation, "userId">,
+  ): Promise<StrategyEvaluationRow> {
+    await this.init();
+    return this.db.insert(strategyEvaluations).values({
+      ...entry,
+      userId,
+      type: entry.type ?? "performance",
+    }).returning().get();
+  }
+
+  async getStrategyEvaluations(
+    userId: number,
+    options?: { strategy?: string; type?: string; limit?: number },
+  ): Promise<StrategyEvaluationRow[]> {
+    await this.init();
+    const conditions = [eq(strategyEvaluations.userId, userId)];
+    if (options?.strategy) conditions.push(eq(strategyEvaluations.strategy, options.strategy));
+    if (options?.type) conditions.push(eq(strategyEvaluations.type, options.type));
+    const rows = this.db
+      .select()
+      .from(strategyEvaluations)
+      .where(and(...conditions))
+      .orderBy(desc(strategyEvaluations.evaluatedAt), desc(strategyEvaluations.id))
+      .all();
+    return options?.limit ? rows.slice(0, options.limit) : rows;
+  }
+
+  async upsertStrategyResearchStatus(
+    userId: number,
+    entry: Omit<InsertStrategyResearchStatus, "userId">,
+  ): Promise<StrategyResearchStatusRow> {
+    await this.init();
+    return this.db
+      .insert(strategyResearchStatus)
+      .values({
+        ...entry,
+        userId,
+        dataRequirements: entry.dataRequirements ?? "[]",
+      })
+      .onConflictDoUpdate({
+        target: [strategyResearchStatus.userId, strategyResearchStatus.strategyName],
+        set: {
+          status: entry.status,
+          lastBacktestId: entry.lastBacktestId ?? null,
+          lastWalkforwardId: entry.lastWalkforwardId ?? null,
+          lastTournamentId: entry.lastTournamentId ?? null,
+          paperActivationId: entry.paperActivationId ?? null,
+          blockingReason: entry.blockingReason ?? null,
+          dataRequirements: entry.dataRequirements ?? "[]",
+          updatedAt: entry.updatedAt,
+        },
+      })
+      .returning()
+      .get();
+  }
+
+  async getStrategyResearchStatus(
+    userId: number,
+    strategyName: string,
+  ): Promise<StrategyResearchStatusRow | null> {
+    await this.init();
+    const row = this.db
+      .select()
+      .from(strategyResearchStatus)
+      .where(and(eq(strategyResearchStatus.userId, userId), eq(strategyResearchStatus.strategyName, strategyName)))
+      .limit(1)
+      .get();
+    return row ?? null;
+  }
+
+  async listStrategyResearchStatuses(userId: number): Promise<StrategyResearchStatusRow[]> {
+    await this.init();
+    return this.db
+      .select()
+      .from(strategyResearchStatus)
+      .where(eq(strategyResearchStatus.userId, userId))
+      .orderBy(asc(strategyResearchStatus.strategyName))
+      .all();
+  }
+
+  async logSignalGateRecommendationAction(
+    userId: number,
+    entry: Omit<InsertSignalGateRecommendationAction, "userId">,
+  ): Promise<SignalGateRecommendationActionRow> {
+    await this.init();
+    return this.db
+      .insert(signalGateRecommendationActions)
+      .values({
+        ...entry,
+        userId,
+      })
+      .returning()
+      .get();
+  }
+
+  async listSignalGateRecommendationActions(
+    userId: number,
+    options?: { recommendationId?: string; limit?: number; sinceIso?: string },
+  ): Promise<SignalGateRecommendationActionRow[]> {
+    await this.init();
+    const clauses = [eq(signalGateRecommendationActions.userId, userId)];
+    if (options?.recommendationId) {
+      clauses.push(eq(signalGateRecommendationActions.recommendationId, options.recommendationId));
+    }
+    if (options?.sinceIso) {
+      clauses.push(sql`${signalGateRecommendationActions.actionAt} >= ${options.sinceIso}`);
+    }
+    const rows = this.db
+      .select()
+      .from(signalGateRecommendationActions)
+      .where(and(...clauses))
+      .orderBy(desc(signalGateRecommendationActions.actionAt), desc(signalGateRecommendationActions.id))
+      .all();
+    return options?.limit ? rows.slice(0, options.limit) : rows;
   }
 
   // ============================================================
