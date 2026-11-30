@@ -590,6 +590,7 @@ async function loadCurrentPaperExecutionGate(): Promise<PaperExecutionGateSnapsh
     return {
       allowed: false,
       reason: `Paper activation gate failed closed: ${error instanceof Error ? error.message : String(error)}`,
+      mode: "research_strict",
       activeStrategies: [],
       activeActivations: [],
     };

@@ -12,6 +12,7 @@ export interface PaperExecutionGateActivation {
 export interface PaperExecutionGateSnapshot {
   allowed: boolean;
   reason: string | null;
+  mode: PaperExecutionGateMode;
   activeStrategies: string[];
   activeActivations: PaperExecutionGateActivation[];
 }
@@ -22,15 +23,29 @@ export interface PaperStrategyGateDecision {
   activation: PaperExecutionGateActivation | null;
 }
 
+export type PaperExecutionGateMode = "research_strict" | "legacy_all";
+
+export function readPaperExecutionGateModeFromEnv(env: NodeJS.ProcessEnv = process.env): PaperExecutionGateMode {
+  const raw = (env.PAPER_EXECUTION_GATE_MODE ?? env.PAPER_ACTIVATION_GATE_MODE ?? "research_strict")
+    .trim()
+    .toLowerCase();
+  if (["legacy_all", "legacy", "all", "open", "off", "disabled", "false", "0"].includes(raw)) {
+    return "legacy_all";
+  }
+  return "research_strict";
+}
+
 export async function loadPaperExecutionGate(
   storage: Pick<IStorage, "getUserById" | "getPaperStrategyActivations">,
   userId: number,
+  mode = readPaperExecutionGateModeFromEnv(),
 ): Promise<PaperExecutionGateSnapshot> {
   const user = await storage.getUserById(userId);
   if (!user) {
     return {
       allowed: false,
       reason: "Paper activation gate blocked entries because the engine user was not found.",
+      mode,
       activeStrategies: [],
       activeActivations: [],
     };
@@ -39,7 +54,18 @@ export async function loadPaperExecutionGate(
     return {
       allowed: false,
       reason: "Paper activation gate blocked entries because the account is not configured for Alpaca paper mode.",
+      mode,
       activeStrategies: [],
+      activeActivations: [],
+    };
+  }
+
+  if (mode === "legacy_all") {
+    return {
+      allowed: true,
+      reason: "Legacy paper execution mode permits all generated strategies; tournament activation gate is bypassed for paper only.",
+      mode,
+      activeStrategies: ["*"],
       activeActivations: [],
     };
   }
@@ -52,6 +78,7 @@ export async function loadPaperExecutionGate(
   return {
     allowed: true,
     reason: null,
+    mode,
     activeStrategies,
     activeActivations: activations.map((activation) => ({
       id: activation.id,
@@ -72,6 +99,14 @@ export function assessPaperStrategyExecution(
     return {
       allowed: false,
       reason: snapshot.reason ?? "Paper activation gate blocked entries.",
+      activation: null,
+    };
+  }
+
+  if (snapshot.mode === "legacy_all") {
+    return {
+      allowed: true,
+      reason: null,
       activation: null,
     };
   }

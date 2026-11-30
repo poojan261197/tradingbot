@@ -124,6 +124,12 @@ export interface SignalHealth {
   uncertainRegimePct: number;
 }
 
+export interface SignalAssetCount {
+  assetType: string;
+  count: number;
+  lastSignalAt: string | null;
+}
+
 export interface IStorage {
   getUserById(userId: number): Promise<UserRow | undefined>;
   getUserByUsername(username: string): Promise<UserRow | undefined>;
@@ -186,6 +192,7 @@ export interface IStorage {
     },
   ): Promise<Signal[]>;
   getResolvedSignals(limit?: number, userId?: number): Promise<Signal[]>;
+  getSignalAssetCountsSince(userId: number, sinceIso: string): Promise<SignalAssetCount[]>;
   getSignalHealth(userId?: number): Promise<SignalHealth>;
   getSignalHealthCache(userId: number): Promise<Pick<SignalHealthCacheRow, "payload" | "computedAt"> | null>;
   setSignalHealthCache(userId: number, payload: string): Promise<void>;

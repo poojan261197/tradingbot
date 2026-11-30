@@ -12,6 +12,7 @@ import { startAllActiveUserEnginesOnBoot } from "./engine-manager";
 import { reconcileInterruptedBacktestRunsOnBoot, startBacktestAutomationIfEnabled } from "./backtest/auto-runner";
 import { recoverStrategySweepsOnBoot } from "./research/sweep-recovery";
 import { startSignalShadowScheduler } from "./ml/signal-shadow-scheduler";
+import { startScheduledEngineMaintenance } from "./ops/scheduled-engine-maintenance";
 
 const app = express();
 const httpServer = createServer(app);
@@ -195,6 +196,14 @@ app.use((req, res, next) => {
       log(
         `Signal shadow scheduler failed to start: ${error instanceof Error ? error.message : String(error)}`,
         "research",
+      );
+    }
+    try {
+      startScheduledEngineMaintenance(storage, log);
+    } catch (error) {
+      log(
+        `Scheduled engine maintenance failed to start: ${error instanceof Error ? error.message : String(error)}`,
+        "ops",
       );
     }
     if (process.env.TRADEBOT_SKIP_ENGINE_BOOT === "1") {

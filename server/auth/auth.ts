@@ -41,11 +41,11 @@ function parseCookies(header: string | undefined): Record<string, string> {
     }, {});
 }
 
-function shouldUseSecureSessionCookie(): boolean {
-  const override = process.env.SESSION_COOKIE_SECURE?.trim().toLowerCase();
-  if (override === "false" || override === "0" || override === "no") return false;
-  if (override === "true" || override === "1" || override === "yes") return true;
-  return process.env.NODE_ENV === "production";
+export function shouldUseSecureSessionCookie(env: NodeJS.ProcessEnv = process.env): boolean {
+  const configured = env.SESSION_COOKIE_SECURE?.trim().toLowerCase();
+  if (configured === "true") return true;
+  if (configured === "false") return false;
+  return env.NODE_ENV === "production";
 }
 
 function buildCookie(token: string, expiresAt: Date): string {

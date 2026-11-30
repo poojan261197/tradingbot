@@ -145,7 +145,7 @@ import type {
   PaperValidationReportRow,
   InsertPaperValidationReport,
 } from "@shared/schema";
-import type { IStorage, MlReadinessStats, SignalHealth, SignalHealthWindow } from "./storage-types";
+import type { IStorage, MlReadinessStats, SignalAssetCount, SignalHealth, SignalHealthWindow } from "./storage-types";
 import { torontoDateKeyFromIso, torontoDayUtcRange } from "@shared/toronto-time";
 import type { MarketRegimeSnapshot } from "./regime/market-regime";
 import type { BacktestRunKind, BacktestRunProgress } from "./backtest/types";
@@ -1639,7 +1639,7 @@ export class DbStorage implements IStorage {
             ${statusClause}
             ${strategyClause}`,
       )
-      .orderBy(asc(signals.timestamp), asc(signals.id))
+      .orderBy(desc(signals.timestamp), desc(signals.id))
       .limit(safeLimit)
       .all();
   }
@@ -1653,6 +1653,34 @@ export class DbStorage implements IStorage {
       .orderBy(desc(signals.outcomeResolvedAt), desc(signals.id))
       .limit(limit)
       .all();
+  }
+
+  async getSignalAssetCountsSince(userId: number, sinceIso: string): Promise<SignalAssetCount[]> {
+    await this.init();
+    const rows = this.sqlite
+      .prepare(
+        `
+        select
+          coalesce(asset_type, 'unknown') as assetType,
+          count(*) as count,
+          max(timestamp) as lastSignalAt
+        from signals
+        where user_id = @userId
+          and timestamp >= @sinceIso
+        group by coalesce(asset_type, 'unknown')
+        order by count desc, assetType asc
+        `,
+      )
+      .all({ userId, sinceIso }) as Array<{
+        assetType: string;
+        count: number;
+        lastSignalAt: string | null;
+      }>;
+    return rows.map((row) => ({
+      assetType: row.assetType,
+      count: Number(row.count) || 0,
+      lastSignalAt: row.lastSignalAt ?? null,
+    }));
   }
 
   async getSignalHealth(userId = 1): Promise<SignalHealth> {

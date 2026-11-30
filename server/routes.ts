@@ -192,6 +192,10 @@ import {
   buildPreRestartCheckReport,
 } from "./ops/pre-restart-check";
 import {
+  getScheduledEngineMaintenanceState,
+  runScheduledEngineMaintenanceNow,
+} from "./ops/scheduled-engine-maintenance";
+import {
   serializeSweepRun,
   SweepError,
 } from "./research/sweep-runner";
@@ -4256,6 +4260,23 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       console.error("[ops/pre-restart-check]", err);
       res.status(500).json({
         error: "Failed to run pre-restart check",
+        message: (err as Error).message,
+      });
+    }
+  });
+
+  app.get("/api/ops/engine-maintenance", async (_req, res) => {
+    res.json(getScheduledEngineMaintenanceState());
+  });
+
+  app.post("/api/ops/engine-maintenance/run", async (_req, res) => {
+    try {
+      const report = await runScheduledEngineMaintenanceNow(storage, "manual_api");
+      res.json(report);
+    } catch (err) {
+      console.error("[ops/engine-maintenance/run]", err);
+      res.status(500).json({
+        error: "Failed to run scheduled engine maintenance",
         message: (err as Error).message,
       });
     }

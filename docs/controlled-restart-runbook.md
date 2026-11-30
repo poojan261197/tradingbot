@@ -17,6 +17,38 @@ This runbook is for `C:\tradebot\trading-bot`. It is documentation only. Do not 
 - [ ] Do not place manual trades during the restart.
 - [ ] Keep `.codex-sync-backup` available for rollback until post-restart checks are clean.
 
+## Scheduled Engine Maintenance
+
+The app can recycle engine workers on a fixed Toronto-time schedule without restarting the web/API process. This is intended to refresh stale market-data/signal paths while preserving the same paper-only safety posture.
+
+Recommended live settings:
+
+```env
+OPS_ENGINE_MAINTENANCE_ENABLED=true
+OPS_ENGINE_MAINTENANCE_TIMES=09:20,17:00
+OPS_ENGINE_MAINTENANCE_TIMEZONE=America/Toronto
+OPS_ENGINE_MAINTENANCE_POST_CHECK_DELAY_SECONDS=180
+OPS_ENGINE_MAINTENANCE_HEALTH_WINDOW_MINUTES=15
+OPS_ENGINE_MAINTENANCE_MIN_STOCK_SIGNALS=1
+OPS_ENGINE_MAINTENANCE_MIN_CRYPTO_SIGNALS=1
+OPS_ENGINE_MAINTENANCE_RETRY_ON_HEALTH_FAIL=true
+```
+
+Behavior:
+
+- At each configured time, active engine workers are restarted through the in-app engine manager.
+- The web/API process stays up.
+- No manual broker orders are placed.
+- After the delay, the app checks recent signal counts by asset type.
+- If stock or crypto signals do not resume, the run is marked warn/fail and one retry can be attempted.
+
+Ops endpoints:
+
+- `GET /api/ops/engine-maintenance`
+- `POST /api/ops/engine-maintenance/run`
+
+These endpoints are for operator visibility and manual maintenance only. They do not enable live trading or bypass paper activation gates.
+
 ## 1. Preflight
 
 Open PowerShell and work from the live runtime folder:

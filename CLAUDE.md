@@ -14,6 +14,24 @@ This file is the current agent-facing handoff for the project. Treat `README.md`
 
 TradeBot AI is an authenticated paper-trading workspace built with Express, React, Vite, Tailwind, Drizzle, and SQLite. It connects to Alpaca for stocks, crypto, and options-aware workflows, with risk controls, strategy research, backtesting, paper activation gates, analytics, and a dashboard for a small controlled deployment.
 
+### Operational Notes
+- Current strict paper activation gates may block many live signals from becoming trades; that is expected.
+- Signal learning should be checked with:
+  - `npm.cmd run research:signal-shadow -- --limit 5000`
+  - options-only: `npm.cmd run research:signal-shadow -- --statuses filtered --strategies options --limit 50000`
+- Before any future restart, prefer `npm.cmd run ops:pre-restart-check`; warnings about BTCUSD dust are expected if the residual remains below the dust threshold.
+- Engine maintenance scheduler added May 26, 2026:
+  - live `.env` enables `OPS_ENGINE_MAINTENANCE_ENABLED=true`
+  - scheduled worker recycles are `09:20,17:00` in `America/Toronto`
+  - this restarts engine workers through the app, not the whole web/API process
+  - post-restart health checks require at least one stock and one crypto signal in the configured health window
+  - if health fails, the scheduler can retry one engine recycle
+  - source defaults remain disabled in `.env.example`; enable explicitly per runtime
+- Paper execution gate mode:
+  - source default is `PAPER_EXECUTION_GATE_MODE=research_strict`
+  - live runtime may use `legacy_all` to let all generated strategies behave like the older bot while still requiring Alpaca paper mode
+  - `legacy_all` does not enable real-money trading and does not unlock options if the options master lock is disabled
+
 Default stance:
 
 - Paper trading and research first.
