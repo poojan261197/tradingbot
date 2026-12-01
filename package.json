@@ -18,6 +18,7 @@
     "research:backfill-earnings": "tsx server/scripts/run-research-backfill-earnings.ts",
     "research:backfill-macro": "tsx server/scripts/research-backfill-macro.ts",
     "research:backfill-events": "tsx server/scripts/research-backfill-events.ts",
+    "research:backfill-public-context": "tsx server/scripts/research-backfill-public-context.ts",
     "research:execution-costs": "tsx server/scripts/research-execution-costs.ts",
     "research:order-telemetry": "tsx server/scripts/research-order-telemetry.ts",
     "research:portfolio-allocation": "tsx server/scripts/research-portfolio-allocation.ts",

@@ -41,6 +41,9 @@ import {
 import { buildSignalShadowReport } from "./ml/signal-shadow-report";
 import { buildSignalGateRecommendationReport } from "./ml/signal-gate-recommendations";
 import { getSignalShadowScheduler } from "./ml/signal-shadow-scheduler";
+import { runShadowEvaluationMaintenance } from "./ml/shadow-evaluation-maintenance";
+import { getPublicContextScheduler } from "./research/public-context-scheduler";
+import { getRaynerForwardObserverScheduler } from "./research/rayner-forward-observer-scheduler";
 import { summarizeShadowEvaluations } from "./ml/shadow-evaluation";
 import { buildDashboardMlPayload } from "./dashboard-ml-summary";
 import { buildAttributionReport } from "./analytics/strategy-attribution";
@@ -131,6 +134,11 @@ import {
   EventBackfillError,
 } from "./research/event-backfill";
 import {
+  backfillPublicContext,
+  PUBLIC_CONTEXT_SOURCES,
+  PublicContextBackfillError,
+} from "./research/public-context-backfill";
+import {
   getActivePaperValidationSnapshot,
   getPaperValidationHistory,
   runPaperOutcomeValidation,
@@ -207,6 +215,10 @@ import {
 } from "./research/sweep-job-manager";
 import { NIM_MODELS, nimClient } from "./nim/nim-client";
 import { generateNimFeatures, getNimFeatureCacheStats } from "./nim/nim-feature-generator";
+import {
+  runStrategyResearchCouncil,
+  strategyResearchCouncilInputSchema,
+} from "./nim/strategy-research-council";
 
 const loginBodySchema = z.object({
   username: z.string().trim().min(1),
@@ -262,6 +274,14 @@ const signalShadowReportBodySchema = z.object({
   actionableOnly: z.boolean().optional(),
   statuses: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
   strategies: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+});
+
+const shadowEvaluationMaintenanceBodySchema = z.object({
+  apply: z.boolean().optional(),
+  confirmationText: z.string().trim().optional(),
+  generatedAt: z.string().datetime().optional(),
+  retentionDays: z.number().int().min(7).max(3650).optional(),
+  batchLimit: z.number().int().min(1).max(500).optional(),
 });
 
 const signalGateRecommendationQuerySchema = z.object({
@@ -533,6 +553,16 @@ const researchBackfillEventsBodySchema = z.object({
   start: z.string().trim().min(1),
   end: z.string().trim().min(1),
   sources: z.array(z.enum(["finnhub", "fmp", "manual"])).optional(),
+});
+
+const researchPublicContextBodySchema = z.object({
+  start: z.string().trim().min(1),
+  end: z.string().trim().min(1),
+  sources: z.array(z.enum(PUBLIC_CONTEXT_SOURCES)).optional(),
+  symbols: z.union([z.string(), z.array(z.string())]).optional(),
+  gdeltQuery: z.string().trim().max(500).optional(),
+  alfredSeries: z.array(z.string().trim().min(1)).max(50).optional(),
+  cftcMarkets: z.array(z.string().trim().min(1)).max(100).optional(),
 });
 
 const executionCostsRebuildBodySchema = z.object({
@@ -2518,6 +2548,27 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
   });
 
+  app.post("/api/research/nim-council", async (req, res) => {
+    const parsed = strategyResearchCouncilInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid research council input",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const result = await runStrategyResearchCouncil(parsed.data);
+      return res.json(result);
+    } catch (err) {
+      console.error("[research/nim-council]", err);
+      return res.status(500).json({
+        error: "NIM research council failed",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
   app.get("/api/admin/tuning-config", async (req, res) => {
     const userId = getRequestUserId(req);
     const defaults = getDefaultUserTuningSettings();
@@ -3340,6 +3391,46 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         message: (err as Error).message,
       });
     }
+  });
+
+  app.post("/api/research/signal-shadow/maintenance", async (req, res) => {
+    const parsed = shadowEvaluationMaintenanceBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid body", details: parsed.error.flatten() });
+    }
+    try {
+      const report = await runShadowEvaluationMaintenance(
+        storage,
+        getRequestUserId(req),
+        parsed.data,
+      );
+      res.json({ ok: true, report });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const confirmationError = message.includes("confirmationText=");
+      res.status(confirmationError ? 400 : 500).json({
+        error: confirmationError ? "Explicit confirmation required" : "Failed to inspect shadow evaluations",
+        message,
+      });
+    }
+  });
+
+  app.get("/api/research/data/public-context/scheduler", async (_req, res) => {
+    res.json(getPublicContextScheduler(storage).getState());
+  });
+
+  app.post("/api/research/data/public-context/scheduler/run", async (_req, res) => {
+    const state = await getPublicContextScheduler(storage).runOnce();
+    res.json({ ok: !state.lastError, state });
+  });
+
+  app.get("/api/research/rayner-forward-observer/scheduler", async (_req, res) => {
+    res.json(getRaynerForwardObserverScheduler(storage).getState());
+  });
+
+  app.post("/api/research/rayner-forward-observer/scheduler/run", async (_req, res) => {
+    const state = await getRaynerForwardObserverScheduler(storage).runOnce();
+    res.json({ ok: !state.lastError, state });
   });
 
   app.post("/api/admin/ml/train-signal-model", async (req, res) => {
@@ -4390,6 +4481,25 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         error: "Failed to backfill research events",
         message: error instanceof Error ? error.message : String(error),
       });
+    }
+  });
+
+  app.post("/api/research/data/public-context", async (req, res) => {
+    const parsed = researchPublicContextBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: "Invalid body", details: parsed.error.flatten() });
+    const symbols = typeof parsed.data.symbols === "string"
+      ? parsed.data.symbols.split(",").map((value) => value.trim()).filter(Boolean)
+      : parsed.data.symbols;
+    try {
+      const report = await backfillPublicContext(storage, {
+        ...parsed.data,
+        symbols,
+        userId: getRequestUserId(req),
+      });
+      res.json({ ok: report.errors.length === 0, report });
+    } catch (error) {
+      if (error instanceof PublicContextBackfillError) return res.status(error.statusCode).json({ error: error.message });
+      res.status(500).json({ error: "Failed to backfill public context", message: error instanceof Error ? error.message : String(error) });
     }
   });
 

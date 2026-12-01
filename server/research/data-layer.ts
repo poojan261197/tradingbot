@@ -10,8 +10,16 @@ export type ResearchEventCategory =
   | "corporate_action"
   | "macro_regime"
   | "news_sentiment"
-  | "options_volatility";
-export type ResearchEventProvider = "alpaca" | "alpha_vantage" | "fred" | "finnhub" | "fmp" | "polygon" | "manual";
+  | "options_volatility"
+  | "corporate_filing"
+  | "fundamental_fact"
+  | "macro_vintage"
+  | "global_news"
+  | "economic_release"
+  | "positioning";
+export type ResearchEventProvider =
+  | "alpaca" | "alpha_vantage" | "fred" | "finnhub" | "fmp" | "polygon" | "manual"
+  | "sec" | "alfred" | "gdelt" | "bls" | "bea" | "cftc";
 
 export interface ResearchProviderConfig {
   alpacaEnabled: boolean;

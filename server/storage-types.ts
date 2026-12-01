@@ -130,6 +130,15 @@ export interface SignalAssetCount {
   lastSignalAt: string | null;
 }
 
+export interface ShadowEvaluationMaintenanceStats {
+  total: number;
+  resolved: number;
+  tradeLinked: number;
+  orphaned: number;
+  staleOrphaned: number;
+  oldestStaleOrphanedAt: string | null;
+}
+
 export interface IStorage {
   getUserById(userId: number): Promise<UserRow | undefined>;
   getUserByUsername(username: string): Promise<UserRow | undefined>;
@@ -250,6 +259,15 @@ export interface IStorage {
 
   getRecentShadowEvaluations(limit?: number, userId?: number): Promise<ShadowEvaluationRow[]>;
   getResolvedShadowEvaluations(limit?: number, userId?: number): Promise<ShadowEvaluationRow[]>;
+  getShadowEvaluationMaintenanceStats(
+    beforeIso: string,
+    userId?: number,
+  ): Promise<ShadowEvaluationMaintenanceStats>;
+  pruneStaleOrphanedShadowEvaluations(
+    beforeIso: string,
+    limit: number,
+    userId?: number,
+  ): Promise<number>;
   createShadowEvaluation(evaluation: InsertShadowEvaluation, userId?: number): Promise<ShadowEvaluationRow>;
   updateShadowEvaluation(
     id: number,

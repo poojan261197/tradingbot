@@ -194,8 +194,18 @@ function makeTrade(params: {
   };
 }
 
-function uniqueTradingDaysBetween(startIndex: number, endIndex: number): number {
-  return Math.max(1, endIndex - startIndex + 1);
+export function simulateRelativeStrengthBracketExit(params: {
+  bar: HistoricalBar;
+  stopPrice: number;
+  takePrice: number;
+}): { exitPrice: number; exitReason: BacktestTrade["exitReason"] } | null {
+  if (params.bar.o <= params.stopPrice) return { exitPrice: params.bar.o, exitReason: "stop_loss" };
+  if (params.bar.o >= params.takePrice) return { exitPrice: params.bar.o, exitReason: "take_profit" };
+  // With daily OHLC the path is unknown. Treat a bar touching both levels as a
+  // stop first so the replay does not choose the favorable ordering in hindsight.
+  if (params.bar.l <= params.stopPrice) return { exitPrice: params.stopPrice, exitReason: "stop_loss" };
+  if (params.bar.h >= params.takePrice) return { exitPrice: params.takePrice, exitReason: "take_profit" };
+  return null;
 }
 
 export async function runRelativeStrengthRotationBacktest(
@@ -248,33 +258,42 @@ export async function runRelativeStrengthRotationBacktest(
       histories.set(symbol, bars.filter((bar) => bar.t.slice(0, 10) < day));
     }
     const spyHistory = spyBars.filter((bar) => bar.t.slice(0, 10) < day);
+    const exitedAtOpen = new Set<string>();
 
+    // Rank and time exits are determined from prior completed bars. Gap exits are
+    // observable at the open. Only these exits may free capital for today's open.
     for (const [symbol, position] of Array.from(openPositions.entries())) {
       const bar = barsForDay.get(symbol);
       if (!bar) continue;
       const stopPrice = position.rawEntryPrice * (1 - config.stopLossPct);
       const takePrice = position.rawEntryPrice * (1 + config.takeProfitPct);
       const rank = rankPercentileForSymbol(symbol, histories, rsConfig);
-      const heldDays = uniqueTradingDaysBetween(position.entryIndex, dayIndex);
-      if (bar.l <= stopPrice) {
-        trades.push(makeTrade({ position, exitBar: bar, exitPrice: stopPrice, exitReason: "stop_loss", config }));
+      const gapExit = bar.o <= stopPrice
+        ? { exitPrice: bar.o, exitReason: "stop_loss" as const }
+        : bar.o >= takePrice
+          ? { exitPrice: bar.o, exitReason: "take_profit" as const }
+          : null;
+      const shouldExitForRank = rank != null && rank < 0.5;
+      const shouldExitForTime = dayIndex - position.entryIndex >= rsConfig.maxHoldDays;
+      if (gapExit || shouldExitForRank || shouldExitForTime) {
+        trades.push(makeTrade({
+          position,
+          exitBar: bar,
+          exitPrice: gapExit?.exitPrice ?? bar.o,
+          exitReason: gapExit?.exitReason ?? "end_of_day",
+          config,
+        }));
         openPositions.delete(symbol);
-      } else if (bar.h >= takePrice) {
-        trades.push(makeTrade({ position, exitBar: bar, exitPrice: takePrice, exitReason: "take_profit", config }));
-        openPositions.delete(symbol);
-      } else if (rank != null && rank < 0.5) {
-        trades.push(makeTrade({ position, exitBar: bar, exitPrice: bar.o, exitReason: "end_of_day", config }));
-        openPositions.delete(symbol);
-      } else if (heldDays >= rsConfig.maxHoldDays) {
-        trades.push(makeTrade({ position, exitBar: bar, exitPrice: bar.o, exitReason: "end_of_day", config }));
-        openPositions.delete(symbol);
+        exitedAtOpen.add(symbol);
       }
     }
 
     const candidates = buildRelativeStrengthCandidates({ historiesBySymbol: histories, spyHistory, config: rsConfig });
     const availableSlots = Math.max(0, config.maxOpenTrades - openPositions.size);
-    for (const candidate of candidates.slice(0, availableSlots)) {
-      if (openPositions.has(candidate.symbol)) continue;
+    const entryCandidates = candidates
+      .filter((candidate) => !openPositions.has(candidate.symbol) && !exitedAtOpen.has(candidate.symbol))
+      .slice(0, availableSlots);
+    for (const candidate of entryCandidates) {
       const bar = barsForDay.get(candidate.symbol);
       if (!bar || !Number.isFinite(bar.o) || bar.o <= 0) continue;
       const notional = config.initialCapital / Math.max(1, config.maxOpenTrades);
@@ -287,6 +306,21 @@ export async function runRelativeStrengthRotationBacktest(
         quantity,
         entryIndex: dayIndex,
       });
+    }
+
+    // Evaluate the completed intraday range after open-time exits and entries.
+    // An intraday exit never creates a slot retroactively at the same open.
+    for (const [symbol, position] of Array.from(openPositions.entries())) {
+      const bar = barsForDay.get(symbol);
+      if (!bar) continue;
+      const bracketExit = simulateRelativeStrengthBracketExit({
+        bar,
+        stopPrice: position.rawEntryPrice * (1 - config.stopLossPct),
+        takePrice: position.rawEntryPrice * (1 + config.takeProfitPct),
+      });
+      if (!bracketExit) continue;
+      trades.push(makeTrade({ position, exitBar: bar, ...bracketExit, config }));
+      openPositions.delete(symbol);
     }
 
     if (dayIndex % 10 === 0) {

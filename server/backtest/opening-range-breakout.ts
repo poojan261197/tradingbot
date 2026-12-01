@@ -20,6 +20,7 @@ type OpeningRangeBreakoutConfig = {
 };
 
 type SessionBar = HistoricalBar & { day: string; minutes: number };
+const ETF_WITHOUT_EARNINGS = new Set(["SPY", "QQQ", "IWM", "DIA", "MDY", "RSP", "XLK", "XLF", "XLE", "XLV", "XLY", "XLP", "XLI", "XLB", "XLU", "XLRE", "XLC", "SMH", "SOXX", "EFA", "EEM", "TLT", "IEF", "SHY", "HYG", "LQD", "GLD", "SLV", "USO", "DBC"]);
 
 const nyFormatter = new Intl.DateTimeFormat("en-CA", {
   timeZone: "America/New_York",
@@ -200,7 +201,10 @@ export function buildOpeningRangeBreakoutTrades(params: {
         if (!side) continue;
 
         const entryKnownAt = addMinutes(breakoutBar.t, 30);
-        const rawEntryPrice = breakoutBar.c;
+        const exitBars = (bars5ByDay.get(day) ?? []).filter((bar) => bar.t >= entryKnownAt);
+        const entryBar = exitBars[0];
+        if (!entryBar || entryBar.o <= 0) continue;
+        const rawEntryPrice = entryBar.o;
         const stopPrice = side === "long" ? openingBar.h : openingBar.l;
         const targetPrice = side === "long"
           ? rawEntryPrice + rangeWidth * orbConfig.targetMultiple
@@ -210,9 +214,6 @@ export function buildOpeningRangeBreakoutTrades(params: {
         const riskQuantity = Math.floor((params.config.initialCapital * orbConfig.riskPerTradePct) / stopDistance);
         const notionalQuantity = Math.floor((params.config.initialCapital / orbConfig.maxPositions) / rawEntryPrice);
         const quantity = Math.max(1, Math.min(riskQuantity, notionalQuantity));
-        const exitBars = (bars5ByDay.get(day) ?? []).filter((bar) => bar.t >= entryKnownAt);
-        if (exitBars.length === 0) continue;
-
         let exitBar = exitBars.at(-1)!;
         let rawExitPrice = exitBar.c;
         let exitReason: BacktestTrade["exitReason"] = "end_of_day";
@@ -225,13 +226,13 @@ export function buildOpeningRangeBreakoutTrades(params: {
           }
           if (side === "long" && exitCandidate.l <= stopPrice) {
             exitBar = exitCandidate;
-            rawExitPrice = stopPrice;
+            rawExitPrice = exitCandidate.o <= stopPrice ? exitCandidate.o : stopPrice;
             exitReason = "stop_loss";
             break;
           }
           if (side === "short" && exitCandidate.h >= stopPrice) {
             exitBar = exitCandidate;
-            rawExitPrice = stopPrice;
+            rawExitPrice = exitCandidate.o >= stopPrice ? exitCandidate.o : stopPrice;
             exitReason = "stop_loss";
             break;
           }
@@ -252,7 +253,7 @@ export function buildOpeningRangeBreakoutTrades(params: {
         trades.push(makeTrade({
           symbol,
           side,
-          entryTimestamp: entryKnownAt,
+          entryTimestamp: entryBar.t,
           rawEntryPrice,
           quantity,
           exitTimestamp: exitBar.t,
@@ -310,7 +311,9 @@ export async function runOpeningRangeBreakoutBacktest(
     storage.getResearchEvents(userId, { category: "earnings", startIso, endIso }),
   ]);
   if (vixBars.length === 0) throw new Error("Opening Range Breakout requires stored $VIX daily bars.");
-  if (earningsEvents.length === 0) throw new Error("Opening Range Breakout requires earnings-calendar events to exclude earnings days.");
+  if (earningsEvents.length === 0 && symbols.some((symbol) => !ETF_WITHOUT_EARNINGS.has(symbol))) {
+    throw new Error("Opening Range Breakout requires earnings-calendar events for non-ETF symbols.");
+  }
   const earningsDaysBySymbol = new Map<string, Set<string>>();
   for (const event of earningsEvents) {
     const symbol = event.subjectKey.toUpperCase();
@@ -358,7 +361,7 @@ export async function runOpeningRangeBreakoutBacktest(
       "Opening range is the completed 09:30-10:00 America/New_York 30-minute bar; breakout decisions are made only after a subsequent 30-minute bar closes.",
       "A 20-bar trailing 30-minute volume average is calculated from bars known before the breakout close.",
       "The VIX filter uses the prior trading day's $VIX close because daily VIX data cannot represent the same-day open without lookahead.",
-      "Earnings-day symbols are excluded; five-minute bars model stop/target handling and the 15:45 America/New_York hard-flat exit.",
+      "Earnings-day stocks are excluded; ETF-only runs do not require a corporate earnings calendar. Five-minute bars model stop/target handling and the 15:45 America/New_York hard-flat exit.",
       "No options are used and no positions are held overnight.",
     ],
   };

@@ -90,7 +90,19 @@ function findStrategyEntry(report: StrategyTournamentReport, strategy: string): 
 }
 
 function assertPaperCandidate(entry: StrategyTournamentEntry): void {
-  if (entry.promotionStatus === "paper_candidate") return;
+  if (entry.promotionStatus === "paper_candidate" && entry.totalWalkForwardFolds > 0 && entry.positiveWalkForwardFolds > 0) return;
+  if (entry.promotionStatus === "paper_candidate") {
+    throw new PaperActivationError(
+      `Strategy ${entry.strategy} cannot be activated because its paper-candidate record has no passing walk-forward evidence.`,
+      400,
+      {
+        strategy: entry.strategy,
+        currentStatus: entry.promotionStatus,
+        totalWalkForwardFolds: entry.totalWalkForwardFolds,
+        positiveWalkForwardFolds: entry.positiveWalkForwardFolds,
+      },
+    );
+  }
   throw new PaperActivationError(
     `Strategy ${entry.strategy} cannot be activated for paper trading because its tournament status is ${entry.promotionStatus}. Required status: paper_candidate.`,
     400,

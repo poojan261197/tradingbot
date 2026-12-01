@@ -144,6 +144,36 @@ function monthPositions(dates: string[]): Map<string, { entry: boolean; exit: bo
   return result;
 }
 
+function buildDailyNavCurve(params: {
+  trades: BacktestTrade[];
+  dates: string[];
+  histories: Map<string, HistoricalBar[]>;
+  config: BacktestConfig;
+}): Array<{ timestamp: string; equity: number }> {
+  const byDay = new Map<string, number>();
+  byDay.set(params.config.startDate, params.config.initialCapital);
+  for (const day of params.dates) {
+    let pnl = 0;
+    for (const trade of params.trades) {
+      const entryDay = trade.entryDate.slice(0, 10);
+      const exitDay = trade.exitDate.slice(0, 10);
+      if (exitDay <= day) {
+        pnl += trade.netPnL;
+      } else if (entryDay <= day) {
+        const mark = (params.histories.get(trade.symbol) ?? []).filter((bar) => bar.t.slice(0, 10) <= day).at(-1);
+        if (mark) {
+          const conservativeExitMark = mark.c * (1 - params.config.slippagePct);
+          pnl += (conservativeExitMark - trade.entryPrice) * trade.quantity - trade.commission;
+        }
+      }
+    }
+    byDay.set(day, round(params.config.initialCapital + pnl, 2));
+  }
+  byDay.set(params.config.endDate, round(params.config.initialCapital + params.trades.reduce((sum, trade) => sum + trade.netPnL, 0), 2));
+  return Array.from(byDay.entries()).sort(([left], [right]) => left.localeCompare(right))
+    .map(([day, equity]) => ({ timestamp: `${day}T23:59:59.999Z`, equity }));
+}
+
 export async function runDailyEtfMeanReversionBacktest(config: BacktestConfig, userId: number, progress?: ProgressHandler): Promise<BacktestResult> {
   const strategy = config.strategies[0] as MeanReversionStrategy;
   const meanConfig = normalizeConfig(config);
@@ -167,34 +197,53 @@ export async function runDailyEtfMeanReversionBacktest(config: BacktestConfig, u
 
   for (let dayIndex = 0; dayIndex < dates.length; dayIndex += 1) {
     const day = dates[dayIndex]!;
-    const monthTurn = monthTurns.get(day) ?? { entry: false, exit: false };
+    const priorDay = dayIndex > 0 ? dates[dayIndex - 1]! : null;
+    const priorMonthTurn = priorDay ? monthTurns.get(priorDay) ?? { entry: false, exit: false } : { entry: false, exit: false };
+    const exitedToday = new Set<string>();
+
+    // Completed-close signals are only executable at the next session's open.
     for (const [symbol, position] of Array.from(positions.entries())) {
       const bar = (histories.get(symbol) ?? []).find((item) => item.t.slice(0, 10) === day);
       if (!bar) continue;
-      const history = (histories.get(symbol) ?? []).filter((item) => item.t.slice(0, 10) <= day);
-      const emergencyStop = position.rawEntryPrice * (1 - meanConfig.emergencyStopPct);
-      if (bar.l <= emergencyStop) {
-        trades.push(makeTrade({ position, exitBar: bar, rawExitPrice: emergencyStop, exitReason: "stop_loss", config, strategy }));
+      const priorHistory = priorDay
+        ? (histories.get(symbol) ?? []).filter((item) => item.t.slice(0, 10) <= priorDay)
+        : [];
+      const scheduledExit = priorDay && (
+        isDailyEtfMeanReversionExitSignal(strategy, priorHistory, priorMonthTurn.exit, config.ibsExitThreshold ?? 0.8) ||
+        dayIndex - position.entryIndex >= meanConfig.maxHoldDays
+      );
+      if (scheduledExit) {
+        trades.push(makeTrade({ position, exitBar: bar, rawExitPrice: bar.o, exitReason: "end_of_day", config, strategy }));
         positions.delete(symbol);
-      } else if (isDailyEtfMeanReversionExitSignal(strategy, history, monthTurn.exit, config.ibsExitThreshold ?? 0.8)) {
-        trades.push(makeTrade({ position, exitBar: bar, rawExitPrice: bar.c, exitReason: "end_of_day", config, strategy }));
-        positions.delete(symbol);
-      } else if (dayIndex - position.entryIndex >= meanConfig.maxHoldDays) {
-        trades.push(makeTrade({ position, exitBar: bar, rawExitPrice: bar.c, exitReason: "end_of_day", config, strategy }));
-        positions.delete(symbol);
+        exitedToday.add(symbol);
       }
     }
+
+    // Likewise, an entry discovered from the prior completed bar fills no earlier than today's open.
     for (const symbol of symbols) {
-      if (positions.size >= config.maxOpenTrades || positions.has(symbol)) continue;
+      if (!priorDay || positions.size >= config.maxOpenTrades || positions.has(symbol) || exitedToday.has(symbol)) continue;
       const bar = (histories.get(symbol) ?? []).find((item) => item.t.slice(0, 10) === day);
-      if (!bar || bar.c <= 0) continue;
-      const history = (histories.get(symbol) ?? []).filter((item) => item.t.slice(0, 10) <= day);
-      if (!isDailyEtfMeanReversionEntrySignal(strategy, history, monthTurn.entry, config.ibsEntryThreshold ?? 0.2)) continue;
-      const emergencyRisk = bar.c * meanConfig.emergencyStopPct;
+      if (!bar || bar.o <= 0) continue;
+      const priorHistory = (histories.get(symbol) ?? []).filter((item) => item.t.slice(0, 10) <= priorDay);
+      if (!isDailyEtfMeanReversionEntrySignal(strategy, priorHistory, priorMonthTurn.entry, config.ibsEntryThreshold ?? 0.2)) continue;
+      const emergencyRisk = bar.o * meanConfig.emergencyStopPct;
       const riskQuantity = Math.floor(config.initialCapital * meanConfig.riskPerTradePct / emergencyRisk);
-      const notionalQuantity = Math.floor(config.initialCapital / Math.max(1, config.maxOpenTrades) / bar.c);
+      const notionalQuantity = Math.floor(config.initialCapital / Math.max(1, config.maxOpenTrades) / bar.o);
       const quantity = Math.max(1, Math.min(riskQuantity, notionalQuantity));
-      positions.set(symbol, { symbol, entryTimestamp: bar.t, rawEntryPrice: bar.c, quantity, entryIndex: dayIndex });
+      positions.set(symbol, { symbol, entryTimestamp: bar.t, rawEntryPrice: bar.o, quantity, entryIndex: dayIndex });
+    }
+
+    // Stops are evaluated after the open actions. Adverse gaps fill at the open, not at an unreachable stop level.
+    for (const [symbol, position] of Array.from(positions.entries())) {
+      const bar = (histories.get(symbol) ?? []).find((item) => item.t.slice(0, 10) === day);
+      if (!bar) continue;
+      const emergencyStop = position.rawEntryPrice * (1 - meanConfig.emergencyStopPct);
+      const stopFill = bar.o <= emergencyStop ? bar.o : bar.l <= emergencyStop ? emergencyStop : null;
+      if (stopFill != null) {
+        trades.push(makeTrade({ position, exitBar: bar, rawExitPrice: stopFill, exitReason: "stop_loss", config, strategy }));
+        positions.delete(symbol);
+        exitedToday.add(symbol);
+      }
     }
     if (dayIndex % 10 === 0) await progress?.({ phase: "replaying", currentSymbol: null, currentDate: day, symbolsProcessed: symbols.length, totalSymbols: symbols.length, tradesGenerated: trades.length, progressPct: round(30 + dayIndex / Math.max(1, dates.length) * 60, 2), message: `Replaying ${strategy} on ${day}` });
   }
@@ -203,11 +252,13 @@ export async function runDailyEtfMeanReversionBacktest(config: BacktestConfig, u
     if (last) trades.push(makeTrade({ position, exitBar: last, rawExitPrice: last.c, exitReason: "end_of_range", config, strategy }));
   }
   const { summary, equityCurve } = summarizeBacktestTrades(trades, config.initialCapital);
+  const strategyEquityCurves = { [strategy]: buildDailyNavCurve({ trades, dates, histories, config }) };
   await progress?.({ phase: "completed", currentSymbol: null, currentDate: config.endDate, symbolsProcessed: symbols.length, totalSymbols: symbols.length, tradesGenerated: trades.length, progressPct: 100, message: `Completed ${trades.length} ${strategy} trades` });
   return {
-    kind: "backtest", generatedAt: new Date().toISOString(), config, trades, summary, equityCurve,
+    kind: "backtest", generatedAt: new Date().toISOString(), config, trades, summary, equityCurve, strategyEquityCurves,
     notes: [
-      "Signals and exits use the completed daily close and are modeled as market-on-close fills with configured slippage.",
+      "Signals use the completed daily close and fill no earlier than the next tradable session open with configured slippage.",
+      "Emergency stops fill at the next open when price gaps through the stop; otherwise they fill at the stop after an intraday crossing.",
       `A ${(meanConfig.emergencyStopPct * 100).toFixed(0)}% emergency floor and ${meanConfig.maxHoldDays}-trading-day time stop are research safeguards; neither is presented as a source-strategy parameter.`,
       strategy === "ibs_mean_reversion" ? `IBS thresholds: entry < ${(config.ibsEntryThreshold ?? 0.2).toFixed(2)}, exit > ${(config.ibsExitThreshold ?? 0.8).toFixed(2)}.` : "",
       "Daily research replay requires a continuous, adjustment-provenanced source; the historical fetcher rejects incomplete legacy series.",

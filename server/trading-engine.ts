@@ -44,6 +44,7 @@ import {
   predictSignalProbabilityFromModel,
   type MlPrediction,
 } from "./ml/predictor";
+import { ShadowEvaluationSampler } from "./ml/shadow-evaluation-sampler";
 import {
   getLatestSignalOpportunityModelForRuntime,
   labelPendingSignalOutcomes,
@@ -104,6 +105,49 @@ import {
   determineIbsExit,
   isIbsPaperStockOrder,
 } from "./strategies/ibs-daily-mean-reversion";
+import {
+  calculateATR,
+  calculateBollinger,
+  calculateMACD,
+  calculateRSI,
+  calculateSMA,
+} from "./trading-engine/indicators";
+import {
+  buildPriceDataFromHistoricalBars,
+  buildStrategySignalForPriceData,
+  meanReversionLongStrategy,
+  meanReversionStrategy,
+  momentumStrategy,
+  optionsStrategy,
+  sentimentStrategy,
+  type PriceData,
+  type StrategySignal,
+} from "./trading-engine/strategy-signals";
+import {
+  buildMlTelemetryFields,
+  buildSignalPersistenceMetadata,
+  buildSignalSnapshotFields,
+  chooseLiveMlPrediction,
+  resolveConfiguredLogisticModelVersion,
+  serializeMlFeatures,
+  type ShadowDecisionSnapshot,
+} from "./trading-engine/signal-telemetry";
+
+export {
+  calculateATR,
+  calculateBollinger,
+  calculateMACD,
+  calculateRSI,
+  calculateSMA,
+  buildPriceDataFromHistoricalBars,
+  buildStrategySignalForPriceData,
+  meanReversionLongStrategy,
+  meanReversionStrategy,
+  momentumStrategy,
+  optionsStrategy,
+  sentimentStrategy,
+};
+export type { PriceData, StrategySignal } from "./trading-engine/strategy-signals";
 
 function parseEnvCommaList(key: string, fallback: string[]): string[] {
   const raw = process.env[key];
@@ -608,27 +652,6 @@ const circuitBreaker = new CircuitBreaker(
 // ============================================================
 // REAL MARKET DATA (via Alpaca)
 // ============================================================
-export interface PriceData {
-  symbol: string;
-  price: number;
-  change: number;
-  changePct: number;
-  volume: number;
-  high: number;
-  low: number;
-  open: number;
-  prevClose: number;
-  rsi: number;
-  macd: number;
-  macdSignal: number;
-  sma20: number;
-  sma50: number;
-  bollingerUpper: number;
-  bollingerLower: number;
-  atr: number;
-  bid: number;
-  ask: number;
-}
 
 // Cache for price data (refresh every cycle)
 let cachedStockData: Record<string, PriceData> = {};
@@ -2267,231 +2290,8 @@ async function importRecoveredBrokerPosition(
 }
 
 // ============================================================
-// TECHNICAL INDICATORS
+// SIGNAL EVALUATION AND PERSISTENCE
 // ============================================================
-
-export function calculateRSI(prices: number[], period = 14): number {
-  if (prices.length < period + 1) return 50;
-  let gains = 0, losses = 0;
-  for (let i = prices.length - period; i < prices.length; i++) {
-    const diff = prices[i] - prices[i - 1];
-    if (diff > 0) gains += diff;
-    else losses -= diff;
-  }
-  const avgGain = gains / period;
-  const avgLoss = losses / period;
-  if (avgLoss === 0) return 100;
-  return 100 - (100 / (1 + avgGain / avgLoss));
-}
-
-export function calculateSMA(prices: number[], period: number): number {
-  if (prices.length < period) return prices[prices.length - 1] || 0;
-  const slice = prices.slice(-period);
-  return slice.reduce((a, b) => a + b, 0) / period;
-}
-
-export function calculateMACD(prices: number[]): { macd: number; signal: number } {
-  const ema12 = calculateEMA(prices, 12);
-  const ema26 = calculateEMA(prices, 26);
-  const macd = ema12 - ema26;
-  return { macd, signal: macd * 0.8 };
-}
-
-function calculateEMA(prices: number[], period: number): number {
-  if (prices.length < period) return prices[prices.length - 1] || 0;
-  const k = 2 / (period + 1);
-  let ema = prices[0];
-  for (let i = 1; i < prices.length; i++) {
-    ema = prices[i] * k + ema * (1 - k);
-  }
-  return ema;
-}
-
-export function calculateBollinger(prices: number[], period: number): { upper: number; lower: number } {
-  const sma = calculateSMA(prices, period);
-  const slice = prices.slice(-Math.min(period, prices.length));
-  const variance = slice.reduce((sum, p) => sum + Math.pow(p - sma, 2), 0) / slice.length;
-  const std = Math.sqrt(variance);
-  return { upper: sma + 2 * std, lower: sma - 2 * std };
-}
-
-export function calculateATR(prices: number[], period = 14): number {
-  if (prices.length < 2) return 0;
-  let sum = 0;
-  const start = Math.max(1, prices.length - period);
-  for (let i = start; i < prices.length; i++) {
-    sum += Math.abs(prices[i] - prices[i - 1]);
-  }
-  return sum / Math.min(period, prices.length - 1);
-}
-
-// ============================================================
-// STRATEGY ENGINES
-// ============================================================
-
-export interface StrategySignal {
-  symbol: string;
-  baseSymbol?: string;
-  assetType?: "stock" | "crypto";
-  referencePrice?: number | null;
-  direction: "bullish" | "bearish" | "neutral";
-  strength: number;
-  strategy: string;
-  reason: string;
-  relativeStrengthTier?: "leader" | "neutral" | "laggard";
-  relativeStrengthDelta?: number | null;
-  mlPrediction?: MlPrediction | null;
-  mlFeatures?: MlFeatureVector | null;
-  shadowEvaluationId?: number | null;
-  explorationTrade?: boolean;
-  regimeOverride?: boolean;
-  paperActivationId?: number | null;
-  auditMetadata?: Record<string, unknown> | null;
-  kronosCheck?: KronosSignalCheck | null;
-}
-
-interface ShadowDecisionSnapshot {
-  liveModel: string;
-  livePrediction: MlPrediction;
-  heuristicPrediction: MlPrediction;
-  logisticPrediction: MlPrediction | null;
-  opportunityPrediction: SignalOpportunityShadowPrediction | null;
-  liveDecision: "trade" | "skip";
-  heuristicDecision: "trade" | "skip";
-  logisticDecision: "trade" | "skip" | "unknown";
-  agreedOnDecision: boolean;
-  kronos?: KronosSnapshot | null;
-  bypassReason?: string;
-}
-
-function buildMlTelemetryFields(prediction?: MlPrediction | null) {
-  return {
-    mlProbability: prediction?.probability ?? null,
-    mlConfidence: prediction?.confidence ?? null,
-    mlDecision: prediction?.decision ?? null,
-    mlThreshold: prediction?.threshold ?? null,
-    mlModel: prediction?.model ?? null,
-  };
-}
-
-function toTradeDecision(prediction: MlPrediction | null | undefined): "trade" | "skip" | "unknown" {
-  if (!prediction) return "unknown";
-  return prediction.decision === "allow" ? "trade" : "skip";
-}
-
-function chooseLiveMlPrediction(
-  activeModel: string,
-  heuristicPrediction: MlPrediction,
-  logisticPrediction: MlPrediction | null,
-  marketRegime: MarketRegimeSnapshot | null,
-): ShadowDecisionSnapshot {
-  const bypassLogisticForUncertainRegime =
-    activeModel === "logistic-v1" && marketRegime?.regime === "uncertain";
-  const livePrediction =
-    activeModel.startsWith("logistic-") &&
-    logisticPrediction != null &&
-    !bypassLogisticForUncertainRegime
-      ? logisticPrediction
-      : heuristicPrediction;
-  const heuristicDecision = toTradeDecision(heuristicPrediction);
-  const logisticDecision = toTradeDecision(logisticPrediction);
-  const liveDecision = toTradeDecision(livePrediction);
-  return {
-    liveModel: livePrediction.model,
-    livePrediction,
-    heuristicPrediction,
-    logisticPrediction,
-    opportunityPrediction: null,
-    liveDecision: liveDecision === "unknown" ? "skip" : liveDecision,
-    heuristicDecision: heuristicDecision === "unknown" ? "skip" : heuristicDecision,
-    logisticDecision,
-    agreedOnDecision:
-      logisticDecision !== "unknown" && heuristicDecision !== "unknown"
-        ? heuristicDecision === logisticDecision
-        : false,
-    bypassReason: bypassLogisticForUncertainRegime
-      ? "Uncertain regime fallback to heuristic-v1"
-      : undefined,
-  };
-}
-
-function resolveConfiguredLogisticModelVersion(runtimeConfig: MlRuntimeConfigRow): string | null {
-  if (runtimeConfig.liveModel.startsWith("logistic-")) return runtimeConfig.liveModel;
-  if (runtimeConfig.shadowModel?.startsWith("logistic-")) return runtimeConfig.shadowModel;
-  return null;
-}
-
-function serializeMlFeatures(features?: MlFeatureVector | null): string | null {
-  if (!features) return null;
-  try {
-    return JSON.stringify(features);
-  } catch {
-    return null;
-  }
-}
-
-function serializeShadowSnapshot(snapshot?: ShadowDecisionSnapshot | null): string | null {
-  if (!snapshot) return null;
-  try {
-    return JSON.stringify({
-      liveModel: snapshot.liveModel,
-      liveProbability: snapshot.livePrediction.probability,
-      liveDecision: snapshot.liveDecision,
-      heuristicProbability: snapshot.heuristicPrediction.probability,
-      heuristicDecision: snapshot.heuristicDecision,
-      logisticProbability: snapshot.logisticPrediction?.probability ?? null,
-      logisticDecision:
-        snapshot.logisticDecision === "unknown" ? null : snapshot.logisticDecision,
-      agreedOnDecision: snapshot.agreedOnDecision,
-      opportunityModel: snapshot.opportunityPrediction?.model ?? null,
-      opportunityProbability: snapshot.opportunityPrediction?.probability ?? null,
-      opportunityConfidence: snapshot.opportunityPrediction?.confidence ?? null,
-      opportunityDecision: snapshot.opportunityPrediction?.decision ?? null,
-      opportunityThreshold: snapshot.opportunityPrediction?.threshold ?? null,
-      opportunitySummary: snapshot.opportunityPrediction?.summary ?? null,
-      kronos: snapshot.kronos ?? null,
-      bypassReason: snapshot.bypassReason,
-    });
-  } catch {
-    return null;
-  }
-}
-
-function buildSignalSnapshotFields(
-  signal: Pick<StrategySignal, "direction" | "strength" | "mlPrediction">,
-  status: "candidate" | "filtered" | "executed" | "execution_blocked",
-) {
-  const isFiltered = status === "filtered";
-  return {
-    direction: isFiltered ? ("neutral" as const) : signal.direction,
-    strength: isFiltered ? 0 : signal.strength,
-    rawDirection: signal.direction,
-    rawStrength: signal.strength,
-    status,
-    ...buildMlTelemetryFields(signal.mlPrediction),
-  };
-}
-
-function buildSignalPersistenceMetadata(
-  signal: Pick<StrategySignal, "symbol" | "baseSymbol" | "assetType" | "referencePrice" | "mlFeatures" | "auditMetadata">,
-  shadowSnapshot?: ShadowDecisionSnapshot | null,
-) {
-  const kronos = shadowSnapshot?.kronos ?? null;
-  const featureSnapshot = signal.auditMetadata
-    ? { mlFeatures: signal.mlFeatures ?? null, strategyAudit: signal.auditMetadata, kronos }
-    : signal.mlFeatures
-      ? { ...signal.mlFeatures, kronos }
-      : kronos
-        ? { kronos }
-        : null;
-  return {
-    baseSymbol: signal.baseSymbol ?? signal.symbol,
-    assetType: signal.assetType ?? (signal.symbol.includes("/") ? "crypto" as const : "stock" as const),
-    referencePrice: signal.referencePrice ?? null,
-    featureSnapshotJson: featureSnapshot ? JSON.stringify(featureSnapshot) : null,
-    shadowSnapshotJson: serializeShadowSnapshot(shadowSnapshot),
-  };
-}
 
 type DailyTradeTargetState = {
   date: string;
@@ -2601,214 +2401,6 @@ function assessImmediateExecutionFeasibility(params: {
     };
   }
   return { allowed: true, effectiveConfidence };
-}
-
-export function momentumStrategy(data: PriceData): StrategySignal {
-  let score = 0;
-  const reasons: string[] = [];
-
-  if (data.rsi < 30) { score += 0.3; reasons.push(`RSI oversold (${data.rsi})`); }
-  else if (data.rsi > 70) { score -= 0.3; reasons.push(`RSI overbought (${data.rsi})`); }
-
-  if (data.macd > data.macdSignal) { score += 0.25; reasons.push("MACD bullish crossover"); }
-  else { score -= 0.25; reasons.push("MACD bearish"); }
-
-  if (data.sma20 > data.sma50) { score += 0.2; reasons.push("20-SMA > 50-SMA (uptrend)"); }
-  else { score -= 0.2; reasons.push("20-SMA < 50-SMA (downtrend)"); }
-
-  if (data.changePct > 0.5) { score += 0.15; reasons.push(`Strong momentum +${data.changePct}%`); }
-  else if (data.changePct < -0.5) { score -= 0.15; reasons.push(`Weak momentum ${data.changePct}%`); }
-
-  const direction = score > 0.15 ? "bullish" : score < -0.15 ? "bearish" : "neutral";
-  return {
-    symbol: data.symbol,
-    baseSymbol: data.symbol,
-    assetType: data.symbol.includes("/") ? "crypto" : "stock",
-    referencePrice: data.price,
-    direction,
-    strength: Math.min(1, Math.abs(score)),
-    strategy: "momentum",
-    reason: reasons.join("; "),
-  };
-}
-
-export function meanReversionStrategy(data: PriceData): StrategySignal {
-  let score = 0;
-  const reasons: string[] = [];
-
-  const bbRange = data.bollingerUpper - data.bollingerLower;
-  if (bbRange > 0) {
-    const bbPosition = (data.price - data.bollingerLower) / bbRange;
-    if (bbPosition < 0.1) { score += 0.4; reasons.push(`Near lower Bollinger (${(bbPosition * 100).toFixed(0)}%)`); }
-    else if (bbPosition > 0.9) { score -= 0.4; reasons.push(`Near upper Bollinger (${(bbPosition * 100).toFixed(0)}%)`); }
-  }
-
-  const distFromSMA = data.sma20 > 0 ? (data.price - data.sma20) / data.sma20 : 0;
-  if (distFromSMA < -0.02) { score += 0.3; reasons.push(`Below SMA20 by ${(distFromSMA * 100).toFixed(1)}%`); }
-  else if (distFromSMA > 0.02) { score -= 0.3; reasons.push(`Above SMA20 by ${(distFromSMA * 100).toFixed(1)}%`); }
-
-  if (data.rsi < 25) { score += 0.3; reasons.push(`Extreme RSI oversold (${data.rsi})`); }
-  else if (data.rsi > 75) { score -= 0.3; reasons.push(`Extreme RSI overbought (${data.rsi})`); }
-
-  const direction = score > 0.2 ? "bullish" : score < -0.2 ? "bearish" : "neutral";
-  return {
-    symbol: data.symbol,
-    baseSymbol: data.symbol,
-    assetType: data.symbol.includes("/") ? "crypto" : "stock",
-    referencePrice: data.price,
-    direction,
-    strength: Math.min(1, Math.abs(score)),
-    strategy: "mean_reversion",
-    reason: reasons.join("; "),
-  };
-}
-
-export function meanReversionLongStrategy(data: PriceData): StrategySignal {
-  const signal = meanReversionStrategy(data);
-  if (signal.direction !== "bullish") {
-    return {
-      ...signal,
-      direction: "neutral",
-      strength: 0,
-      strategy: "mean_reversion_long",
-      reason: signal.reason
-        ? `${signal.reason}; long-only variant blocks bearish/short mean reversion`
-        : "Long-only variant blocks bearish/short mean reversion",
-    };
-  }
-  return {
-    ...signal,
-    strategy: "mean_reversion_long",
-    reason: signal.reason
-      ? `${signal.reason}; long-only mean reversion`
-      : "Long-only mean reversion",
-  };
-}
-
-export function sentimentStrategy(data: PriceData): StrategySignal {
-  let score = 0;
-  const reasons: string[] = [];
-
-  if (data.volume > 50000000) {
-    if (data.changePct > 0) { score += 0.3; reasons.push("High volume bullish move"); }
-    else { score -= 0.3; reasons.push("High volume selloff"); }
-  }
-
-  if (data.changePct > 1.5) { score += 0.35; reasons.push(`Strong positive sentiment +${data.changePct}%`); }
-  else if (data.changePct < -1.5) { score -= 0.35; reasons.push(`Negative sentiment ${data.changePct}%`); }
-
-  if (data.price > data.sma20 && data.changePct > 0) { score += 0.2; reasons.push("Bullish trend confirmed"); }
-  else if (data.price < data.sma20 && data.changePct < 0) { score -= 0.2; reasons.push("Bearish trend confirmed"); }
-
-  const direction = score > 0.15 ? "bullish" : score < -0.15 ? "bearish" : "neutral";
-  return {
-    symbol: data.symbol,
-    baseSymbol: data.symbol,
-    assetType: data.symbol.includes("/") ? "crypto" : "stock",
-    referencePrice: data.price,
-    direction,
-    strength: Math.min(1, Math.abs(score)),
-    strategy: "sentiment",
-    reason: reasons.join("; "),
-  };
-}
-
-export function optionsStrategy(data: PriceData): StrategySignal {
-  let score = 0;
-  const reasons: string[] = [];
-
-  const ivProxy = data.price > 0 ? data.atr / data.price : 0;
-  if (ivProxy > 0.02) {
-    reasons.push(`High IV proxy (ATR/Price: ${(ivProxy * 100).toFixed(2)}%)`);
-    if (data.rsi > 60) { score -= 0.3; reasons.push("Sell call premium (high IV + overbought)"); }
-    else if (data.rsi < 40) { score += 0.3; reasons.push("Sell put premium (high IV + oversold)"); }
-  } else {
-    reasons.push(`Low IV proxy (ATR/Price: ${(ivProxy * 100).toFixed(2)}%)`);
-    if (data.macd > data.macdSignal) { score += 0.35; reasons.push("Buy calls (low IV + bullish MACD)"); }
-    else { score -= 0.35; reasons.push("Buy puts (low IV + bearish MACD)"); }
-  }
-
-  const bbWidth = data.price > 0 ? (data.bollingerUpper - data.bollingerLower) / data.price : 0;
-  if (bbWidth < 0.03) {
-    score += Math.sign(data.changePct) * 0.2;
-    reasons.push("Bollinger squeeze (breakout imminent)");
-  }
-
-  const direction = score > 0.15 ? "bullish" : score < -0.15 ? "bearish" : "neutral";
-  return {
-    symbol: data.symbol,
-    baseSymbol: data.symbol,
-    assetType: "stock",
-    referencePrice: data.price,
-    direction,
-    strength: Math.min(1, Math.abs(score)),
-    strategy: "options",
-    reason: reasons.join("; "),
-  };
-}
-
-export function buildPriceDataFromHistoricalBars(
-  symbol: string,
-  dailyBars: alpaca.StockBar[],
-  intradayBars: alpaca.StockBar[] = [],
-): PriceData | null {
-  const combinedBars = [...dailyBars, ...intradayBars].sort(
-    (left, right) => new Date(left.t).getTime() - new Date(right.t).getTime(),
-  );
-  if (combinedBars.length === 0) return null;
-
-  const latestBar = intradayBars[intradayBars.length - 1] ?? dailyBars[dailyBars.length - 1];
-  if (!latestBar) return null;
-
-  const previousCloseBar =
-    dailyBars.filter((bar) => new Date(bar.t).getTime() < new Date(latestBar.t).getTime()).at(-1) ??
-    latestBar;
-  const currentSessionBars = intradayBars.length > 0 ? intradayBars : [latestBar];
-  const priceHistory = combinedBars.map((bar) => bar.c);
-  const macd = calculateMACD(priceHistory);
-  const bollinger = calculateBollinger(priceHistory, 20);
-
-  return {
-    symbol,
-    price: round2(latestBar.c),
-    change: round2(latestBar.c - previousCloseBar.c),
-    changePct: previousCloseBar.c > 0 ? round2(((latestBar.c - previousCloseBar.c) / previousCloseBar.c) * 100) : 0,
-    volume: currentSessionBars.reduce((sum, bar) => sum + (bar.v || 0), 0),
-    high: Math.max(...currentSessionBars.map((bar) => bar.h)),
-    low: Math.min(...currentSessionBars.map((bar) => bar.l)),
-    open: currentSessionBars[0]?.o ?? latestBar.o,
-    prevClose: round2(previousCloseBar.c),
-    rsi: round2(calculateRSI(priceHistory)),
-    macd: round2(macd.macd),
-    macdSignal: round2(macd.signal),
-    sma20: round2(calculateSMA(priceHistory, 20)),
-    sma50: round2(calculateSMA(priceHistory, 50)),
-    bollingerUpper: round2(bollinger.upper),
-    bollingerLower: round2(bollinger.lower),
-    atr: round2(calculateATR(priceHistory)),
-    bid: round2(latestBar.c),
-    ask: round2(latestBar.c),
-  };
-}
-
-export function buildStrategySignalForPriceData(
-  strategy: string,
-  data: PriceData,
-): StrategySignal | null {
-  switch (strategy) {
-    case "momentum":
-      return momentumStrategy(data);
-    case "mean_reversion":
-      return meanReversionStrategy(data);
-    case "mean_reversion_long":
-      return meanReversionLongStrategy(data);
-    case "sentiment":
-      return sentimentStrategy(data);
-    case "options":
-      return optionsStrategy(data);
-    default:
-      return null;
-  }
 }
 
 // ============================================================
@@ -3517,6 +3109,7 @@ async function executeTrade(
         await storage.updateShadowEvaluation(signal.shadowEvaluationId, {
           tradeId: created.id,
         }, currentEngineUserId());
+        shadowEvaluationSampler.forget(currentEngineUserId(), signal.shadowEvaluationId);
       }
 
       // Save trade rationale for explainability
@@ -5059,6 +4652,7 @@ let tradingInterval: ReturnType<typeof setInterval> | null = null;
 let pendingCloseInterval: ReturnType<typeof setInterval> | null = null;
 let tradingTickRunning = false;
 let lastSkippedTradingTickLogAt = 0;
+const shadowEvaluationSampler = new ShadowEvaluationSampler();
 let lastSignalOutcomeRefreshAt = 0;
 let lastRegimeRefreshAt = 0;
 let lastMarketIntelligenceRefreshAt = 0;
@@ -5850,12 +5444,24 @@ export async function startTradingEngine(userId = 1) {
           })
           : evaluatedSignals;
 
+        try {
+          await shadowEvaluationSampler.ensurePrimed(
+            currentEngineUserId(),
+            (limit, userId) => storage.getRecentShadowEvaluations(limit, userId),
+          );
+        } catch (error) {
+          console.warn(
+            "[ML SHADOW] Failed to prime bounded sample cache; continuing without historical reuse:",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+
         // Always persist signals (do not skip when max open trades — that hid all signals)
         for (const evaluated of signalsToPersist) {
           try {
             const entryTime = new Date().toISOString();
             if (evaluated.shadowSnapshot) {
-              const shadowEvaluation = await storage.createShadowEvaluation({
+              const shadowEvaluationInput = {
                 tradeId: null,
                 symbol: evaluated.signal.symbol,
                 strategy: evaluated.signal.strategy,
@@ -5876,8 +5482,22 @@ export async function startTradingEngine(userId = 1) {
                 pnl: null,
                 entryTime,
                 resolvedAt: null,
-              }, currentEngineUserId());
-              evaluated.signal.shadowEvaluationId = shadowEvaluation.id;
+              };
+              const reusableId = shadowEvaluationSampler.findReusable(
+                currentEngineUserId(),
+                shadowEvaluationInput,
+                entryTime,
+              );
+              if (reusableId != null) {
+                evaluated.signal.shadowEvaluationId = reusableId;
+              } else {
+                const shadowEvaluation = await storage.createShadowEvaluation(
+                  shadowEvaluationInput,
+                  currentEngineUserId(),
+                );
+                shadowEvaluationSampler.record(currentEngineUserId(), shadowEvaluation);
+                evaluated.signal.shadowEvaluationId = shadowEvaluation.id;
+              }
             }
 
             // Generate ensemble prediction for learning/explainability

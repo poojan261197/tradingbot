@@ -3,6 +3,7 @@ import type { HistoricalBar } from "./types";
 import {
   buildRelativeStrengthCandidates,
   normalizeRelativeStrengthConfig,
+  simulateRelativeStrengthBracketExit,
 } from "./relative-strength-rotation";
 
 function bars(dailyReturn: number, wobble = 0.0002, days = 70): HistoricalBar[] {
@@ -82,5 +83,37 @@ describe("relative strength rotation candidates", () => {
     });
 
     expect(candidates.map((candidate) => candidate.symbol)).not.toContain("AAA");
+  });
+});
+
+describe("relative strength bracket exits", () => {
+  it("fills an adverse gap at the actual open", () => {
+    const result = simulateRelativeStrengthBracketExit({
+      bar: { ...bars(0)[0]!, o: 85, h: 90, l: 80, c: 88 },
+      stopPrice: 95,
+      takePrice: 110,
+    });
+
+    expect(result).toEqual({ exitPrice: 85, exitReason: "stop_loss" });
+  });
+
+  it("fills a favorable target gap at the actual open", () => {
+    const result = simulateRelativeStrengthBracketExit({
+      bar: { ...bars(0)[0]!, o: 115, h: 120, l: 112, c: 118 },
+      stopPrice: 95,
+      takePrice: 110,
+    });
+
+    expect(result).toEqual({ exitPrice: 115, exitReason: "take_profit" });
+  });
+
+  it("uses conservative stop-first ordering when both levels trade in one bar", () => {
+    const result = simulateRelativeStrengthBracketExit({
+      bar: { ...bars(0)[0]!, o: 100, h: 115, l: 90, c: 105 },
+      stopPrice: 95,
+      takePrice: 110,
+    });
+
+    expect(result).toEqual({ exitPrice: 95, exitReason: "stop_loss" });
   });
 });

@@ -89,7 +89,13 @@ import type {
   PaperValidationReportRow,
   InsertPaperValidationReport,
 } from "@shared/schema";
-import type { IStorage, MlReadinessStats, SignalAssetCount, SignalHealth } from "./storage-types";
+import type {
+  IStorage,
+  MlReadinessStats,
+  ShadowEvaluationMaintenanceStats,
+  SignalAssetCount,
+  SignalHealth,
+} from "./storage-types";
 import { DbStorage } from "./db-storage";
 import { torontoDateKeyFromIso, torontoTodayYmd } from "@shared/toronto-time";
 import type { MarketRegimeSnapshot } from "./regime/market-regime";
@@ -1883,6 +1889,47 @@ export class MemStorage implements IStorage {
       )
       .sort((a, b) => new Date(b.resolvedAt ?? b.entryTime).getTime() - new Date(a.resolvedAt ?? a.entryTime).getTime())
       .slice(0, limit);
+  }
+
+  async getShadowEvaluationMaintenanceStats(
+    beforeIso: string,
+    userId = 1,
+  ): Promise<ShadowEvaluationMaintenanceStats> {
+    const rows = Array.from(this.shadowEvaluations.values()).filter((row) => row.userId === userId);
+    const orphaned = rows.filter(
+      (row) => row.tradeId == null && row.outcome == null && row.resolvedAt == null,
+    );
+    const staleOrphaned = orphaned.filter((row) => row.entryTime < beforeIso);
+    return {
+      total: rows.length,
+      resolved: rows.filter((row) => row.outcome != null && row.resolvedAt != null).length,
+      tradeLinked: rows.filter((row) => row.tradeId != null).length,
+      orphaned: orphaned.length,
+      staleOrphaned: staleOrphaned.length,
+      oldestStaleOrphanedAt:
+        staleOrphaned.map((row) => row.entryTime).sort((a, b) => a.localeCompare(b))[0] ?? null,
+    };
+  }
+
+  async pruneStaleOrphanedShadowEvaluations(
+    beforeIso: string,
+    limit: number,
+    userId = 1,
+  ): Promise<number> {
+    const ids = Array.from(this.shadowEvaluations.values())
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          row.tradeId == null &&
+          row.outcome == null &&
+          row.resolvedAt == null &&
+          row.entryTime < beforeIso,
+      )
+      .sort((a, b) => a.id - b.id)
+      .slice(0, Math.max(1, Math.min(500, Math.floor(limit))))
+      .map((row) => row.id);
+    for (const id of ids) this.shadowEvaluations.delete(id);
+    return ids.length;
   }
 
   async createShadowEvaluation(evaluation: InsertShadowEvaluation, userId = 1): Promise<ShadowEvaluationRow> {

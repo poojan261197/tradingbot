@@ -143,12 +143,19 @@ export function simulateTrendPullbackExit(params: {
   targetPrice: number;
   config: TrendConfig;
 }): TrendExitSimulation {
-  for (let index = params.entryIndex + 1; index < params.bars.length; index += 1) {
+  let exitAtNextOpen = false;
+  for (let index = params.entryIndex; index < params.bars.length; index += 1) {
     const bar = params.bars[index]!;
+    if (index > params.entryIndex && (exitAtNextOpen || index - params.entryIndex >= params.config.maxHoldDays)) {
+      return { exitIndex: index, rawExitPrice: bar.o, exitReason: "end_of_day" };
+    }
+    if (bar.o <= params.stopPrice) return { exitIndex: index, rawExitPrice: bar.o, exitReason: "stop_loss" };
+    if (bar.o >= params.targetPrice) return { exitIndex: index, rawExitPrice: bar.o, exitReason: "take_profit" };
+    // Daily OHLC cannot reveal whether the stop or target traded first. Assume the
+    // adverse stop was first so the replay never benefits from unknowable ordering.
     if (bar.l <= params.stopPrice) return { exitIndex: index, rawExitPrice: params.stopPrice, exitReason: "stop_loss" };
     if (bar.h >= params.targetPrice) return { exitIndex: index, rawExitPrice: params.targetPrice, exitReason: "take_profit" };
-    if (params.config.exitOnIbs && ibs(bar) > 0.8) return { exitIndex: index, rawExitPrice: bar.c, exitReason: "end_of_day" };
-    if (index - params.entryIndex >= params.config.maxHoldDays) return { exitIndex: index, rawExitPrice: bar.o, exitReason: "end_of_day" };
+    exitAtNextOpen = params.config.exitOnIbs && ibs(bar) > 0.8;
   }
   const last = params.bars.at(-1)!;
   return { exitIndex: params.bars.length - 1, rawExitPrice: last.c, exitReason: "end_of_range" };
@@ -174,24 +181,40 @@ export async function runTrendFollowingPullbackBacktest(config: BacktestConfig, 
 
   for (let dayIndex = 0; dayIndex < dates.length; dayIndex += 1) {
     const day = dates[dayIndex]!;
-    for (const [symbol, position] of Array.from(positions.entries())) {
+    const barsForDay = new Map<string, HistoricalBar>();
+    for (const symbol of symbols) {
       const bar = (histories.get(symbol) ?? []).find((item) => item.t.slice(0, 10) === day);
+      if (bar) barsForDay.set(symbol, bar);
+    }
+    const exitedAtOpen = new Set<string>();
+
+    // Only information known before the session can free a slot at today's open.
+    // IBS is observed on the prior completed bar; the time stop is calendar-known.
+    for (const [symbol, position] of Array.from(positions.entries())) {
+      const bar = barsForDay.get(symbol);
       if (!bar) continue;
       const symbolBars = histories.get(symbol) ?? [];
-      const entryIndex = symbolBars.findIndex((item) => item.t === position.entryTimestamp);
-      const exit = entryIndex >= 0 ? simulateTrendPullbackExit({ bars: symbolBars, entryIndex, stopPrice: position.stopPrice, targetPrice: position.targetPrice, config: trendConfig }) : null;
-      const currentIndex = symbolBars.findIndex((item) => item.t === bar.t);
-      if (exit && currentIndex === exit.exitIndex) {
-        trades.push(makeTrade({ position, exitBar: bar, rawExitPrice: exit.rawExitPrice, exitReason: exit.exitReason, config }));
+      const priorBar = symbolBars.filter((item) => item.t.slice(0, 10) < day).at(-1);
+      const shouldExitForIbs = trendConfig.exitOnIbs && priorBar != null && ibs(priorBar) > 0.8;
+      const shouldExitForTime = dayIndex - position.entryIndex >= trendConfig.maxHoldDays;
+      const gapStop = bar.o <= position.stopPrice;
+      const gapTarget = bar.o >= position.targetPrice;
+      if (shouldExitForIbs || shouldExitForTime || gapStop || gapTarget) {
+        const exitReason: BacktestTrade["exitReason"] = gapStop
+          ? "stop_loss"
+          : gapTarget
+            ? "take_profit"
+            : "end_of_day";
+        trades.push(makeTrade({ position, exitBar: bar, rawExitPrice: bar.o, exitReason, config }));
         positions.delete(symbol);
+        exitedAtOpen.add(symbol);
       }
     }
 
     const spyHistory = spyBars.filter((bar) => bar.t.slice(0, 10) < day);
-    const availableSlots = Math.max(0, config.maxOpenTrades - positions.size);
     for (const symbol of symbols) {
-      if (positions.size >= config.maxOpenTrades || positions.has(symbol)) continue;
-      const bar = (histories.get(symbol) ?? []).find((item) => item.t.slice(0, 10) === day);
+      if (positions.size >= config.maxOpenTrades || positions.has(symbol) || exitedAtOpen.has(symbol)) continue;
+      const bar = barsForDay.get(symbol);
       if (!bar || bar.o <= 0) continue;
       const history = (histories.get(symbol) ?? []).filter((item) => item.t.slice(0, 10) < day);
       const signal = isTrendPullbackSignal({ bars: history, spyBars: spyHistory, config: trendConfig });
@@ -202,6 +225,26 @@ export async function runTrendFollowingPullbackBacktest(config: BacktestConfig, 
       const notionalQuantity = Math.floor((config.initialCapital / Math.max(1, config.maxOpenTrades)) / bar.o);
       const quantity = Math.max(1, Math.min(riskQuantity, notionalQuantity));
       positions.set(symbol, { symbol, entryTimestamp: bar.t, rawEntryPrice: bar.o, quantity, stopPrice: signal.stopPrice, targetPrice: bar.o + riskPerShare * trendConfig.rewardRisk, entryIndex: dayIndex });
+    }
+
+    // Intraday ranges are evaluated only after all open-time allocation decisions.
+    // New positions participate because their bracket becomes active after entry.
+    for (const [symbol, position] of Array.from(positions.entries())) {
+      const bar = barsForDay.get(symbol);
+      if (!bar) continue;
+      let rawExitPrice: number | null = null;
+      let exitReason: BacktestTrade["exitReason"] | null = null;
+      if (bar.l <= position.stopPrice) {
+        rawExitPrice = position.stopPrice;
+        exitReason = "stop_loss";
+      } else if (bar.h >= position.targetPrice) {
+        rawExitPrice = position.targetPrice;
+        exitReason = "take_profit";
+      }
+      if (rawExitPrice != null && exitReason) {
+        trades.push(makeTrade({ position, exitBar: bar, rawExitPrice, exitReason, config }));
+        positions.delete(symbol);
+      }
     }
     if (dayIndex % 10 === 0) await progress?.({ phase: "replaying", currentSymbol: null, currentDate: day, symbolsProcessed: symbols.length, totalSymbols: symbols.length, tradesGenerated: trades.length, progressPct: round(30 + dayIndex / Math.max(1, dates.length) * 60, 2), message: `Replaying trend pullbacks on ${day}` });
   }

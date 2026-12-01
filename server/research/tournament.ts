@@ -61,6 +61,8 @@ export interface StrategyTournamentEntry {
   maxDrawdown: number;
   maxDrawdownPct: number;
   sharpeLikeScore: number;
+  riskAdjustedMetricStatus?: "calendar_nav" | "unavailable";
+  riskAdjustedMetricPeriods?: number;
   averageHoldBars: number;
   exposureTimePct: number;
   slippageAdjustedPnL: number;
@@ -289,6 +291,35 @@ function summarizeStrategyDrawdown(result: BacktestResult, trades: BacktestTrade
   return { maxDrawdown: round(maxDrawdown, 2), maxDrawdownPct: round(maxDrawdownPct, 4) };
 }
 
+function strategyCalendarSharpe(
+  result: BacktestResult,
+  strategy: string,
+): { score: number; comparable: boolean; periods: number } {
+  const raw = result.strategyEquityCurves?.[strategy] ?? [];
+  const byDay = new Map<string, number>();
+  for (const point of raw) {
+    const day = point.timestamp.slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(point.equity) || point.equity <= 0) continue;
+    byDay.set(day, point.equity);
+  }
+  const points = Array.from(byDay.entries()).sort(([left], [right]) => left.localeCompare(right));
+  const coversDeclaredRange = points.length >= 3 && points[0]![0] <= result.config.startDate && points.at(-1)![0] >= result.config.endDate;
+  if (!coversDeclaredRange) return { score: 0, comparable: false, periods: Math.max(0, points.length - 1) };
+
+  const returns: number[] = [];
+  for (let index = 1; index < points.length; index += 1) {
+    const previous = points[index - 1]![1];
+    const current = points[index]![1];
+    returns.push(current / previous - 1);
+  }
+  if (returns.length < 2) return { score: 0, comparable: false, periods: returns.length };
+  const mean = average(returns);
+  const variance = returns.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (returns.length - 1);
+  const stdDev = Math.sqrt(Math.max(variance, 0));
+  const score = stdDev > 0 ? round(mean / stdDev * Math.sqrt(252), 4) : 0;
+  return { score, comparable: true, periods: returns.length };
+}
+
 function countPositiveFolds(walkForwardReport: WalkForwardReport | null, strategy: string): { positive: number; total: number } {
   if (!walkForwardReport) return { positive: 0, total: 0 };
   const foldPnls = walkForwardReport.folds.map((fold) =>
@@ -336,6 +367,7 @@ export function evaluatePromotion(params: {
   executionCostModel?: StrategyTournamentReport["executionCostModel"];
   tournamentBaseline?: IbsTournamentBaselines & { beatsRiskAdjustedSpy: boolean };
   requireTournamentBaseline?: boolean;
+  riskAdjustedMetricComparable?: boolean;
 }): { status: PromotionStatus; failureReasons: string[]; decision: string } {
   const gates = { ...DEFAULT_PROMOTION_GATES, ...params.gates };
   if (params.quarantined) {
@@ -347,6 +379,9 @@ export function evaluatePromotion(params: {
   }
 
   const failures: string[] = [];
+  if (params.riskAdjustedMetricComparable === false) {
+    failures.push("calendar-aligned per-strategy marked-to-market NAV is missing; risk-adjusted comparison is unavailable");
+  }
   if (params.summary.tradeCount < gates.minTrades) {
     failures.push(`sample size ${params.summary.tradeCount} < ${gates.minTrades}`);
   }
@@ -370,6 +405,8 @@ export function evaluatePromotion(params: {
     if (positiveFoldRatio < gates.minPositiveFoldRatio) {
       failures.push(`positive fold ratio ${round(positiveFoldRatio, 4)} < ${gates.minPositiveFoldRatio}`);
     }
+  } else {
+    failures.push("walk-forward evidence is missing; at least one out-of-sample fold is required");
   }
   if (
     params.paperVsBacktestDriftPct != null &&
@@ -501,13 +538,16 @@ export function buildStrategyTournamentReport(params: {
     const byMacroRegime = summarizeByMacroRegime(trades, params.macroRegimeByTradeKey);
     const byEventContext = summarizeByEventContext(trades, params.eventContextByTradeKey);
     const allowedRegimes = allowedMacroRegimes(byMacroRegime, gates);
-    const sharpeLikeScore = params.backtestResult.summary.sharpeRatio;
+    const riskAdjusted = strategyCalendarSharpe(params.backtestResult, strategy);
+    const sharpeLikeScore = riskAdjusted.score;
     const rawBaseline = params.baselinesByStrategy?.[strategy];
     const tournamentBaseline = rawBaseline
       ? {
         ...rawBaseline,
-        beatsRiskAdjustedSpy: sharpeLikeScore > rawBaseline.buyAndHoldSpy.sharpeRatio ||
-          sharpeLikeScore > rawBaseline.buyAndHoldSpy.exposureAdjusted.sharpeRatio,
+        beatsRiskAdjustedSpy: riskAdjusted.comparable && (
+          sharpeLikeScore > rawBaseline.buyAndHoldSpy.sharpeRatio ||
+          sharpeLikeScore > rawBaseline.buyAndHoldSpy.exposureAdjusted.sharpeRatio
+        ),
       }
       : undefined;
     const promotion = evaluatePromotion({
@@ -524,6 +564,7 @@ export function buildStrategyTournamentReport(params: {
       executionCostModel,
       tournamentBaseline,
       requireTournamentBaseline: params.requireTournamentBaselines === true,
+      riskAdjustedMetricComparable: riskAdjusted.comparable,
     });
     return {
       strategy,
@@ -542,6 +583,8 @@ export function buildStrategyTournamentReport(params: {
       maxDrawdown: drawdown.maxDrawdown,
       maxDrawdownPct: drawdown.maxDrawdownPct,
       sharpeLikeScore,
+      riskAdjustedMetricStatus: riskAdjusted.comparable ? "calendar_nav" : "unavailable",
+      riskAdjustedMetricPeriods: riskAdjusted.periods,
       averageHoldBars: round(average(trades.map((trade) => trade.holdBars)), 2),
       exposureTimePct: computeExposureTimePct(trades, params.backtestResult),
       slippageAdjustedPnL: round(trades.reduce((sum, trade) => sum + trade.netPnL, 0), 2),
@@ -580,8 +623,10 @@ export function buildStrategyTournamentReport(params: {
         if (!baseline) return [];
         return [[entry.strategy, {
           ...baseline,
-          beatsRiskAdjustedSpy: entry.sharpeLikeScore > baseline.buyAndHoldSpy.sharpeRatio ||
-            entry.sharpeLikeScore > baseline.buyAndHoldSpy.exposureAdjusted.sharpeRatio,
+          beatsRiskAdjustedSpy: entry.riskAdjustedMetricStatus === "calendar_nav" && (
+            entry.sharpeLikeScore > baseline.buyAndHoldSpy.sharpeRatio ||
+            entry.sharpeLikeScore > baseline.buyAndHoldSpy.exposureAdjusted.sharpeRatio
+          ),
         }]];
       }))
       : undefined,
@@ -591,6 +636,7 @@ export function buildStrategyTournamentReport(params: {
       "Walk-forward fold metrics use out-of-sample test trades when a walk-forward report is supplied.",
       "Paper validation drift can only demote or reject; it is not used for strategy discovery.",
       "Execution cost model metadata records whether static or paper-calibrated slippage was used for this research decision.",
+      "Risk-adjusted comparison requires per-strategy daily marked-to-market NAV with idle cash on the benchmark calendar; promotion fails closed when unavailable.",
     ],
   };
 }

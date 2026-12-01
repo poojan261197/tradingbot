@@ -98,28 +98,37 @@ function averageExposure(trades: BacktestTrade[], start: string, end: string, in
 function randomTrade(
   symbol: string,
   bars: HistoricalBar[],
-  entryIndex: number,
+  signalIndex: number,
   config: BacktestConfig,
-): { pnl: number; exitIndex: number } {
+): { pnl: number; entryIndex: number; exitIndex: number } {
+  const entryIndex = Math.min(signalIndex + 1, bars.length - 1);
   const entry = bars[entryIndex]!;
+  const rawEntry = entry.o;
   const emergencyStopPct = config.meanReversionEmergencyStopPct ?? 0.15;
   const maxHoldDays = config.meanReversionMaxHoldDays ?? 20;
   const riskPerTradePct = config.meanReversionRiskPerTradePct ?? 0.01;
-  const emergencyStop = entry.c * (1 - emergencyStopPct);
-  const riskQuantity = Math.floor(config.initialCapital * riskPerTradePct / (entry.c * emergencyStopPct));
-  const notionalQuantity = Math.floor(config.initialCapital / Math.max(1, config.maxOpenTrades) / entry.c);
+  const emergencyStop = rawEntry * (1 - emergencyStopPct);
+  const riskQuantity = Math.floor(config.initialCapital * riskPerTradePct / (rawEntry * emergencyStopPct));
+  const notionalQuantity = Math.floor(config.initialCapital / Math.max(1, config.maxOpenTrades) / rawEntry);
   const quantity = Math.max(1, Math.min(riskQuantity, notionalQuantity));
   let exit = bars.at(-1)!;
   let exitIndex = bars.length - 1;
-  for (let index = entryIndex + 1; index < bars.length; index += 1) {
+  let rawExit = exit.c;
+  for (let index = entryIndex; index < bars.length; index += 1) {
     const candidate = bars[index]!;
     exit = candidate;
     exitIndex = index;
-    if (candidate.l <= emergencyStop || ibs(candidate) > 0.8 || index - entryIndex >= maxHoldDays) break;
+    const scheduledExit = index > entryIndex && (ibs(bars[index - 1]!) > 0.8 || index - entryIndex >= maxHoldDays);
+    if (scheduledExit) { rawExit = candidate.o; break; }
+    if (candidate.l <= emergencyStop) {
+      rawExit = candidate.o <= emergencyStop ? candidate.o : emergencyStop;
+      break;
+    }
+    rawExit = candidate.c;
   }
-  const gross = (exit.c - entry.c) * quantity;
-  const slippage = (entry.c * config.slippagePct + exit.c * config.slippagePct) * quantity;
-  return { pnl: gross - slippage - config.commissionPerTrade, exitIndex };
+  const gross = (rawExit - rawEntry) * quantity;
+  const slippage = (rawEntry * config.slippagePct + rawExit * config.slippagePct) * quantity;
+  return { pnl: gross - slippage - config.commissionPerTrade, entryIndex, exitIndex };
 }
 
 export function buildIbsTournamentBaselines(params: {
@@ -152,15 +161,15 @@ export function buildIbsTournamentBaselines(params: {
       let attempts = 0;
       while (generated < count && attempts < count * 200) {
         attempts += 1;
-        const entryIndex = Math.floor(random() * Math.max(1, bars.length - 1));
-        if (occupiedUntil[entryIndex]) continue;
-        const trade = randomTrade(symbol, bars, entryIndex, params.config);
+        const signalIndex = Math.floor(random() * Math.max(1, bars.length - 1));
+        const trade = randomTrade(symbol, bars, signalIndex, params.config);
+        if (occupiedUntil[trade.entryIndex]) continue;
         let overlaps = false;
-        for (let index = entryIndex; index <= trade.exitIndex; index += 1) {
+        for (let index = trade.entryIndex; index <= trade.exitIndex; index += 1) {
           if (occupiedUntil[index]) { overlaps = true; break; }
         }
         if (overlaps) continue;
-        for (let index = entryIndex; index <= trade.exitIndex; index += 1) occupiedUntil[index] = 1;
+        for (let index = trade.entryIndex; index <= trade.exitIndex; index += 1) occupiedUntil[index] = 1;
         if (trade.pnl > 0) grossProfit += trade.pnl;
         if (trade.pnl < 0) grossLoss += Math.abs(trade.pnl);
         generated += 1;

@@ -13,6 +13,8 @@ import { reconcileInterruptedBacktestRunsOnBoot, startBacktestAutomationIfEnable
 import { recoverStrategySweepsOnBoot } from "./research/sweep-recovery";
 import { startSignalShadowScheduler } from "./ml/signal-shadow-scheduler";
 import { startScheduledEngineMaintenance } from "./ops/scheduled-engine-maintenance";
+import { startPublicContextScheduler } from "./research/public-context-scheduler";
+import { startRaynerForwardObserverScheduler } from "./research/rayner-forward-observer-scheduler";
 
 const app = express();
 const httpServer = createServer(app);
@@ -197,6 +199,16 @@ app.use((req, res, next) => {
         `Signal shadow scheduler failed to start: ${error instanceof Error ? error.message : String(error)}`,
         "research",
       );
+    }
+    try {
+      startPublicContextScheduler(storage, log);
+    } catch (error) {
+      log(`Public context scheduler failed to start: ${error instanceof Error ? error.message : String(error)}`, "research");
+    }
+    try {
+      startRaynerForwardObserverScheduler(storage, log);
+    } catch (error) {
+      log(`Rayner forward observer scheduler failed to start: ${error instanceof Error ? error.message : String(error)}`, "research");
     }
     try {
       startScheduledEngineMaintenance(storage, log);

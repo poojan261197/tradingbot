@@ -181,7 +181,9 @@ function minimumTradingDaysFromConfig(activation: PaperStrategyActivationRow): n
 }
 
 function readNumberEnv(name: string, fallback: number): number {
-  const parsed = Number(process.env[name] ?? "");
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number(raw);
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 

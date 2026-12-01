@@ -386,6 +386,16 @@ describe("live-readiness governance report", () => {
     expect(report.blockingReasons.some((reason) => reason.includes("failed validation"))).toBe(true);
   });
 
+  it("blocks readiness while paper validation is still pending", async () => {
+    const storage = new MemStorage();
+    await seedBase(storage, { validationStatus: "pending" });
+
+    const report = await buildLiveReadinessReport(storage, 1, { gates });
+
+    expect(report.status).toBe("blocked");
+    expect(report.blockingReasons.some((reason) => reason.includes("explicit passed result is required"))).toBe(true);
+  });
+
   it("warns instead of blocks for missing telemetry when configured", async () => {
     const storage = new MemStorage();
     await seedBase(storage, { telemetrySamples: 0 });

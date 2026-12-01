@@ -456,10 +456,9 @@ async function runAutomationPipeline(
   options?: { reuseCompleted?: boolean },
 ): Promise<void> {
   try {
-    // Step 0: NIM pre-fetch — populate real per-symbol NIM features before the replay starts.
-    // Without this, the frozen replay falls back to a dataset mean (a constant) for most bars,
-    // making nim_* features useless for model training.
-    if (envFlag("BACKTEST_AUTO_PREFETCH_NIM", true)) {
+    // Current/live NIM observations are not point-in-time historical features. This
+    // remains opt-in and the prefetcher fails closed until provenance-aware backfill exists.
+    if (envFlag("BACKTEST_AUTO_PREFETCH_NIM", false)) {
       setState({
         currentStep: "nim_prefetch",
         message: `Pre-fetching NIM features for ${config.symbols.length} symbols (this may take several minutes).`,

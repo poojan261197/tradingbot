@@ -78,4 +78,18 @@ describe("opening range breakout backtest", () => {
     expect(trades({ vix: 36 })).toEqual([]);
     expect(trades({ earnings: true })).toEqual([]);
   });
+
+  it("fills a stop gap at the executable five-minute open", () => {
+    const result = buildOpeningRangeBreakoutTrades({
+      config,
+      intraday30BySymbol: new Map([["AAA", [
+        nyBar(9, 30, { o: 100, h: 101, l: 99, c: 100, v: 100 }),
+        nyBar(10, 0, { o: 100, h: 103, l: 100, c: 102, v: 200 }),
+      ]]]),
+      intraday5BySymbol: new Map([["AAA", [nyBar(10, 30, { o: 99, h: 100, l: 98, c: 99 })]]]),
+      vixBars: [{ ...nyBar(8, 0, { c: 20 }), t: "2024-01-01T13:00:00.000Z" }],
+      earningsDaysBySymbol: new Map(),
+    });
+    expect(result[0]).toMatchObject({ entryPrice: 99, exitPrice: 99, exitReason: "stop_loss" });
+  });
 });

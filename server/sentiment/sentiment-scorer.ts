@@ -8,7 +8,7 @@ import { createHash } from "crypto";
 import { storage } from "../storage";
 import { getCachedJson, isCacheFresh, setCachedJson } from "../data/external-data-cache";
 import { fetchRecentNews, getSentimentTtlMs, type NewsItem } from "./news-aggregator.js";
-import { NIM_MODELS, nimClient } from "../nim/nim-client";
+import { hasAnyNimApiKey, NIM_MODELS, nimClient } from "../nim/nim-client";
 
 const BULLISH_WORDS = new Set([
   "surge", "surges", "surged", "rally", "rallies", "rallied", "jump", "jumps", "jumped",
@@ -278,19 +278,19 @@ async function scoreWithNim(symbol: string, articles: NewsItem[]): Promise<Senti
   if (process.env.NIM_ENABLED === "false" || process.env.NIM_ENABLED === "0") {
     throw new Error("nim_disabled");
   }
-  const apiKey = process.env.NIM_API_KEY?.trim() ?? "";
-  if (!apiKey || apiKey === "your_nvidia_nim_api_key_here") {
+  if (!hasAnyNimApiKey()) {
     throw new Error("no_nim_api_key");
   }
   if (articles.length === 0) {
     throw new Error("no_articles");
   }
 
-  const response = await nimClient.askModel(
-    NIM_MODELS.SENTIMENT,
+  const response = await nimClient.askRole(
+    "sentiment",
     "You are a financial news sentiment analyst. You must respond with ONLY a JSON object, no other text.",
     buildNimSentimentPrompt(symbol, articles),
     220,
+    NIM_MODELS.SENTIMENT,
   );
   if (!response) {
     throw new Error("empty_nim_response");

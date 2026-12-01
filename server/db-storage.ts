@@ -145,7 +145,14 @@ import type {
   PaperValidationReportRow,
   InsertPaperValidationReport,
 } from "@shared/schema";
-import type { IStorage, MlReadinessStats, SignalAssetCount, SignalHealth, SignalHealthWindow } from "./storage-types";
+import type {
+  IStorage,
+  MlReadinessStats,
+  ShadowEvaluationMaintenanceStats,
+  SignalAssetCount,
+  SignalHealth,
+  SignalHealthWindow,
+} from "./storage-types";
 import { torontoDateKeyFromIso, torontoDayUtcRange } from "@shared/toronto-time";
 import type { MarketRegimeSnapshot } from "./regime/market-regime";
 import type { BacktestRunKind, BacktestRunProgress } from "./backtest/types";
@@ -3252,6 +3259,62 @@ export class DbStorage implements IStorage {
       .orderBy(desc(shadowEvaluations.id))
       .limit(limit)
       .all();
+  }
+
+  async getShadowEvaluationMaintenanceStats(
+    beforeIso: string,
+    userId = 1,
+  ): Promise<ShadowEvaluationMaintenanceStats> {
+    await this.init();
+    const row = this.db
+      .select({
+        total: sql<number>`count(*)`,
+        resolved: sql<number>`sum(case when ${shadowEvaluations.outcome} is not null and ${shadowEvaluations.resolvedAt} is not null then 1 else 0 end)`,
+        tradeLinked: sql<number>`sum(case when ${shadowEvaluations.tradeId} is not null then 1 else 0 end)`,
+        orphaned: sql<number>`sum(case when ${shadowEvaluations.tradeId} is null and ${shadowEvaluations.outcome} is null and ${shadowEvaluations.resolvedAt} is null then 1 else 0 end)`,
+        staleOrphaned: sql<number>`sum(case when ${shadowEvaluations.tradeId} is null and ${shadowEvaluations.outcome} is null and ${shadowEvaluations.resolvedAt} is null and ${shadowEvaluations.entryTime} < ${beforeIso} then 1 else 0 end)`,
+        oldestStaleOrphanedAt: sql<string | null>`min(case when ${shadowEvaluations.tradeId} is null and ${shadowEvaluations.outcome} is null and ${shadowEvaluations.resolvedAt} is null and ${shadowEvaluations.entryTime} < ${beforeIso} then ${shadowEvaluations.entryTime} else null end)`,
+      })
+      .from(shadowEvaluations)
+      .where(eq(shadowEvaluations.userId, userId))
+      .get();
+    return {
+      total: Number(row?.total ?? 0),
+      resolved: Number(row?.resolved ?? 0),
+      tradeLinked: Number(row?.tradeLinked ?? 0),
+      orphaned: Number(row?.orphaned ?? 0),
+      staleOrphaned: Number(row?.staleOrphaned ?? 0),
+      oldestStaleOrphanedAt: row?.oldestStaleOrphanedAt ?? null,
+    };
+  }
+
+  async pruneStaleOrphanedShadowEvaluations(
+    beforeIso: string,
+    limit: number,
+    userId = 1,
+  ): Promise<number> {
+    await this.init();
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const ids = this.db
+      .select({ id: shadowEvaluations.id })
+      .from(shadowEvaluations)
+      .where(sql`${shadowEvaluations.userId} = ${userId}
+        and ${shadowEvaluations.tradeId} is null
+        and ${shadowEvaluations.outcome} is null
+        and ${shadowEvaluations.resolvedAt} is null
+        and ${shadowEvaluations.entryTime} < ${beforeIso}`)
+      .orderBy(asc(shadowEvaluations.id))
+      .limit(safeLimit)
+      .all()
+      .map((row) => row.id);
+    if (ids.length === 0) return 0;
+    return this.runWithBusyRetry("pruneStaleOrphanedShadowEvaluations", () => {
+      const result = this.db
+        .delete(shadowEvaluations)
+        .where(and(eq(shadowEvaluations.userId, userId), inArray(shadowEvaluations.id, ids)))
+        .run();
+      return result.changes ?? 0;
+    });
   }
 
   async createShadowEvaluation(evaluation: InsertShadowEvaluation, userId = 1): Promise<ShadowEvaluationRow> {

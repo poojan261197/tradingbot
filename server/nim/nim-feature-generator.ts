@@ -3,7 +3,7 @@ import type { MacroRegimeSnapshot } from "../data/market-intelligence-types";
 import type { MarketRegimeSnapshot } from "../regime/market-regime";
 import { fetchRecentNews, type NewsItem } from "../sentiment/news-aggregator";
 import { storage } from "../storage";
-import { NIM_MODELS, nimClient } from "./nim-client";
+import { hasAnyNimApiKey, NIM_MODELS, nimClient } from "./nim-client";
 
 export interface SignalContext {
   strategy: string;
@@ -50,19 +50,17 @@ const macroCache = new Map<string, CacheEntry<number>>();
 type FrozenNimDataset = {
   expiresAt: number;
   bySymbolDate: Map<string, NimFeatures>;
-  mean: NimFeatures;
 };
 
 const frozenFeatureCache = new Map<number, FrozenNimDataset>();
 
-// Pre-seed map populated by prefetchNimForBacktest — symbol → NimFeatures.
-// getFrozenNimFeatures checks this before falling back to the DB dataset mean
-// so every symbol in the backtest gets real NIM data, not a constant average.
-const preSeedNimMap = new Map<string, NimFeatures>();
-
 export function clearNimPreSeedCache(): void {
-  preSeedNimMap.clear();
   frozenFeatureCache.clear();
+}
+
+export function isHistoricalNimReplayEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = (env.NIM_ALLOW_HISTORICAL_FEATURE_REPLAY ?? "false").trim().toLowerCase();
+  return value === "1" || value === "true";
 }
 
 export async function prefetchNimForBacktest(
@@ -73,105 +71,18 @@ export async function prefetchNimForBacktest(
     onProgress?: (done: number, total: number, symbol: string) => void;
   } = {},
 ): Promise<{ prefetched: number; skipped: number; errors: number }> {
-  if (!isNimConfigured()) {
-    console.log("[NIM-PREFETCH] NIM not configured — skipping pre-fetch.");
-    return { prefetched: 0, skipped: symbols.length, errors: 0 };
-  }
-
-  // Each symbol needs 2 NIM calls (sentiment + signal quality; macro is shared/cached).
-  // We budget at rpmCap requests per minute with a small jitter buffer.
-  const rpmCap = Math.max(1, Math.min(opts.requestsPerMinute ?? 15, 20));
-  const delayPerRequestMs = Math.ceil((60_000 / rpmCap) * 1.1); // 10% safety margin
-  const unique = Array.from(new Set(symbols.map((s) => s.trim().toUpperCase()).filter(Boolean)));
-
-  console.log(
-    `[NIM-PREFETCH] Starting pre-fetch for ${unique.length} symbols ` +
-    `(${rpmCap} req/min, ~${Math.ceil(unique.length * 2 * delayPerRequestMs / 60_000)} min estimated).`,
+  const unique = Array.from(new Set(symbols.map((symbol) => symbol.trim().toUpperCase()).filter(Boolean)));
+  console.warn(
+    "[NIM-PREFETCH] Disabled: current NIM/news observations cannot be reused for historical dates without look-ahead leakage. " +
+    "Backfill point-in-time features with source and available-at provenance before enabling historical replay.",
   );
-
-  // Build a neutral-ish signal context for macro stance (shared for all symbols in this run).
-  // Signal quality is per-symbol; sentiment is per-symbol.
-  const sharedContext: SignalContext = {
-    strategy: "momentum",
-    rsi: 50,
-    macd: 0,
-    volumeRatio: 1,
-    dayChange: 0,
-    regime: "trending",
-    asOfDate: new Date().toISOString(),
-    fedStance: "historical backtest context",
-    historicalMode: false,
-  };
-
-  let prefetched = 0;
-  let skipped = 0;
-  let errors = 0;
-
-  for (let i = 0; i < unique.length; i++) {
-    const symbol = unique[i]!;
-
-    // Skip symbols already in the pre-seed map (e.g. from a previous partial run)
-    if (preSeedNimMap.has(symbol)) {
-      skipped++;
-      opts.onProgress?.(i + 1, unique.length, symbol);
-      continue;
-    }
-
-    try {
-      // Fetch sentiment and signal quality in parallel (2 requests), macro is cached after first call
-      const [sentiment, quality, macro] = await Promise.all([
-        getNimSentimentScore(symbol).catch(() => null),
-        getNimSignalQuality(symbol, { ...sharedContext, strategy: "momentum" }).catch(() => null),
-        getNimMacroStance(sharedContext).catch(() => null),
-      ]);
-
-      const features: NimFeatures = {
-        nim_sentiment_score: sentiment ?? DEFAULT_NIM_FEATURES.nim_sentiment_score,
-        nim_macro_stance: macro ?? DEFAULT_NIM_FEATURES.nim_macro_stance,
-        nim_signal_quality: quality ?? DEFAULT_NIM_FEATURES.nim_signal_quality,
-        nim_available: sentiment != null || macro != null || quality != null,
-      };
-
-      preSeedNimMap.set(symbol, features);
-      // Also invalidate the frozen dataset cache so the replayer picks up fresh data
-      frozenFeatureCache.delete(opts.userId ?? 1);
-
-      if (features.nim_available) {
-        prefetched++;
-        console.log(
-          `[NIM-PREFETCH] ${symbol} (${i + 1}/${unique.length}): ` +
-          `sentiment=${features.nim_sentiment_score.toFixed(2)} ` +
-          `macro=${features.nim_macro_stance.toFixed(2)} ` +
-          `quality=${features.nim_signal_quality.toFixed(2)}`,
-        );
-      } else {
-        skipped++;
-        console.warn(`[NIM-PREFETCH] ${symbol} (${i + 1}/${unique.length}): all three calls returned null — skipped.`);
-      }
-    } catch (err) {
-      errors++;
-      console.warn(`[NIM-PREFETCH] ${symbol}: unexpected error — ${err instanceof Error ? err.message : String(err)}`);
-    }
-
-    opts.onProgress?.(i + 1, unique.length, symbol);
-
-    // Rate-limit delay between symbols (skip delay after last symbol)
-    if (i < unique.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, delayPerRequestMs));
-    }
-  }
-
-  console.log(
-    `[NIM-PREFETCH] Complete: ${prefetched} prefetched, ${skipped} skipped, ${errors} errors. ` +
-    `Pre-seed map now has ${preSeedNimMap.size} symbols.`,
-  );
-  return { prefetched, skipped, errors };
+  unique.forEach((symbol, index) => opts.onProgress?.(index + 1, unique.length, symbol));
+  return { prefetched: 0, skipped: unique.length, errors: 0 };
 }
 
 function isNimConfigured(): boolean {
   const enabled = (process.env.NIM_ENABLED ?? "true").trim().toLowerCase();
-  const apiKey = process.env.NIM_API_KEY?.trim() ?? "";
-  return enabled !== "0" && enabled !== "false" && apiKey.length > 0 && apiKey !== "your_nvidia_nim_api_key_here";
+  return enabled !== "0" && enabled !== "false" && hasAnyNimApiKey();
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -368,7 +279,6 @@ async function getFrozenNimDataset(userId: number): Promise<FrozenNimDataset> {
   const dataset: FrozenNimDataset = {
     expiresAt: Date.now() + FROZEN_FEATURE_TTL_MS,
     bySymbolDate,
-    mean: averageNimFeatures(sourceRows),
   };
   frozenFeatureCache.set(userId, dataset);
   return dataset;
@@ -385,12 +295,9 @@ async function getFrozenNimFeatures(symbol: string, replayDate: string, userId: 
   const exact = dataset.bySymbolDate.get(`${normalized}|${day}`);
   if (exact) return { ...exact, nim_available: true };
 
-  // 2. Pre-seed map from prefetchNimForBacktest (second best — real live data for this symbol)
-  const preSeed = preSeedNimMap.get(normalized);
-  if (preSeed) return { ...preSeed };
-
-  // 3. Dataset mean fallback (worst — constant for all symbols without real data)
-  return { ...dataset.mean, nim_available: dataset.mean.nim_available };
+  // Never substitute a cross-date mean or a current/live NIM observation for a
+  // historical timestamp. Missing point-in-time evidence must remain unavailable.
+  return { ...DEFAULT_NIM_FEATURES };
 }
 
 export async function getNimSentimentScore(symbol: string): Promise<number | null> {
@@ -402,11 +309,12 @@ export async function getNimSentimentScore(symbol: string): Promise<number | nul
 
   try {
     const articles = (await fetchRecentNews(normalized, 7)).slice(0, 5);
-    const response = await nimClient.askModel(
-      NIM_MODELS.SENTIMENT,
+    const response = await nimClient.askRole(
+      "sentiment",
       "You are a financial news sentiment analyst. You must respond with ONLY a JSON object, no other text.",
       buildHeadlinesPrompt(normalized, articles),
       220,
+      NIM_MODELS.SENTIMENT,
     );
     const parsed = extractJsonObject(response);
     if (!parsed) return null;
@@ -434,8 +342,8 @@ export async function getNimMacroStance(context: SignalContext): Promise<number 
   }
 
   try {
-    const response = await nimClient.askModel(
-      NIM_MODELS.REASONING,
+    const response = await nimClient.askRole(
+      "reasoning",
       "You are a macro market analyst. Respond with ONLY JSON.",
       `Given these current macro indicators:
 ${snapshot}
@@ -446,6 +354,7 @@ Rate the current macro environment for equity long positions.
   "confidence": <0.0 to 1.0>
 }`,
       180,
+      NIM_MODELS.REASONING,
     );
     const parsed = extractJsonObject(response);
     if (!parsed) {
@@ -507,8 +416,8 @@ export async function getNimSignalQuality(symbol: string, context: SignalContext
       : context.regime?.summary ?? context.regime?.regime ?? "unknown";
 
   try {
-    const response = await nimClient.askModel(
-      NIM_MODELS.GENERAL,
+    const response = await nimClient.askRole(
+      "general",
       "You are a quantitative trading signal quality assessor. Respond with ONLY JSON.",
       `Assess the quality of this trading signal setup:
 Symbol: ${symbol}
@@ -527,6 +436,7 @@ Market regime: ${regime}
 
 Use 0.5 for an average or mixed setup. Reserve scores below 0.2 only for clearly invalid, contradictory, or dangerous setups.}`,
       220,
+      NIM_MODELS.GENERAL,
     );
     console.info(`[NIM] Signal quality raw response for ${symbol}: ${(response ?? "").slice(0, 500)}`);
     const parsed = extractJsonObject(response);
@@ -550,6 +460,7 @@ export async function generateNimFeatures(
   signalContext: SignalContext,
 ): Promise<NimFeatures> {
   if (signalContext.replayDate) {
+    if (!isHistoricalNimReplayEnabled()) return { ...DEFAULT_NIM_FEATURES };
     return getFrozenNimFeatures(symbol, signalContext.replayDate, signalContext.userId ?? 1);
   }
 

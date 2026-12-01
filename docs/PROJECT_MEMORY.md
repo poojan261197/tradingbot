@@ -1,0 +1,185 @@
+# Trading Bot Project Memory
+
+Purpose: a compact, durable handoff for future maintainers and coding agents. Read this file before re-auditing the repository. It records verified state, safety constraints, and commands; it is not a profitability claim.
+
+## Scope and locations
+
+- Primary PC repository: `C:\Users\pooja\OneDrive\Desktop\trading-bot`.
+- GitHub repository: `poojan261197/tradingbot`.
+- Laptop active repository: `C:\tradebot\trading-bot` on `LAPTOP-KDHER7C1`.
+- Laptop code quarantine snapshot: `C:\Users\pooja\Documents\Codex\2026-11-30\https-github-com-poojan261197-tradingbot-https\work\laptop-code-snapshot`.
+- Treat all counts, dates, results, and runtime status below as volatile unless marked otherwise. Volatile facts are current as of **2026-11-30 (America/Toronto)**.
+
+## Non-negotiable safety invariants
+
+- Never imply that a strategy is guaranteed to be profitable.
+- Keep real-money/live execution disabled unless the user explicitly authorizes it.
+- During development, start the UI with `TRADEBOT_SKIP_ENGINE_BOOT=1`.
+- Strategy promotion must fail closed. No paper activation without passed data-quality, walk-forward, tournament, cost, and paper-validation evidence.
+- NVIDIA/LLM agents have `executionAuthority: none`; they may explain, challenge, and propose tests but may not place orders or override deterministic gates.
+- Completed-close signals must execute no earlier than the next tradable open/bar. Do not reintroduce same-close look-ahead.
+- Gap-through stops fill at the observed open, not at an unreachable stop price. When daily OHLC cannot resolve same-bar stop/target ordering, use the conservative stop-first assumption.
+- Compare risk-adjusted performance using the same calendar frequency and portfolio NAV basis. Do not compare per-trade Sharpe with daily benchmark Sharpe.
+- Research data must be point-in-time: `availableAt <= decision time`. Ingestion time is the safe fallback when publication time is unknown.
+- Never commit `.env`, API keys, broker credentials, databases, logs, or laptop secrets.
+
+## Architecture map
+
+- `server/index.ts`: application startup, schedulers, engine boot policy.
+- `server/routes.ts`: Express API surface; large integration boundary.
+- `server/engine-manager.ts` and `server/engine-worker.ts`: per-user engine lifecycle and worker coordination.
+- `server/trading-engine.ts`: stateful runtime orchestration. Pure indicators, strategy-signal construction, and ML signal telemetry were extracted to `server/trading-engine/` while public exports stayed stable.
+- `server/alpaca-client.ts`: broker/paper-market integration and API rate limiting.
+- `server/storage-types.ts`, `server/storage.ts`, `server/db-storage.ts`: storage interface plus memory/SQLite implementations.
+- `shared/schema.ts`: database and shared application types.
+- `server/backtest/`: deterministic simulators, signal replay, walk-forward adapters, and result types.
+- `server/research/`: data quality, sweeps, tournament gates, paper activation/validation, execution costs, readiness, public context, and reporting.
+- `server/ml/`: feature engineering, prediction, labeling, shadow evaluation, model training, Kronos, and signal-learning code.
+- `server/nim/`: NVIDIA client, feature generation, and multi-agent research council.
+- `server/strategies/`: runtime/paper strategy implementations.
+- `client/`: React dashboard and research/backtest UI.
+- `kronos-sidecar/`: separate Kronos Python service; do not conflate it with the quarantined laptop Kronos work.
+
+## Storage and data facts (volatile, 2026-11-30)
+
+### Current PC
+
+- SQLite database: `data/trading-agent.db`.
+- Shadow evaluations: approximately 2,954,023 total.
+- Approximately 2.95 million are old, unresolved, and unlinked; 1,244 are trade-linked and 1,232 are resolved.
+- Shadow prevention repair samples identical unresolved decision signatures hourly instead of inserting every engine tick.
+- Shadow maintenance is dry-run-first, protects linked/resolved rows, requires exact confirmation for apply, and deletes at most 500 rows per batch.
+- The runaway signal-shadow scheduler is disabled in local `.env`; do not re-enable it until backlog and API-budget behavior are reviewed.
+- Research daily coverage includes roughly 2,951 adjusted Yahoo rows each for SPY, QQQ, and IWM (2015-03-09 through 2026-11-30), and roughly 1,440 each for XLF and XLK (2021-03-08 through 2026-11-27).
+- SPY 30-minute research coverage was backfilled for the ORB investigation; daily and 5-minute datasets also exist, but verify coverage before every experiment.
+- Historical-bar cache records may lack source/adjustment metadata. `available_at` on daily rows has sometimes represented the market open rather than true publication time; enforce bar date strictly before the decision open.
+
+### Laptop, read-only audit
+
+- Active database: `C:\tradebot\trading-bot\data\trading-agent.db`, about 5.12 GB plus WAL.
+- Approximately 1,273,643 cached bars across 56 symbols; daily data reached 2026-11-30 while 5-minute coverage stopped around 2026-05-20.
+- Approximately 2,408 closed trades, historical net result about **-$21,823.86**, approximate PF 0.366.
+- Approximately 5.15 million shadow-evaluation rows, overwhelmingly unresolved/unlinked.
+- Laptop Git HEAD `783394c` is an ancestor of the PC branch; the PC was 14 commits ahead at audit time.
+- Thirty-two modified/untracked source/config/test files were captured read-only in the quarantine snapshot. Do not copy them wholesale.
+- Potentially salvageable laptop-only ideas: persistent Kronos forecasts, Kronos research CLI, signal-opportunity reports, controlled restart, and latest-signal query optimization. Port feature-by-feature against current abstractions.
+
+## Corrected strategy evidence (volatile, 2026-11-30)
+
+Promotion status: **no strategy has qualified for paper activation**.
+
+- Historical IBS report #96 (PF about 1.62) was invalid for promotion because it used completed OHLC and same-close fills.
+- Corrected IBS 0.10, SPY/QQQ/IWM, 10 bps plus $1: 476 trades, PF 1.4332, net PnL 8,560.82, max drawdown about 2.20%.
+- Corrected IBS walk-forward: 359 OOS trades, PF 1.527, 6/8 positive folds.
+- IBS still failed: actual PF 1.4332 did not beat matched-random p95 1.5314, and calendar NAV Sharpe 0.5284 did not beat SPY.
+- Opening-range breakout on SPY: 102 trades, PF 0.1699, net PnL about -10,120.72; rejected.
+- Trend pullback, 30 sessions: 793 OOS trades, PF 1.3929, stress PF 1.2917, 7/8 positive folds, Sharpe 0.8492.
+- The same trend variant failed its weekly matched-random control: random p95 PF 1.4414 and p95 Sharpe 0.9096.
+- Trend 10 sessions: PF 1.1418; stress PF 0.9895.
+- Trend 10 sessions with corrected IBS exit: PF 1.0241; stress PF 0.7948.
+- Relative-strength rotation, SPY 50-session filter: PF 1.1865; stress PF 1.041.
+- Relative-strength rotation, SPY 20-session filter: PF 1.2623; stress PF 1.094. Both missed the PF > 1.3 gate and used a survivor basket.
+- Rayner SPY-only: 31 trades, PF 3.0257, but too few trades per fold.
+- Rayner three-ETF variants: 84-102 trades, PF 1.9900-2.3360, but only 6-8 trades per fold; failed the 30-trades-per-fold requirement.
+- Weekly SPY/QQQ/IWM weakest-ETF reversal: 417 held-out trades, PF 1.1433 and Sharpe 0.420 at 10 bps/side versus SPY Sharpe 0.8143; stress PF 0.9261; rejected despite beating its matched permutation null.
+- SPY first-half-hour-to-last-half-hour momentum: 292 complete-session trades; PF 0.1144 and return -43.36% at 10 bps/side, zero positive annual folds, and missing whole months; rejected and not implemented.
+- QQE/SSL was decisively unprofitable in earlier research; do not revive it without a new falsifiable hypothesis.
+- Stored legacy strategy families (momentum, mean reversal, sentiment, options) were net negative in laptop and/or PC audits.
+
+All strategy work must include realistic costs, stress costs, non-overlapping walk-forward folds, a matched-random or appropriate null control, portfolio constraints, and a point-in-time universe. Current-index survivor baskets cannot support promotion claims.
+
+## NVIDIA NIM and council
+
+- NIM uses the OpenAI-compatible NVIDIA endpoint configured in `server/nim/nim-client.ts`.
+- Keys are loaded from role-specific pools, `NIM_API_KEYS`, and legacy `NIM_API_KEY`, with de-duplication.
+- Two shared keys were configured locally as of 2026-11-30. Never copy their values into code, logs, docs, commits, or chat summaries.
+- The client uses round-robin selection, per-key requests-per-minute windows, queue timeout, cooldown after HTTP 429/503, and failover.
+- Role models are configurable for sentiment, reasoning, general, and code work.
+- Historical NIM feature replay stays disabled unless every input has point-in-time provenance.
+- The deep council uses technical, context, risk, bull, bear, and manager roles. It returns structured JSON and cannot activate or execute strategies.
+- A live council run on the strongest trend candidate returned `reject` with 0.95 confidence because data quality and random-control/tournament gates failed.
+- Run council reviews asynchronously on new evidence snapshots or material drift, never per tick or in the order path. A council timeout must not affect execution or protective exits.
+
+## Prospective Rayner observer
+
+- `server/research/rayner-forward-observer.ts` runs the frozen `rayner_etf3_daily_rsi10_v1` SPY/QQQ/IWM variant with a SHA-256 configuration hash.
+- This is observation-only: `brokerOrderAllowed: false`, no order-client dependency, no paper activation, and no live-money authority.
+- Replay and observer share pure Rayner entry/exit rules. Completed-close signals remain pending until a later session open exists.
+- Observations are idempotently stored in `research_events` under `strategy_forward_observation`; restarts update the same user/provider/symbol/session row instead of duplicating it.
+- Local scheduler is enabled once daily as of 2026-11-30. The first cycle recorded one `no_signal` observation each for SPY, QQQ, and IWM with no errors.
+- This forward evidence cannot repair a failed historical tournament. Broker paper orders remain blocked until the same immutable configuration passes data, walk-forward, cost, null-control, and tournament gates.
+
+## Public context adapters
+
+- Sources: SEC submissions/company facts, ALFRED/FRED vintages, GDELT news, BLS calendar, BEA schedule, and CFTC positioning.
+- Scheduler implementation: `server/research/public-context-scheduler.ts`; local interval was one day with a 14-day lookback.
+- Provider failures are isolated per SEC symbol, ALFRED series, and GDELT window. Successful rows survive partial failures.
+- Retries are bounded, honor `Retry-After`, and sanitize error messages.
+- CFTC report dates are not treated as publication times; until joined to an official release calendar, `availableAt` is observed ingestion time.
+- One verification run built/upserted 575 rows: BLS 3, BEA 5, CFTC 567. A reliability rerun recovered SEC 16 and ALFRED 28 rows. GDELT remained externally rate-limited.
+
+## Graphify
+
+- Persistent graph lives in `graphify-out/` and is intentionally untracked unless the team chooses otherwise.
+- As of 2026-11-30: approximately 4,956 nodes, 12,050 edges, 209 communities.
+- High-coupling nodes included `MemStorage`, `cn()`, `IStorage`, `DbStorage`, `registerRoutes()`, and `startTradingEngine()`.
+- Query before rereading the whole repo:
+  - `graphify query "<question>" --budget 3000`
+  - `graphify path "<node A>" "<node B>"`
+  - `graphify explain "<node>"`
+- After code changes: `graphify . --update --code-only`, then `graphify cluster-only .`, then `graphify export html`.
+- The Graphify SQL extra (`tree-sitter-sql`) was installed in Graphify's `uv` interpreter on 2026-11-30. Rebuild the graph after material code changes so migration AST nodes are included.
+- The supplemental local `references/update.md` may be ACL-blocked; the supported CLI update path above is the established fallback.
+
+## Safe local commands
+
+Run from `C:\Users\pooja\OneDrive\Desktop\trading-bot`.
+
+```powershell
+npm.cmd test
+npm.cmd run build
+git diff --check
+```
+
+Start the dashboard without starting trading engines:
+
+```powershell
+$env:NODE_ENV='development'
+$env:PORT='5001'
+$env:HOST='127.0.0.1'
+$env:TRADEBOT_SKIP_ENGINE_BOOT='1'
+$env:VITE_DEFAULT_ROUTE='/backtest'
+npm.cmd run dev
+```
+
+- Dashboard/backtest URL: `http://127.0.0.1:5001/backtest`.
+- Expected startup logs: signal-shadow scheduler disabled, public-context scheduler armed, engine boot skipped.
+- An unauthenticated shell request to protected `/api/*` routes returns HTTP 401 even when the signed-in browser works.
+- Before any schema push, make a fresh database backup and expect existing-index idempotence issues until `db:push` is repaired.
+
+## Known blockers and debt
+
+- `server/trading-engine.ts` is a very large orchestration module and should be decomposed without changing its stable public exports.
+- `server/routes.ts`, storage abstractions, and the dashboard are also high-coupling areas.
+- The local shadow backlog needs archival/controlled cleanup; prevention is implemented, but bulk deletion has not been performed.
+- Point-in-time index membership and delisting returns are missing for broad stock-selection research.
+- Daily cache provenance and adjustment metadata are incomplete.
+- Broker execution-cost and order-telemetry samples remain insufficient for live-readiness claims.
+- The laptop WIP conflicts with current schema, storage, routes, engine, and runtime files.
+- `db:push` is not fully idempotent when indexes already exist.
+- External sources may rate-limit, especially GDELT and large Alpaca backfills.
+- Kronos service health and usefulness require separate verification; no Kronos output should bypass deterministic gates.
+
+## Current priorities
+
+1. Accumulate prospective Rayner observer evidence without enabling broker orders.
+2. Continue decomposing `trading-engine.ts` one stateful responsibility at a time, with parity tests.
+3. Acquire or construct point-in-time universe membership and delisting data before broad stock rotation tests.
+4. Persist council reviews by evidence hash before scheduling asynchronous drift reviews.
+5. Accumulate broker execution telemetry and only activate a candidate after every deterministic gate passes.
+6. Archive or safely prune stale shadow rows after a verified database backup.
+7. Reconcile laptop features selectively; never overwrite the current PC tree with the laptop snapshot.
+
+## Maintenance rule
+
+Update this file only when a material architecture, safety rule, dataset, experiment result, or operational command changes. Keep volatile facts dated, replace stale facts instead of appending long histories, and never add credentials.

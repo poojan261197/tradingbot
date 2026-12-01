@@ -26,6 +26,13 @@ function trade(strategy: "momentum" | "mean_reversion", netPnL: number, index: n
   };
 }
 
+function navCurve(dailyChange: number) {
+  return Array.from({ length: 32 }, (_, index) => ({
+    timestamp: new Date(Date.UTC(2026, 0, index + 1)).toISOString(),
+    equity: 25_000 + index * dailyChange + (index % 2 === 0 ? -5 : 5),
+  }));
+}
+
 function result(): BacktestResult {
   const momentumTrades = Array.from({ length: 40 }, (_, index) => trade("momentum", index % 4 === 0 ? -20 : 30, index));
   const mrTrades = Array.from({ length: 8 }, (_, index) => trade("mean_reversion", index % 2 === 0 ? -25 : 10, index + 50));
@@ -73,6 +80,10 @@ function result(): BacktestResult {
       },
     },
     equityCurve: [],
+    strategyEquityCurves: {
+      momentum: navCurve(20),
+      mean_reversion: navCurve(-10),
+    },
     notes: [],
   };
 }
@@ -140,6 +151,21 @@ describe("strategy tournament", () => {
     expect(meanReversion.failureReasons.join(" ")).toContain("sample size");
   });
 
+  it("fails closed when comparable per-strategy daily NAV is absent", () => {
+    const backtest = result();
+    delete backtest.strategyEquityCurves;
+    const report = buildStrategyTournamentReport({
+      backtestResult: backtest,
+      walkForwardReport: walkForward(backtest),
+      gates: { minTrades: 30, minPositiveFolds: 2, minPositiveFoldRatio: 0.6 },
+    });
+    const momentum = report.entries.find((entry) => entry.strategy === "momentum")!;
+    expect(momentum.promotionStatus).toBe("rejected");
+    expect(momentum.riskAdjustedMetricStatus).toBe("unavailable");
+    expect(momentum.sharpeLikeScore).toBe(0);
+    expect(momentum.failureReasons.join(" ")).toContain("marked-to-market NAV is missing");
+  });
+
   it("enforces quarantine and paper-vs-backtest drift failures", () => {
     expect(
       evaluatePromotion({
@@ -160,6 +186,17 @@ describe("strategy tournament", () => {
         paperVsBacktestDriftPct: 0.7,
       }).decision,
     ).toContain("paper-vs-backtest drift");
+  });
+
+  it("rejects promotion when no walk-forward folds were supplied", () => {
+    const decision = evaluatePromotion({
+      summary: { tradeCount: 100, winRate: 0.6, totalNetPnL: 1_000, expectancy: 10, profitFactor: 2 },
+      maxDrawdownPct: 0.03,
+      positiveFolds: 0,
+      totalFolds: 0,
+    });
+    expect(decision.status).toBe("rejected");
+    expect(decision.failureReasons.join(" ")).toContain("walk-forward evidence is missing");
   });
 
   it("reports and gates strategy performance by macro regime", () => {

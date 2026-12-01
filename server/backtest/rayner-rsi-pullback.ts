@@ -10,12 +10,12 @@ import type {
   WalkForwardReport,
 } from "./types";
 
-type IndicatorBar = HistoricalBar & {
+export type RaynerIndicatorBar = HistoricalBar & {
   sma200: number | null;
   rsi: number | null;
 };
 
-type RaynerConfig = {
+export type RaynerConfig = {
   entryRsi: number;
   exitRsi: number;
   maxHoldDays: number;
@@ -81,7 +81,7 @@ function rsiSeries(values: number[], period: number): Array<number | null> {
   return result;
 }
 
-export function buildRaynerIndicatorBars(bars: HistoricalBar[]): IndicatorBar[] {
+export function buildRaynerIndicatorBars(bars: HistoricalBar[]): RaynerIndicatorBar[] {
   const closes = bars.map((bar) => bar.c);
   const rsi10 = rsiSeries(closes, 10);
   return bars.map((bar, index) => ({
@@ -89,6 +89,20 @@ export function buildRaynerIndicatorBars(bars: HistoricalBar[]): IndicatorBar[] 
     sma200: simpleMovingAverage(closes, index, 200),
     rsi: rsi10[index] ?? null,
   }));
+}
+
+export function isRaynerEntrySignal(bar: RaynerIndicatorBar, entryRsi: number): boolean {
+  return bar.sma200 != null && bar.rsi != null && bar.c > bar.sma200 && bar.rsi < entryRsi;
+}
+
+export function raynerExitSignal(
+  bar: RaynerIndicatorBar,
+  heldTradingDays: number,
+  config: Pick<RaynerConfig, "exitRsi" | "maxHoldDays">,
+): "rsi_exit" | "max_hold" | null {
+  if (bar.rsi != null && bar.rsi > config.exitRsi) return "rsi_exit";
+  if (heldTradingDays >= config.maxHoldDays) return "max_hold";
+  return null;
 }
 
 function normalizeRaynerConfig(config: BacktestConfig): RaynerConfig {
@@ -117,7 +131,7 @@ function applyExitSlippage(price: number, slippagePct: number): number {
 
 export function runRaynerTradesForBars(params: {
   symbol: string;
-  bars: IndicatorBar[];
+  bars: RaynerIndicatorBar[];
   startDate: string;
   endDate: string;
   config: RaynerConfig;
@@ -131,10 +145,7 @@ export function runRaynerTradesForBars(params: {
     const isEntry =
       signalDay >= params.startDate &&
       signalDay <= params.endDate &&
-      signalBar.sma200 != null &&
-      signalBar.rsi != null &&
-      signalBar.c > signalBar.sma200 &&
-      signalBar.rsi < params.config.entryRsi;
+      isRaynerEntrySignal(signalBar, params.config.entryRsi);
 
     if (!isEntry) {
       index += 1;
@@ -151,12 +162,13 @@ export function runRaynerTradesForBars(params: {
       const evaluationIndex = entryIndex + offset;
       const evaluationBar = params.bars[evaluationIndex]!;
       const nextIndex = Math.min(evaluationIndex + 1, params.bars.length - 1);
-      if (evaluationBar.rsi != null && evaluationBar.rsi > params.config.exitRsi) {
+      const scheduledExit = raynerExitSignal(evaluationBar, offset + 1, params.config);
+      if (scheduledExit === "rsi_exit") {
         exitIndex = nextIndex;
         exitReason = "take_profit";
         break;
       }
-      if (offset === params.config.maxHoldDays - 1) {
+      if (scheduledExit === "max_hold") {
         exitIndex = nextIndex;
         exitReason = "end_of_range";
         break;

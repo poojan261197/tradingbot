@@ -143,7 +143,9 @@ function parseJson<T>(raw: string | null | undefined, fallback: T): T {
 }
 
 function readNumberEnv(name: string, fallback: number): number {
-  const parsed = Number(process.env[name] ?? "");
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number(raw);
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
@@ -269,7 +271,7 @@ async function evaluateCandidate(params: {
   } else if (validation.status === "failed" || validation.status === "quarantined") {
     blockers.push(`paper validation status is ${validation.status}`);
   } else if (validation.status !== "passed") {
-    warnings.push(`paper validation status is ${validation.status}`);
+    blockers.push(`paper validation status is ${validation.status}; an explicit passed result is required`);
   }
 
   const paperTrades = validation?.paperTradeCount ?? drift?.paper.tradeCount ?? 0;

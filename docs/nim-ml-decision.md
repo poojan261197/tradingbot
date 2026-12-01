@@ -35,6 +35,27 @@ NIM should only return to the decision path if all of the following are true:
 4. The improvement survives walk-forward validation.
 5. The features are interpretable enough to explain why they should generalize.
 
+## Point-In-Time Backtest Rule
+
+Historical NIM replay is disabled by default. A current headline, current model
+assessment, or cross-date dataset mean must never be substituted for a historical
+decision timestamp. That creates look-ahead leakage and invalidates backtest and
+walk-forward evidence.
+
+`NIM_ALLOW_HISTORICAL_FEATURE_REPLAY` must remain `false` until NIM feature rows
+carry verifiable source timestamps and `available_at` provenance and are backfilled
+as-of each historical decision time. `BACKTEST_AUTO_PREFETCH_NIM` also defaults to
+`false`; its legacy current-data prefetch path now fails closed.
+
+The configured defaults use NVIDIA endpoints that were available when this file was
+updated. Model roles are environment-configurable because free endpoints can be
+deprecated independently of the bot:
+
+- `NIM_SENTIMENT_MODEL`
+- `NIM_REASONING_MODEL`
+- `NIM_GENERAL_MODEL`
+- `NIM_CODE_MODEL`
+
 ## Feature Engineering Direction
 
 Before testing NIM again, improve local feature quality. Better candidates include:

@@ -223,6 +223,16 @@ export interface BacktestResult {
     equity: number;
     drawdownPct: number;
   }>;
+  /**
+   * Optional per-strategy daily marked-to-market NAV. Every curve must include
+   * idle cash and open-position marks on the same session calendar used by the
+   * declared benchmark. Tournament promotion fails closed when this evidence
+   * is absent; realized trade returns are not a comparable Sharpe input.
+   */
+  strategyEquityCurves?: Record<string, Array<{
+    timestamp: string;
+    equity: number;
+  }>>;
   notes: string[];
 }
 
