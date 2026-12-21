@@ -347,6 +347,17 @@ export async function getMarketClock(userId?: number): Promise<MarketClock> {
   );
 }
 
+export interface EquityCalendarDay {
+  date: string;
+  open: string;
+  close: string;
+}
+
+export async function getEquityCalendar(start: string, end: string, userId: number): Promise<EquityCalendarDay[]> {
+  const params = new URLSearchParams({ start, end });
+  return alpacaFetch(`${BASE_URL}/calendar?${params.toString()}`, {}, userId);
+}
+
 // ============================================================
 // POSITIONS
 // ============================================================

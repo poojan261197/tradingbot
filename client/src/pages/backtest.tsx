@@ -12,6 +12,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { apiRequest } from "@/lib/queryClient";
 import { toast } from "@/hooks/use-toast";
 import { NimCouncilReviewPanel } from "@/components/nim-council-review-panel";
+import { PaperSandboxPanel } from "@/components/paper-sandbox-panel";
 import { ResponsiveContainer, LineChart, Line, CartesianGrid, XAxis, YAxis, Tooltip, BarChart, Bar } from "recharts";
 
 type StrategyKey = "momentum" | "mean_reversion" | "mean_reversion_long" | "sentiment" | "options" | "rayner_rsi_pullback";
@@ -1687,6 +1688,7 @@ export default function BacktestPage() {
               </div>
             </div>
 
+            <PaperSandboxPanel />
             <NimCouncilReviewPanel
               tournaments={tournamentHistoryQuery.data ?? []}
               isLoadingEvidence={tournamentHistoryQuery.isLoading}
