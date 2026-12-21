@@ -67,6 +67,9 @@ describe("runStrategyResearchCouncil", () => {
     expect(result.decision).toBe("reject");
     expect(result.confidence).toBe(0);
     expect(result.findings.every((finding) => finding.verdict === "insufficient")).toBe(true);
+    expect(result.managerStatus).toBe("unavailable");
+    expect(result.decisionSource).toBe("fail_closed_manager_unavailable");
+    expect(result.unavailableRoles).toContain("manager");
     expect(result.executionAuthority).toBe("none");
   });
 });

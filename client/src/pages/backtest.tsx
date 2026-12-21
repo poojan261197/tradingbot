@@ -11,6 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { apiRequest } from "@/lib/queryClient";
 import { toast } from "@/hooks/use-toast";
+import { NimCouncilReviewPanel } from "@/components/nim-council-review-panel";
 import { ResponsiveContainer, LineChart, Line, CartesianGrid, XAxis, YAxis, Tooltip, BarChart, Bar } from "recharts";
 
 type StrategyKey = "momentum" | "mean_reversion" | "mean_reversion_long" | "sentiment" | "options" | "rayner_rsi_pullback";
@@ -1685,6 +1686,12 @@ export default function BacktestPage() {
                 </Button>
               </div>
             </div>
+
+            <NimCouncilReviewPanel
+              tournaments={tournamentHistoryQuery.data ?? []}
+              isLoadingEvidence={tournamentHistoryQuery.isLoading}
+              evidenceError={tournamentHistoryQuery.isError ? (tournamentHistoryQuery.error as Error).message : null}
+            />
 
             <div className="grid gap-3 rounded-md border border-border/60 px-3 py-3 md:grid-cols-[repeat(5,minmax(0,1fr))_auto]">
               <MiniStat label="Cost Model" value={executionCostModel?.model ?? "--"} />

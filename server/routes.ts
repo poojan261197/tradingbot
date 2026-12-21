@@ -219,6 +219,14 @@ import {
   runStrategyResearchCouncil,
   strategyResearchCouncilInputSchema,
 } from "./nim/strategy-research-council";
+import {
+  CouncilReviewError,
+  getLatestStrategyCouncilReview,
+  getStrategyCouncilProviderStatus,
+  listStrategyCouncilReviews,
+  runOrGetStrategyCouncilReview,
+  strategyCouncilReviewRequestSchema,
+} from "./nim/strategy-research-council-review";
 
 const loginBodySchema = z.object({
   username: z.string().trim().min(1),
@@ -2567,6 +2575,64 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         message: err instanceof Error ? err.message : String(err),
       });
     }
+  });
+
+  app.post("/api/research/nim-council/reviews", async (req, res) => {
+    const parsed = strategyCouncilReviewRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid research council review input",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const userId = getRequestUserId(req);
+      const response = await runOrGetStrategyCouncilReview(parsed.data, userId, storage);
+      return res.json(response);
+    } catch (err) {
+      const status = err instanceof CouncilReviewError ? err.statusCode : 500;
+      console.error("[research/nim-council/reviews]", err);
+      return res.status(status).json({
+        error: "NIM research council review failed",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get("/api/research/nim-council/reviews", async (req, res) => {
+    const userId = getRequestUserId(req);
+    const strategyName = typeof req.query.strategyName === "string" && req.query.strategyName.trim()
+      ? req.query.strategyName.trim()
+      : undefined;
+    const parsedLimit = typeof req.query.limit === "string" ? Number.parseInt(req.query.limit, 10) : undefined;
+    const reviews = await listStrategyCouncilReviews(userId, storage, {
+      strategyName,
+      limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+    });
+    return res.json({ reviews });
+  });
+
+  app.get("/api/research/nim-council/reviews/latest", async (req, res) => {
+    const userId = getRequestUserId(req);
+    const strategyName = typeof req.query.strategyName === "string" && req.query.strategyName.trim()
+      ? req.query.strategyName.trim()
+      : undefined;
+    const review = await getLatestStrategyCouncilReview(userId, storage, strategyName);
+    if (!review) return res.status(404).json({ error: "No persisted council review found" });
+    return res.json({ review });
+  });
+
+  app.get("/api/research/nim-council/status", async (req, res) => {
+    const userId = getRequestUserId(req);
+    const strategyName = typeof req.query.strategyName === "string" && req.query.strategyName.trim()
+      ? req.query.strategyName.trim()
+      : undefined;
+    const latestReview = await getLatestStrategyCouncilReview(userId, storage, strategyName);
+    return res.json({
+      ...getStrategyCouncilProviderStatus(),
+      latestReview,
+    });
   });
 
   app.get("/api/admin/tuning-config", async (req, res) => {

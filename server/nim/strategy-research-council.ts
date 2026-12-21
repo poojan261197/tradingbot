@@ -71,10 +71,13 @@ export interface StrategyResearchCouncilResult {
   requiredNextSteps: string[];
   proposedTests: string[];
   findings: ResearchCouncilFinding[];
+  managerStatus: "available" | "unavailable";
+  decisionSource: "research_manager" | "fail_closed_manager_unavailable";
+  unavailableRoles: Array<ResearchCouncilFinding["role"] | "manager">;
   executionAuthority: "none";
 }
 
-interface CouncilModelClient {
+export interface CouncilModelClient {
   askModel(model: string, systemPrompt: string, userPrompt: string, maxTokens?: number): Promise<string | null>;
   askRole?(role: NimRole, systemPrompt: string, userPrompt: string, maxTokens?: number, model?: string): Promise<string | null>;
 }
@@ -219,6 +222,10 @@ export async function runStrategyResearchCouncil(
         proposed_tests: [],
       };
   const decision = enforceResearchGates(rawDecision, input);
+  const unavailableRoles: StrategyResearchCouncilResult["unavailableRoles"] = findings
+    .filter((finding) => finding.confidence === 0 && finding.verdict === "insufficient")
+    .map((finding) => finding.role);
+  if (!manager.success) unavailableRoles.push("manager");
 
   return {
     strategyName: input.strategyName,
@@ -232,6 +239,9 @@ export async function runStrategyResearchCouncil(
     requiredNextSteps: decision.required_next_steps,
     proposedTests: decision.proposed_tests,
     findings,
+    managerStatus: manager.success ? "available" : "unavailable",
+    decisionSource: manager.success ? "research_manager" : "fail_closed_manager_unavailable",
+    unavailableRoles,
     executionAuthority: "none",
   };
 }

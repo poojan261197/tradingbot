@@ -2,6 +2,13 @@
 
 Purpose: a compact, durable handoff for future maintainers and coding agents. Read this file before re-auditing the repository. It records verified state, safety constraints, and commands; it is not a profitability claim.
 
+## Low-token startup protocol
+
+1. Read this file first; do not begin with a repository-wide scan.
+2. Query the persistent code graph with `graphify query "<specific question>" --budget 1500`.
+3. Inspect only the files and symbols returned by that query, expanding with `graphify explain` or `graphify path` when needed.
+4. Run targeted tests before the full suite. Update this memory and the graph after material changes.
+
 ## Scope and locations
 
 - Primary PC repository: `C:\Users\pooja\OneDrive\Desktop\trading-bot`.
@@ -35,7 +42,7 @@ Purpose: a compact, durable handoff for future maintainers and coding agents. Re
 - `server/backtest/`: deterministic simulators, signal replay, walk-forward adapters, and result types.
 - `server/research/`: data quality, sweeps, tournament gates, paper activation/validation, execution costs, readiness, public context, and reporting.
 - `server/ml/`: feature engineering, prediction, labeling, shadow evaluation, model training, Kronos, and signal-learning code.
-- `server/nim/`: NVIDIA client, feature generation, and multi-agent research council.
+- `server/nim/`: NVIDIA client, feature generation, multi-agent research council, and immutable evidence-hashed council review persistence.
 - `server/strategies/`: runtime/paper strategy implementations.
 - `client/`: React dashboard and research/backtest UI.
 - `kronos-sidecar/`: separate Kronos Python service; do not conflate it with the quarantined laptop Kronos work.
@@ -83,6 +90,7 @@ Promotion status: **no strategy has qualified for paper activation**.
 - Rayner three-ETF variants: 84-102 trades, PF 1.9900-2.3360, but only 6-8 trades per fold; failed the 30-trades-per-fold requirement.
 - Weekly SPY/QQQ/IWM weakest-ETF reversal: 417 held-out trades, PF 1.1433 and Sharpe 0.420 at 10 bps/side versus SPY Sharpe 0.8143; stress PF 0.9261; rejected despite beating its matched permutation null.
 - SPY first-half-hour-to-last-half-hour momentum: 292 complete-session trades; PF 0.1144 and return -43.36% at 10 bps/side, zero positive annual folds, and missing whole months; rejected and not implemented.
+- Fixed-universe ETF distance pairs (SPY/QQQ/IWM/XLF/XLK), 2007-2025 OOS: 61 trades, return -25.97%, PF 0.21, Sharpe -0.86, max drawdown 26.56%, and only 5/38 positive folds. Stress return was -34.54%; the matched-random-direction p95 was -3.01%; every prespecified sensitivity lost money. Rejected. Reproduction protocol and compact report are in `work/etf-pairs/`; the large price snapshot/evidence ledger remain outside Git.
 - QQE/SSL was decisively unprofitable in earlier research; do not revive it without a new falsifiable hypothesis.
 - Stored legacy strategy families (momentum, mean reversal, sentiment, options) were net negative in laptop and/or PC audits.
 
@@ -98,6 +106,9 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
 - Historical NIM feature replay stays disabled unless every input has point-in-time provenance.
 - The deep council uses technical, context, risk, bull, bear, and manager roles. It returns structured JSON and cannot activate or execute strategies.
 - A live council run on the strongest trend candidate returned `reject` with 0.95 confidence because data quality and random-control/tournament gates failed.
+- Council reviews are persisted as `research_events` keyed by a canonical evidence hash, prompt version, mode, and model configuration. Linked backtest/tournament metrics and deterministic gates are re-derived server-side; caller gate claims are ignored.
+- The backtest dashboard contains a research-only council panel showing provider capacity, unavailable roles, the latest decision, evidence hash, required next steps, and review history. It exposes no activation or order control.
+- Live persistence smoke test on stored tournament/backtest #8: first request created the review, the identical second request returned `reused: true`, the research manager returned `reject`, one context role was unavailable, and `executionAuthority` remained `none`.
 - Run council reviews asynchronously on new evidence snapshots or material drift, never per tick or in the order path. A council timeout must not affect execution or protective exits.
 
 ## Prospective Rayner observer
@@ -121,8 +132,8 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
 ## Graphify
 
 - Persistent graph lives in `graphify-out/` and is intentionally untracked unless the team chooses otherwise.
-- As of 2026-11-30: approximately 4,956 nodes, 12,050 edges, 209 communities.
-- High-coupling nodes included `MemStorage`, `cn()`, `IStorage`, `DbStorage`, `registerRoutes()`, and `startTradingEngine()`.
+- As of 2026-11-30 after the council/pairs update: 5,188 nodes, 12,610 edges, 218 communities. Because the graph exceeds 5,000 nodes, `graph.html` is an aggregated 218-community view; CLI queries retain node-level lookup.
+- High-coupling nodes include `MemStorage` (241 edges), `cn()` (235), `IStorage` (227), `DbStorage` (192), `registerRoutes()` (176), `Dashboard()` (81), and `startTradingEngine()` (79).
 - Query before rereading the whole repo:
   - `graphify query "<question>" --budget 3000`
   - `graphify path "<node A>" "<node B>"`
@@ -175,7 +186,7 @@ npm.cmd run dev
 1. Accumulate prospective Rayner observer evidence without enabling broker orders.
 2. Continue decomposing `trading-engine.ts` one stateful responsibility at a time, with parity tests.
 3. Acquire or construct point-in-time universe membership and delisting data before broad stock rotation tests.
-4. Persist council reviews by evidence hash before scheduling asynchronous drift reviews.
+4. Schedule asynchronous council drift reviews only for new immutable evidence hashes; never per tick.
 5. Accumulate broker execution telemetry and only activate a candidate after every deterministic gate passes.
 6. Archive or safely prune stale shadow rows after a verified database backup.
 7. Reconcile laptop features selectively; never overwrite the current PC tree with the laptop snapshot.
