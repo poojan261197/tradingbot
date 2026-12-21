@@ -70,6 +70,7 @@ Purpose: a compact, durable handoff for future maintainers and coding agents. Re
 - Laptop Git HEAD `783394c` is an ancestor of the PC branch; the PC was 14 commits ahead at audit time.
 - Thirty-two modified/untracked source/config/test files were captured read-only in the quarantine snapshot. Do not copy them wholesale.
 - Potentially salvageable laptop-only ideas: persistent Kronos forecasts, Kronos research CLI, signal-opportunity reports, controlled restart, and latest-signal query optimization. Port feature-by-feature against current abstractions.
+- **2026-12-21:** Verified SSH restored to `LAPTOP-KDHER7C1` at `192.168.2.23` using the existing private key in the Codex workspace `work/laptop-ssh/`. Original 5.1 GB database queried read-only; no bulk copy. SPY/QQQ/IWM Alpaca research 5-minute rows: 55,708/60,120/52,866, with gaps. Latest closed-trade count 2,411; four Rayner trades +$11.73 (insufficient sample). Narrow remote query and daily summary tooling: `work/allocation-screen/laptop-query.cjs`.
 
 ## Corrected strategy evidence (volatile, 2026-11-30)
 
@@ -95,6 +96,16 @@ Promotion status: **no strategy has qualified for paper activation**.
 - Stored legacy strategy families (momentum, mean reversal, sentiment, options) were net negative in laptop and/or PC audits.
 
 All strategy work must include realistic costs, stress costs, non-overlapping walk-forward folds, a matched-random or appropriate null control, portfolio constraints, and a point-in-time universe. Current-index survivor baskets cannot support promotion claims.
+
+### December 21, 2026 research phase
+
+- Six fixed-rule candidates rejected. Full methodology, results and snapshot hashes: `work/allocation-screen/report.md` and its three frozen protocols.
+- Five-ETF monthly SMA10: PF 1.38, +53.72% base, +24.05% stress, 12.96% DD, Sharpe 0.54. Twelve-month absolute momentum and top-two momentum also failed controls and benchmarks.
+- SPY turn of month (2018–25): PF 1.05, +3.72% base, −14.24% stress. Inverse-variance SPY: PF 1.61, +47.57% base, +32.26% stress, 12.95% DD, Sharpe 0.57 vs SPY 0.78, 4/4 positive blocks; failed null, drawdown, and benchmark.
+- Inverse-variance 2026 holdout (Jan–Nov, 229 verified sessions): −0.67% base, −2.26% stress, 11.64% realized annual volatility; SPY +7.50%. No retuning or activation.
+- Laptop SPY overnight-gap reversal (2022–25): 99 trades, PF 0.15, −24.81% base and −38.33% stress. Only 578/1,003 sessions eligible, rejected. Query transfers compact daily summaries and no DB copy.
+- NVIDIA persisted review of inverse-variance: reject, confidence 0.60, all roles available; review key `550eb9f293a2` prefix. Standalone evidence provenance is caller-supplied with artifact hash. Council output contained an invalid p-value/Sharpe comparison and drawdown/volatility conflation; deterministic gates take precedence.
+- Full cached snapshots and generated JSON are in the Codex workspace `work/allocation-screen/` outside Git. Reuse snapshots and council review keys before requesting new data/models.
 
 ## NVIDIA NIM and council
 
@@ -133,6 +144,7 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
 
 - Persistent graph lives in `graphify-out/` and is intentionally untracked unless the team chooses otherwise.
 - As of 2026-11-30 after the council/pairs update: 5,188 nodes, 12,610 edges, 218 communities. Because the graph exceeds 5,000 nodes, `graph.html` is an aggregated 218-community view; CLI queries retain node-level lookup.
+- 2026-12-21 allocation/laptop research refresh: 5,262 nodes, 12,741 edges; code-only extraction (no LLM token cost). Graphify reported partial extraction of `client/src/pages/analytics.tsx` around line 905 despite TypeScript passing; consult source for that region. Full graph remains at `graphify-out/graph.json`.
 - High-coupling nodes include `MemStorage` (241 edges), `cn()` (235), `IStorage` (227), `DbStorage` (192), `registerRoutes()` (176), `Dashboard()` (81), and `startTradingEngine()` (79).
 - Query before rereading the whole repo:
   - `graphify query "<question>" --budget 3000`
