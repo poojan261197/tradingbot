@@ -4,6 +4,8 @@ This is the US/Alpaca trading bot in `C:\Users\pooja\OneDrive\Desktop\trading-bo
 
 @docs/PROJECT_MEMORY.md
 
+The reusable prompt for starting a fresh Claude or Codex session is [docs/SESSION_PROMPT.md](docs/SESSION_PROMPT.md).
+
 ## Mission
 
 Build a locally operated trading research system that learns from historical data, discovers and rigorously tests strategies, and runs qualified strategies on actual Alpaca paper trading. Continue empirical research until at least one independent active strategy passes validation and starts broker-paper trading. Profitability must be established by evidence over time.

@@ -4,6 +4,8 @@ Purpose: a compact, durable handoff for future maintainers and coding agents. Re
 
 ## Low-token startup protocol
 
+Reusable Claude/Codex continuation prompt: [SESSION_PROMPT.md](SESSION_PROMPT.md).
+
 1. Read this file first; do not begin with a repository-wide scan. Root `CLAUDE.md` imports this canonical memory automatically in Claude Code.
 2. Query the persistent code graph with `graphify query "<specific question>" --budget 1500`.
 3. Inspect only the files and symbols returned by that query, expanding with `graphify explain` or `graphify path` when needed.
