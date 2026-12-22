@@ -175,6 +175,7 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
 ## Usage-aware continuation
 
 - User asked to resume work at usage reset. Local current-thread heartbeat `04058320-a969-413f-a681-34892a5d907a` runs every two hours; inspect actual usage windows first, checkpoint at >=80% and reschedule beyond reported limiting reset where supported. Stop only when independent active-signal candidate passes historical/stress/holdout gates and runs actual paper or user cancels. Never purchase usage credits. Reuse cached data, evidence hashes, project memory and code-only Graphify.
+- **2026-12-22 11:53 Eastern checkpoint:** five-hour usage 78%, weekly 28%; reported limiting reset 16:02:10 Eastern. The existing active heartbeat was re-anchored to 16:05 Eastern, then every two hours. Its first action remains checking actual usage, with a post-reset continuation condition.
 
 ## Public context adapters
 
@@ -245,6 +246,7 @@ npm.cmd run dev
 ## Current priorities
 
 1. Continue screening independent active strategies on repaired, verified datasets with frozen rules, realistic costs, nonoverlapping holdouts, matched controls and risk-adjusted benchmarks. Avoid reusing the viewed 2026 results for parameter tuning; record new prospective evidence. Promote only after all deterministic gates pass.
+   - Next distinct hypothesis for screening: scheduled pre-FOMC announcement drift on SPY. Use the [New York Fed original study](https://www.newyorkfed.org/research/staff_reports/sr512.html), its [2018 follow-up](https://libertystreeteconomics.newyorkfed.org/2018/11/the-pre-fomc-announcement-drift-more-recent-evidence/), and [official meeting calendars](https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm). Verify dates and release times known before the trade, exclude unscheduled announcements, and freeze entry/exit windows before replay on repaired SIP data. Compare with matched non-event sessions, realistic costs and calendar NAV benchmarks. The sparse event count may fail formal promotion, so treat it as an exploratory screen and avoid counting simultaneous correlated ETF trades as independent observations. No results yet.
 2. Monitor the actual Alpaca paper benchmark and keep desktop ownership isolated from the laptop US engine. Accumulate broker execution telemetry and prospective Rayner observer/sandbox evidence.
 3. Use the NVIDIA council asynchronously on new immutable evidence or material drift. Reuse previous reviews and preserve execution independence.
 4. Acquire or construct point-in-time universe membership and delisting data before broad stock rotation tests.
