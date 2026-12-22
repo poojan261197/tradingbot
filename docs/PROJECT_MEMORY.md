@@ -191,6 +191,7 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
 - **2026-12-22 11:53 Eastern checkpoint:** five-hour usage 78%, weekly 28%; reported limiting reset 16:02:10 Eastern. The existing active heartbeat was re-anchored to 16:05 Eastern, then every two hours. Its first action remains checking actual usage, with a post-reset continuation condition.
 - User explicitly requested continued work during the remaining allowance. Completed the FOMC and residual-momentum screens and S&P membership audit during this window, then saved the results near the limit. The heartbeat remains active with the same reset anchor and updated allowance policy.
 - **2026-12-22 16:07 Eastern:** reset verified, five-hour usage 0%, weekly 31%. Automated heartbeat resumed successfully, retrieved the complete historical membership interval batch, audited terminal data and tested additional strategies.
+- **2026-12-22 after-reset checkpoint:** five-hour usage 93%, weekly 46%; next reset 21:07:07 Eastern. All seven new strategy diagnostics are complete and rejected. Re-anchored active heartbeat to 21:10 Eastern and then every two hours; verify the reset before new experiments. Existing actual paper monitor remains running.
 
 ## Public context adapters
 
