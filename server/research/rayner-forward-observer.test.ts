@@ -7,7 +7,7 @@ import {
   runRaynerForwardObserver,
   type RaynerForwardPayload,
 } from "./rayner-forward-observer";
-import { readRaynerForwardObserverSchedulerConfig } from "./rayner-forward-observer-scheduler";
+import { RaynerForwardObserverScheduler, readRaynerForwardObserverSchedulerConfig } from "./rayner-forward-observer-scheduler";
 
 class FakeStore {
   rows = new Map<string, ResearchMarketBarRow[]>();
@@ -79,6 +79,8 @@ describe("Rayner forward observer", () => {
     const signalDay = isoDay(new Date(initial.at(-1)!.timestamp));
     const firstAsOf = new Date(new Date(initial.at(-1)!.timestamp).getTime() + 86_400_000).toISOString();
     await runRaynerForwardObserver(store as any, { userId: 1, asOfIso: firstAsOf });
+    await runRaynerForwardObserver(store as any, { userId: 1, asOfIso: firstAsOf });
+    expect(observation(store, "SPY", signalDay).state).toBe("entry_pending_next_open");
 
     for (const symbol of ["SPY", "QQQ", "IWM"]) {
       const rows = store.rows.get(symbol)!;
@@ -99,6 +101,38 @@ describe("Rayner forward observer", () => {
     expect(store.events.size).toBe(afterFirstRestart);
     expect(Array.from(store.events.values()).every((event) => event.category === RAYNER_FORWARD_CATEGORY &&
       event.provider === RAYNER_FORWARD_PROVIDER)).toBe(true);
+  });
+
+  it("records a missed entry without scheduling a retrospective fill", async () => {
+    const store = new FakeStore();
+    for (const symbol of ["SPY", "QQQ", "IWM"]) store.rows.set(symbol, buildSignalRows(symbol));
+    const latest = store.rows.get("SPY")!.at(-1)!.timestamp;
+    const asOf = new Date(Date.parse(latest) + 86_400_000).toISOString();
+    await runRaynerForwardObserver(store as any, { userId: 1, asOfIso: asOf, allowNewEntry: false });
+    const payload = observation(store, "SPY", latest.slice(0, 10));
+    expect(payload.state).toBe("stale_data");
+    expect(payload.signal.entryRuleMatched).toBe(true);
+    expect(payload.signal.entryScheduled).toBe(false);
+    expect(payload.data.staleReason).toBe("signal_observed_after_next_open");
+    expect(payload.entryFill).toBeNull();
+  });
+
+  it("starts the enabled scheduler immediately and aligns daily cycles before the next open", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-22T16:00:00Z"));
+    const scheduler = new RaynerForwardObserverScheduler(new FakeStore() as any,
+      { enabled: true, userId: 1, intervalMinutes: 1440 });
+    const run = vi.spyOn(scheduler, "runOnce").mockResolvedValue(scheduler.getState());
+    try {
+      scheduler.start(() => {});
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(scheduler.getState().nextRunAt).toBe("2026-12-23T00:15:00.000Z");
+      await vi.advanceTimersByTimeAsync(8 * 60 * 60 * 1000 + 15 * 60 * 1000);
+      expect(run).toHaveBeenCalledTimes(2);
+    } finally {
+      scheduler.stop();
+      vi.useRealTimers();
+    }
   });
 
   it("is disabled by default", () => {

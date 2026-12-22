@@ -142,6 +142,7 @@ function evolveObservation(payload: RaynerForwardPayload, bars: RaynerIndicatorB
   if (!["entry_pending_next_open", "position_open", "exit_pending_next_open"].includes(payload.state)) return payload;
   const signalIndex = bars.findIndex((bar) => dateOnly(bar.t) === payload.signalSession);
   if (signalIndex < 0) return payload;
+  if (!payload.entryFill && !bars[signalIndex + 1]) return payload;
   const next = { ...payload, signal: { ...payload.signal }, data: { ...payload.data }, costModel: { ...payload.costModel },
     entryFill: payload.entryFill ? { ...payload.entryFill } : null,
     exitSignal: payload.exitSignal ? { ...payload.exitSignal } : null,
@@ -185,23 +186,25 @@ function evolveObservation(payload: RaynerForwardPayload, bars: RaynerIndicatorB
 
 function freshPayload(params: {
   symbol: string; signalBar: RaynerIndicatorBar | null; rows: ResearchMarketBarRow[]; observedAt: string; staleReason?: string;
-  positionAlreadyOpen?: boolean;
+  positionAlreadyOpen?: boolean; allowNewEntry?: boolean;
 }): RaynerForwardPayload {
   const signalSession = params.signalBar ? dateOnly(params.signalBar.t) : dateOnly(params.observedAt);
   const entryRuleMatched = !!params.signalBar && isRaynerEntrySignal(params.signalBar, RAYNER_FORWARD_VARIANT.entryRsi);
-  const entryScheduled = entryRuleMatched && !params.positionAlreadyOpen;
+  const staleReason = params.staleReason ?? (entryRuleMatched && !params.positionAlreadyOpen && params.allowNewEntry === false
+    ? "signal_observed_after_next_open" : undefined);
+  const entryScheduled = entryRuleMatched && !params.positionAlreadyOpen && !staleReason;
   const latestRow = params.rows.at(-1);
   return {
     schemaVersion: 1, variant: RAYNER_FORWARD_VARIANT.name, configHash: RAYNER_FORWARD_CONFIG_HASH,
     symbol: params.symbol, signalSession,
-    state: params.staleReason ? "stale_data" : entryScheduled ? "entry_pending_next_open" : "no_signal",
+    state: staleReason ? "stale_data" : entryScheduled ? "entry_pending_next_open" : "no_signal",
     decision: "observe_only", brokerOrderAllowed: false,
     signal: { entryRuleMatched, entryScheduled, close: params.signalBar?.c ?? null, rsi10: params.signalBar?.rsi ?? null,
       sma200: params.signalBar?.sma200 ?? null },
     entryFill: null, exitSignal: null, exitFill: null,
     data: { source: "yahoo", adjusted: params.rows.length > 0 && params.rows.every(adjustedRow),
       latestFetchedAt: latestRow?.fetchedAt ?? null, latestAvailableAt: latestRow?.availableAt ?? null,
-      completedBars: params.rows.length, staleReason: params.staleReason ?? null },
+      completedBars: params.rows.length, staleReason: staleReason ?? null },
     costModel: { slippagePctPerSide: RAYNER_FORWARD_VARIANT.slippagePctPerSide,
       commissionPerRoundTrip: RAYNER_FORWARD_VARIANT.commissionPerRoundTrip },
     observedAt: params.observedAt,
@@ -210,7 +213,7 @@ function freshPayload(params: {
 
 export async function runRaynerForwardObserver(
   store: ObserverStorage,
-  input: { userId: number; asOfIso?: string } = { userId: 1 },
+  input: { userId: number; asOfIso?: string; allowNewEntry?: boolean } = { userId: 1 },
 ): Promise<RaynerForwardObserverReport> {
   const generatedAt = input.asOfIso ?? new Date().toISOString();
   if (!Number.isFinite(new Date(generatedAt).getTime())) throw new Error("asOfIso must be a valid ISO timestamp");
@@ -244,11 +247,16 @@ export async function runRaynerForwardObserver(
         staleReason = "latest_completed_bar_older_than_10_days";
       }
       const current = freshPayload({ symbol, signalBar: latest, rows: validRows, observedAt: generatedAt,
-        staleReason, positionAlreadyOpen: active });
+        staleReason, positionAlreadyOpen: active, allowNewEntry: input.allowNewEntry });
       const bySession = new Map<string, RaynerForwardPayload>(
         evolved.map((payload) => [payload.signalSession, payload] as const),
       );
-      bySession.set(current.signalSession, current);
+      const priorCurrent = existing.map(parsePayload).find(payload => payload?.signalSession === current.signalSession);
+      // A repeat run cannot replace a signal already recorded for this session.
+      // Stale observations may be upgraded once valid data arrive before the next open.
+      if (!bySession.has(current.signalSession) && (!priorCurrent || priorCurrent.state === "stale_data")) {
+        bySession.set(current.signalSession, current);
+      }
       const events = Array.from(bySession.values()).map((payload) => eventFromPayload(input.userId, payload, generatedAt));
       report.rowsUpserted += await store.upsertResearchEvents(input.userId, events);
       for (const payload of Array.from(bySession.values())) {
