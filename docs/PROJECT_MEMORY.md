@@ -4,7 +4,7 @@ Purpose: a compact, durable handoff for future maintainers and coding agents. Re
 
 ## Low-token startup protocol
 
-1. Read this file first; do not begin with a repository-wide scan.
+1. Read this file first; do not begin with a repository-wide scan. Root `CLAUDE.md` imports this canonical memory automatically in Claude Code.
 2. Query the persistent code graph with `graphify query "<specific question>" --budget 1500`.
 3. Inspect only the files and symbols returned by that query, expanding with `graphify explain` or `graphify path` when needed.
 4. Run targeted tests before the full suite. Update this memory and the graph after material changes.
@@ -188,6 +188,7 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
   - `graphify path "<node A>" "<node B>"`
   - `graphify explain "<node>"`
 - After code changes: `graphify . --update --code-only`, then `graphify cluster-only .`, then `graphify export html`.
+- The tracked `.githooks/post-commit` runs these code-only commands after commits when enabled locally. Check existing hook configuration before enabling with `git config --local core.hooksPath .githooks`. If the hook reports failure or the graph predates uncommitted changes, run the commands manually. Read `graphify-out/GRAPH_REPORT.md` for the latest graph counts and extraction warnings.
 - The Graphify SQL extra (`tree-sitter-sql`) was installed in Graphify's `uv` interpreter on 2026-11-30. Rebuild the graph after material code changes so migration AST nodes are included.
 - The supplemental local `references/update.md` may be ACL-blocked; the supported CLI update path above is the established fallback.
 
@@ -232,14 +233,14 @@ npm.cmd run dev
 
 ## Current priorities
 
-1. Accumulate prospective Rayner observer evidence without enabling broker orders.
-2. Continue decomposing `trading-engine.ts` one stateful responsibility at a time, with parity tests.
-3. Acquire or construct point-in-time universe membership and delisting data before broad stock rotation tests.
-4. Schedule asynchronous council drift reviews only for new immutable evidence hashes; never per tick.
-5. Accumulate broker execution telemetry and only activate a candidate after every deterministic gate passes.
+1. Continue screening independent active strategies on repaired, verified datasets with frozen rules, realistic costs, nonoverlapping holdouts, matched controls and risk-adjusted benchmarks. Promote only after all deterministic gates pass.
+2. Monitor the actual Alpaca paper benchmark and keep desktop ownership isolated from the laptop US engine. Accumulate broker execution telemetry and prospective Rayner observer/sandbox evidence.
+3. Use the NVIDIA council asynchronously on new immutable evidence or material drift. Reuse previous reviews and preserve execution independence.
+4. Acquire or construct point-in-time universe membership and delisting data before broad stock rotation tests.
+5. Continue decomposing `trading-engine.ts` one stateful responsibility at a time, with parity tests.
 6. Archive or safely prune stale shadow rows after a verified database backup.
 7. Reconcile laptop features selectively; never overwrite the current PC tree with the laptop snapshot.
 
 ## Maintenance rule
 
-Update this file only when a material architecture, safety rule, dataset, experiment result, or operational command changes. Keep volatile facts dated, replace stale facts instead of appending long histories, and never add credentials.
+Update this file in the same change whenever a material architecture, safety rule, dataset, experiment result, runtime state, or operational command changes. Keep volatile facts dated, revise superseded priorities, replace stale facts instead of appending long histories, and never add credentials. Root `CLAUDE.md` holds durable handoff instructions and imports this file; revise its dated milestone when a meaningful project milestone changes. Refresh Graphify for material code changes and verify the hook or manual refresh before ending the session.
