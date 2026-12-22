@@ -21,3 +21,9 @@ python work/sp500-membership/audit.py "$base\sp500-membership"
 ```
 
 The audit writes `audit.json` in that directory. Source data and coverage outputs remain outside Git.
+
+## Read-only Alpaca pilot
+
+The bounded pilot returned historical SIP daily bars for all six symbols with HTTP 200, using a date before each historical removal as `asof`. XLNX 14 bars, CERN 14, TWTR 13, FB 16, SIVB 12 and SBNY 18. Corporate-action responses were also HTTP 200. XLNX, CERN, TWTR and FB returned stock merger, cash merger or name-change records as appropriate, with an additional XLNX dividend. SIVB and SBNY returned no corporate-action records in the queried 21-day prior/3-day following window. Their terminal investor proceeds remain unverified. The next step is a wider corporate-action date range and identity/terminal-return checks against primary records, before constructing a point-in-time strategy universe.
+
+Reproduce with `npx.cmd tsx work/sp500-membership/alpaca-pilot.ts "$base\sp500-membership\alpaca-pilot.json"`. Evidence is stored outside Git. This makes twelve bounded market-data GET requests and submits no orders.
