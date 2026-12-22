@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import type { HistoricalBar } from "../../server/backtest/types";
 import { dailyNavMetrics } from "../../server/backtest/etf-distance-pairs";
 
-type Name = "momentum" | "reversal" | "low_beta";
+type Name = "momentum" | "reversal" | "low_beta" | "ml_ridge";
 type Bar = { open: number; close: number };
 type Interval = { id: string; ticker: string; company: string; start: string; end: string; removal_reason: string; bars: [number, number, number][] };
 type Security = Omit<Interval, "bars"> & { bars: Map<number, Bar> };
@@ -13,7 +13,7 @@ if (!output) throw new Error("Supply assembled universe, benchmark prices and ou
 const raw = readFileSync(universeFile), benchmarkRaw = readFileSync(benchmarkFile);
 const universe = JSON.parse(raw.toString()) as { coverage: { missing_jobs: string[]; membership_expected: number; membership_valid: number;
   intervals_cached: number; intervals_expected: number; snapshot_hash: string }; dates: string[]; intervals: Interval[] };
-const dates = universe.dates, start = dates.indexOf("2020-01-02"), cut = dates.findIndex(d => d >= "2026-01-01");
+const dates = universe.dates, start = dates.indexOf(family === "ml_ridge" ? "2022-01-03" : "2020-01-02"), cut = dates.findIndex(d => d >= "2026-01-01");
 if (start < 126 || cut < 0 || dates.at(-1) !== "2026-11-30") throw new Error("Unexpected date range");
 const securities = new Map<string, Security>(universe.intervals.map(row => [row.id, { ...row, bars: new Map(row.bars.map(([i, o, c]) => [i, { open: o, close: c }])) }]));
 const stockIds = [...securities.keys()];
@@ -36,6 +36,13 @@ const week = (day: string) => {
 const weeks = (from: number, to: number) => Array.from({ length: to - from - 1 }, (_, i) => i + from)
   .filter(i => i === from || week(dates[i]) !== week(dates[i - 1]));
 const initial = 100_000, slots = 20, slotWeight = .3 / slots;
+const mlRaw = family === "ml_ridge" && terminalFile ? readFileSync(terminalFile) : undefined;
+type ModelDecision = Decision & { trainingLastExit: string; coefficients: number[] };
+const ml = mlRaw ? JSON.parse(mlRaw.toString()) as { universeSha256: string; start: number; cut: number;
+  decisions: ModelDecision[]; validLabels: number; missingLabels: number } : undefined;
+if (family === "ml_ridge" && (!ml || ml.universeSha256 !== createHash("sha256").update(raw).digest("hex") || ml.start !== start || ml.cut !== cut)) {
+  throw new Error("Missing or incompatible frozen learning decisions");
+}
 
 function beta(bars: Map<number, Bar>, prior: number) {
   const market = securities.get("SPY")!.bars;
@@ -51,6 +58,15 @@ function beta(bars: Map<number, Bar>, prior: number) {
 }
 
 function decisions(name: Name, from: number, to: number): Decision[] {
+  if (name === "ml_ridge") {
+    const list = ml!.decisions.filter(d => d.index >= from && d.index < to - 1);
+    const expected = weeks(from, to);
+    if (list.length !== expected.length || list.some((d, i) => d.index !== expected[i] ||
+        d.trainingLastExit >= dates[d.index] || d.selected.length !== slots || !d.selected.every(id => d.pool.includes(id) && securities.has(id)))) {
+      throw new Error("Invalid learning schedule or label cutoff");
+    }
+    return list;
+  }
   return weeks(from, to).map(index => {
     const prior = index - 1;
     const members = stockIds.filter(id => active(securities.get(id)!, prior));
@@ -213,14 +229,14 @@ if (sensitivity && !terminalRaw) throw new Error("Supply verified terminal mark 
 const terminalEvidence = terminalRaw ? JSON.parse(terminalRaw.toString()) as { universeSha256: string; marks: Terminal[] } : undefined;
 if (terminalEvidence && terminalEvidence.universeSha256 !== createHash("sha256").update(raw).digest("hex")) throw new Error("Terminal marks source mismatch");
 const terminal = terminalEvidence ? new Map(terminalEvidence.marks.map(mark => [mark.event.security_id, mark])) : undefined;
-const candidates: Name[] = sensitivity ? ["momentum", "reversal", "low_beta"] : family === "low_beta" ? ["low_beta"] : ["momentum", "reversal"];
+const candidates: Name[] = sensitivity ? ["momentum", "reversal", "low_beta"] : family === "low_beta" ? ["low_beta"] : family === "ml_ridge" ? ["ml_ridge"] : ["momentum", "reversal"];
 const results = candidates.map(name => {
   const historical = decisions(name, start, cut), fresh = decisions(name, cut, dates.length);
   const base = replay(candidateTargets(historical), start, cut, 10, terminal);
   const stress = replay(candidateTargets(historical), start, cut, 20, terminal);
   const holdout = replay(candidateTargets(fresh), cut, dates.length, 10, terminal);
   const holdoutStress = replay(candidateTargets(fresh), cut, dates.length, 20, terminal);
-  const changes = [[2020,2021],[2022,2023],[2024,2025]].map(([a,b]) => changedWeeks(historical, a, b));
+  const changes = (name === "ml_ridge" ? [[2022,2023],[2024,2025]] : [[2020,2021],[2022,2023],[2024,2025]]).map(([a,b]) => changedWeeks(historical, a, b));
   const holdoutChanges = changedWeeks(fresh, 2026, 2026);
   if (sensitivity) return { name, base, stress, holdout, holdoutStress, changes, holdoutChanges, qualified: false,
     diagnosticOnly: true, decisions: [] };
@@ -229,7 +245,7 @@ const results = candidates.map(name => {
     const result = replay(candidateTargets(randomTargets), start, cut, 10);
     return { sharpe: result.sharpe, profitFactor: result.profitFactor, locked: result.locked.length, mismatches };
   });
-  const threshold = name === "low_beta" ? .9833 : .975;
+  const threshold = name === "ml_ridge" ? .9875 : name === "low_beta" ? .9833 : .975;
   const percentile = (key: "sharpe" | "profitFactor") => controls.map(c => c[key] ?? -Infinity).sort((a,b) => a-b)[Math.ceil(controls.length * threshold) - 1];
   const control = { count: controls.length, sharpe: percentile("sharpe"), profitFactor: percentile("profitFactor"),
     maxRetentionMismatch: Math.max(...controls.map(c => c.mismatches)), maxLocked: Math.max(...controls.map(c => c.locked)) };
@@ -246,6 +262,7 @@ const results = candidates.map(name => {
     holdout: holdoutChanges >= 12 && holdout.totalReturnPct > 0 && holdoutStress.totalReturnPct > 0 &&
       (holdout.profitFactor ?? 0) >= 1.15 && (holdoutStress.profitFactor ?? 0) >= 1.15,
     prospective: false,
+    ...(name === "ml_ridge" ? { completeTrainingLabels: ml!.missingLabels === 0 } : {}),
   };
   return { name, base, stress, holdout, holdoutStress, changes, holdoutChanges, control,
     minEligible: Math.min(...historical.map(d => d.pool.length)),
@@ -256,7 +273,8 @@ const results = candidates.map(name => {
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const evidence = { universeSha256: sha(raw), benchmarkSha256: sha(benchmarkRaw), coverage: universe.coverage,
   spy, staticBenchmark, holdoutSpy, holdoutStatic, results,
-  ...(terminalRaw ? { terminalSha256: sha(terminalRaw), diagnosticOnly: true } : {}) };
+  ...(terminalRaw ? { terminalSha256: sha(terminalRaw), diagnosticOnly: true } : {}),
+  ...(mlRaw ? { learningSha256: sha(mlRaw), validLabels: ml!.validLabels, missingLabels: ml!.missingLabels } : {}) };
 writeFileSync(output, JSON.stringify(evidence, null, 2));
 console.log(JSON.stringify({ ...evidence, coverage: { ...universe.coverage, missing_membership_details: undefined },
   results: results.map(({ decisions, ...rest }) => rest) }, null, 2));
