@@ -1,0 +1,15 @@
+# Fixed-universe ETF pullback paper-candidate screen
+
+Frozen before replay. Twelve long-established ETFs: SPY, QQQ, IWM, DIA, XLF, XLK, XLE, XLI, XLV, XLY, XLP, XLU. All existed before 2005. The choice is conditional on this fixed set of surviving liquid funds and is not evidence about a historical stock universe.
+
+Three fixed rules:
+
+* Rayner: completed adjusted close above own SMA200 and SPY SMA200, Wilder RSI(10) <30. Exit when RSI(10)>40 or ten held sessions.
+* Connors 5: completed adjusted close above own SMA200, Wilder RSI(2)<5. Exit on completed close above own SMA5 or ten held sessions.
+* Connors 10: identical except RSI(2)<10.
+
+Sources: [Rayner RSI breakout/pullback discussion](https://www.youtube.com/watch?v=cjoEGsB7ph4), [Connors RSI2 rules](https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/rsi-2). These are adaptations; there is no same-close execution.
+
+Use 2005–2025 adjusted Yahoo data and exact XNYS calendar; 2005–2006 warmup only. Evaluation blocks 2007–2010, 2011–2014, 2015–2018, 2019–2022, 2023–2025. For the Rayner adaptation, the earlier blocks predate the modern video, so explicitly assess 2023–2025 post-publication as well as the independent 2026 holdout. No parameter training. Separate untouched January–November 2026 data. Rank simultaneous entry signals by lowest RSI and then symbol; at most four concurrent positions, up to two new entries per session, 25% of current open-marked NAV per slot, cap by cash, fractional holdings allowed in replay. Execute scheduled entry and exit at the following open; no lookahead; exit before entering; no same-symbol reentry on its exit session. Flatten at last test open with no new entries in final session. $100,000 initial cash, 10 bps per side plus $1 per fill, 20 bps stress. Daily marked NAV includes cash and positions. Benchmark SPY adjusted buy-and-hold with costs on the same calendar.
+
+Matched null: for each candidate, retain its accepted trade symbols, durations, calendar-year group and slot constraints, randomly translate start dates within each year, greedily ensuring no same-symbol overlap and <= four concurrent slots / <= two entries per session. 1,000 deterministic simulations; report valid samples, random PF/Sharpe and empirical upper-tail probability. Require 98.33rd percentile (three hypotheses). This is a conditional timing diagnostic, not an exact statistical test in changing regimes. Require >=30 trades per block, >=48% win rate, PF>=1.20, positive expectancy, DD<=12%, >=3/5 positive blocks, base Sharpe above SPY and random threshold, base PF above random threshold, positive stress and stress PF>=1.15. Fresh holdout requires positive base and stress returns, PF>=1.15 and >=12 trades. If no candidate passes, record the rejection. The 2020–2026 three-ETF SIP comparison checks execution at real regular-session opens, with missing documented halt dates retained as exclusions; it is a secondary robustness check, not independent evidence of skill.

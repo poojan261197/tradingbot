@@ -72,11 +72,12 @@ Purpose: a compact, durable handoff for future maintainers and coding agents. Re
 - Thirty-two modified/untracked source/config/test files were captured read-only in the quarantine snapshot. Do not copy them wholesale.
 - Potentially salvageable laptop-only ideas: persistent Kronos forecasts, Kronos research CLI, signal-opportunity reports, controlled restart, and latest-signal query optimization. Port feature-by-feature against current abstractions.
 - **2026-12-21:** Verified SSH restored to `LAPTOP-KDHER7C1` at `192.168.2.23` using the existing private key in the Codex workspace `work/laptop-ssh/`. Original 5.1 GB database queried read-only; no bulk copy. SPY/QQQ/IWM Alpaca research 5-minute rows: 55,708/60,120/52,866, with gaps. Latest closed-trade count 2,411; four Rayner trades +$11.73 (insufficient sample). Narrow remote query and daily summary tooling: `work/allocation-screen/laptop-query.cjs`.
+- **2026-12-22 ownership conflict:** Older US laptop engine shared the same Alpaca paper account, imported the desktop's SPY benchmark holding and sold it at a 30-minute time exit. User explicitly authorized stopping the laptop trading engine. Laptop `.env` set `TRADEBOT_SKIP_ENGINE_BOOT=1`, `OPS_ENGINE_MAINTENANCE_ENABLED=false`; web app restarted via existing keepalive on port 5000. Logs verified engine boot skipped and maintenance disabled. SSH and original DB remain accessible; India app on port 5001 untouched. Do not start the laptop US worker while desktop owns these paper positions.
 - Laptop vs repaired desktop SPY 2022–25: 601 complete laptop sessions vs 1,003 canonical sessions, median absolute matched open/close price discrepancy 0.70 bps. Laptop data remains unchanged; narrow compact summary compared via `work/data-repair/compare-laptop.ts`.
 
 ## Corrected strategy evidence (volatile, 2026-11-30)
 
-Promotion status: **no strategy has qualified for paper activation**.
+Promotion status: **no active signal-based strategy has qualified for formal broker-paper activation**. An explicitly authorized, separately classified actual paper benchmark is now running; see below.
 
 - Historical IBS report #96 (PF about 1.62) was invalid for promotion because it used completed OHLC and same-close fills.
 - Corrected IBS 0.10, SPY/QQQ/IWM, 10 bps plus $1: 476 trades, PF 1.4332, net PnL 8,560.82, max drawdown about 2.20%.
@@ -115,6 +116,13 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
 - Independent Cboe weekly screens 2013–25: VIX3M>VIX −0.07% base/−36.13% stress, 2026 −4.89%; positive variance-premium +5.99% base/−28.50% stress, 2026 −2.46%. Both rejected. Evidence outside Git in Codex `work/strategy-next-agent/`.
 - NVIDIA persisted reject review on overnight selloff (key `7995b71ad081`, all roles available). Deterministic metrics take precedence; circuit-breaker periods cannot be filled with invented trades. Evidence and open-data source findings in `work/data-repair/report.md`.
 
+### December 21–22 expanded candidate phase
+
+- Twelve-ETF frozen pullbacks 2007–25, 2026 separate holdout (5,512 complete sessions per ETF). Rayner PF 1.602, +25.19% base, −2.38% holdout; Connors RSI2<5 PF 1.115, −18.18% stress, +3.18% holdout; RSI2<10 PF 1.127, −30.52% stress, +3.70% holdout. All rejected. Repaired SIP three-ETF cross-check 5,199 complete observations, mean adjusted-open discrepancy 1.68 bps; subset metrics diagnostic, not a promotion.
+- Defensive breadth allocations 2009–25: VAA PF 1.673, +62.94% base/+42.59% stress, +1.44% holdout; PAA PF 1.838, +52.34% base/+43.47% stress, +7.43% holdout. Both fail static benchmark and matched timing controls. NVIDIA PAA review reject 0.98, key `0b85f2ea3422` prefix, context/risk roles unavailable.
+- Predeclared static comparator 30% SPY/20% AGG/50% cash: +129.83% base/+129.14% stress, monthly PF 2.151, daily Sharpe .940, DD 11.11%, 4/4 positive blocks, 2026 +2.14% base/+2.03% stress. Paper benchmark control admissible on absolute-risk and cost checks, no timing-alpha claim.
+- Reproduction/evidence report `work/paper-candidate/report.md`, external cached artifacts in Codex `work/paper-candidate/`.
+
 ## NVIDIA NIM and council
 
 - NIM uses the OpenAI-compatible NVIDIA endpoint configured in `server/nim/nim-client.ts`.
@@ -146,6 +154,18 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
 - First persisted session 2026-12-21: $10,000 cash/equity, 0 positions/orders/trades; RSI SPY 58.30, QQQ 60.86, IWM 51.49 so no signal. Repeat run reused snapshot. Dashboard panel on backtest page exposes status, equity, cash, P&L, positions and pending orders. Manual command: `npx.cmd tsx server/scripts/run-rayner-paper-sandbox.ts`.
 - This is an internal simulated paper portfolio, not Alpaca broker-paper trading. Actual strategy promotion remains at zero; do not create a false tournament or activate a failed candidate.
 
+## Actual Alpaca paper benchmark
+
+- User explicitly requested actual Alpaca paper; the separate control portfolio is `server/research/alpaca-paper-benchmark.ts`, 30% SPY/20% AGG/50% cash on $1,000 research capital. This is a passive actual-paper research comparator, not formal promotion of a rejected active signal. It uses the hard-coded paper endpoint, verifies the user paper flag, persists intents, uses deterministic client IDs, and halts on ownership discrepancies. Monthly delta orders after final session close; $1 minimum change and maximum $500 buy. Actual cash ledger excludes dividends pending attribution.
+- Initial $300 SPY/$200 AGG day orders accepted 2026-12-21, filled 2026-12-22; external laptop SPY sale was verified and reconciled, then user-authorized recovery restored SPY. Current verified holdings 0.412204669 SPY at $727.066 and 2.09721057 AGG at $95.36, cash $499.41, marked equity ~$999.05, status monitoring (2026-12-22 11:08 Eastern). Evidence SHA256 `247401eb4308e0e52dc1f646fb9bd4cb198040ac49b63bafc9c57cf0f9be48eb`. Actual broker IDs in local `research_events`, category `alpaca_paper_research_benchmark`.
+- Desktop `.env` enabled `RESEARCH_ALPACA_PAPER_BENCHMARK_ENABLED=1`; dashboard startup arms monitor every 15 minutes and leaves trading-engine boot skipped. Manual refresh `npx.cmd tsx server/scripts/run-alpaca-paper-benchmark.ts`; restore external closure only after explicit isolation and verified exact broker order, `--restore-external <broker-id>`. Never cancel or modify unrelated positions/orders.
+- Desktop Windows scheduled task `TradeBot Desktop Paper Monitor` checks every 15 minutes via `ensure-paper-benchmark-monitor.ps1`. It restarts the loopback dashboard safely with engine boot disabled and avoids duplicate launches using a named mutex. Tested independent restart and task result 0; dashboard HTTP 200 and benchmark monitoring persisted. This operates independently of Codex usage, while the PC is available.
+- Backtest UI shows actual Alpaca paper monitor separately from Rayner internal simulation.
+
+## Usage-aware continuation
+
+- User asked to resume work at usage reset. Local current-thread heartbeat `04058320-a969-413f-a681-34892a5d907a` runs every two hours; inspect actual usage windows first, checkpoint at >=80% and reschedule beyond reported limiting reset where supported. Stop only when independent active-signal candidate passes historical/stress/holdout gates and runs actual paper or user cancels. Never purchase usage credits. Reuse cached data, evidence hashes, project memory and code-only Graphify.
+
 ## Public context adapters
 
 - Sources: SEC submissions/company facts, ALFRED/FRED vintages, GDELT news, BLS calendar, BEA schedule, and CFTC positioning.
@@ -161,6 +181,7 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
 - As of 2026-11-30 after the council/pairs update: 5,188 nodes, 12,610 edges, 218 communities. Because the graph exceeds 5,000 nodes, `graph.html` is an aggregated 218-community view; CLI queries retain node-level lookup.
 - 2026-12-21 allocation/laptop research refresh: 5,262 nodes, 12,741 edges; code-only extraction (no LLM token cost). Graphify reported partial extraction of `client/src/pages/analytics.tsx` around line 905 despite TypeScript passing; consult source for that region. Full graph remains at `graphify-out/graph.json`.
 - 2026-12-21 intraday repair and local paper-sandbox refresh: 5,385 nodes, 13,001 edges, 232 communities; code-only, zero LLM tokens. The HTML is aggregated; same existing analytics.tsx extraction warning.
+- 2026-12-22 actual Alpaca paper benchmark and expanded research: 5,462 nodes, 13,203 edges, 238 communities; zero LLM tokens. PowerShell keepalive file has no extracted internal symbols, but is documented here.
 - High-coupling nodes include `MemStorage` (241 edges), `cn()` (235), `IStorage` (227), `DbStorage` (192), `registerRoutes()` (176), `Dashboard()` (81), and `startTradingEngine()` (79).
 - Query before rereading the whole repo:
   - `graphify query "<question>" --budget 3000`

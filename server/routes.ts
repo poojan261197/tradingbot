@@ -45,6 +45,7 @@ import { runShadowEvaluationMaintenance } from "./ml/shadow-evaluation-maintenan
 import { getPublicContextScheduler } from "./research/public-context-scheduler";
 import { getRaynerForwardObserverScheduler } from "./research/rayner-forward-observer-scheduler";
 import { getLatestPaperSandbox } from "./research/rayner-paper-sandbox";
+import { getPaperBenchmarkState } from "./research/alpaca-paper-benchmark";
 import { summarizeShadowEvaluations } from "./ml/shadow-evaluation";
 import { buildDashboardMlPayload } from "./dashboard-ml-summary";
 import { buildAttributionReport } from "./analytics/strategy-attribution";
@@ -3498,6 +3499,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   app.get("/api/research/paper-sandbox", async (req,res)=>{
     res.json({enabled:process.env.RESEARCH_RAYNER_PAPER_SANDBOX_ENABLED==="1",
       snapshot:await getLatestPaperSandbox(storage,getRequestUserId(req))});
+  });
+
+  app.get("/api/research/alpaca-paper-benchmark", async (req,res)=>{
+    res.json({enabled:process.env.RESEARCH_ALPACA_PAPER_BENCHMARK_ENABLED==="1",
+      state:await getPaperBenchmarkState(storage,getRequestUserId(req))});
   });
 
   app.post("/api/research/rayner-forward-observer/scheduler/run", async (_req, res) => {

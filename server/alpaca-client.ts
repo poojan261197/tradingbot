@@ -428,6 +428,44 @@ export async function getOrder(orderId: string, userId?: number): Promise<Alpaca
   return alpacaFetch(`${BASE_URL}/orders/${encodeURIComponent(orderId)}`, {}, userId);
 }
 
+/** Paper-only client identifier lookup. A missing identifier is normal before submission. */
+export async function getPaperOrderByClientId(clientOrderId: string, userId: number): Promise<AlpacaOrder | null> {
+  const user=await storage.getUserById(userId);
+  if(!user?.alpacaPaper)throw new Error("Paper account is required");
+  const query=new URLSearchParams({client_order_id:clientOrderId});
+  const response=await fetch(`${BASE_URL}/orders:by_client_order_id?${query}`,{headers:await authHeaders(userId),signal:AbortSignal.timeout(15_000)});
+  if(response.status===404)return null;
+  if(!response.ok)throw new Error("Paper order lookup HTTP "+response.status);
+  return response.json();
+}
+
+/** Dedicated, idempotent paper benchmark orders; never retry an ambiguous POST blindly. */
+export async function submitPaperBenchmarkOrder(params:{
+  symbol:"SPY"|"AGG";side:"buy"|"sell";notional?:number;qty?:number;clientOrderId:string;
+},userId:number):Promise<AlpacaOrder>{
+  const user=await storage.getUserById(userId);
+  if(!user?.alpacaPaper)throw new Error("Paper account is required");
+  if(!/^pb60-[a-z0-9-]+$/.test(params.clientOrderId)||!["SPY","AGG"].includes(params.symbol))throw new Error("Invalid benchmark order identity");
+  if(params.side==="buy"&&(!Number.isFinite(params.notional)||params.notional!<1||params.notional!>500||params.qty!==undefined)
+    ||params.side==="sell"&&(!Number.isFinite(params.qty)||params.qty!<=0||params.notional!==undefined))throw new Error("Invalid benchmark order amount");
+  const existing=await getPaperOrderByClientId(params.clientOrderId,userId);
+  if(existing)return existing;
+  const body={symbol:params.symbol,side:params.side,type:"market",time_in_force:"day",extended_hours:false,
+    client_order_id:params.clientOrderId,...(params.side==="buy"?{notional:params.notional!.toFixed(2)}:{qty:params.qty!.toFixed(9)})};
+  try{
+    const response=await fetch(`${BASE_URL}/orders`,{method:"POST",headers:await authHeaders(userId),body:JSON.stringify(body),signal:AbortSignal.timeout(15_000)});
+    if(!response.ok)throw new Error("Paper benchmark order HTTP "+response.status);
+    const order=await response.json() as AlpacaOrder;
+    clearUserRuntimeCaches(userId);
+    void recordBrokerOrderTelemetry(storage,userId,order).catch(()=>undefined);
+    return order;
+  }catch(error){
+    const recovered=await getPaperOrderByClientId(params.clientOrderId,userId);
+    if(recovered)return recovered;
+    throw error;
+  }
+}
+
 /** Open (working) orders for a symbol — used to clear wash-trade conflicts. */
 export interface AlpacaActivityFill {
   id: string;

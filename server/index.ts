@@ -16,6 +16,7 @@ import { startScheduledEngineMaintenance } from "./ops/scheduled-engine-maintena
 import { startPublicContextScheduler } from "./research/public-context-scheduler";
 import { startRaynerForwardObserverScheduler } from "./research/rayner-forward-observer-scheduler";
 import { startRaynerPaperSandbox } from "./research/rayner-paper-sandbox";
+import { startPaperBenchmarkMonitor } from "./research/alpaca-paper-benchmark";
 
 const app = express();
 const httpServer = createServer(app);
@@ -209,6 +210,7 @@ app.use((req, res, next) => {
     try {
       startRaynerForwardObserverScheduler(storage, log);
       startRaynerPaperSandbox(storage, log);
+      startPaperBenchmarkMonitor(storage, log);
     } catch (error) {
       log(`Rayner forward observer scheduler failed to start: ${error instanceof Error ? error.message : String(error)}`, "research");
     }
