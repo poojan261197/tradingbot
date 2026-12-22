@@ -13,7 +13,7 @@ import {
   type StrategyResearchCouncilResult,
 } from "./strategy-research-council";
 
-export const STRATEGY_COUNCIL_PROMPT_VERSION = "strategy-council-review-v1";
+export const STRATEGY_COUNCIL_PROMPT_VERSION = "strategy-council-review-v2";
 export const STRATEGY_COUNCIL_REVIEW_CATEGORY = "nim_strategy_council_review";
 const PROVIDER_PREFIX = "nvidia_nim_council";
 

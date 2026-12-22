@@ -145,8 +145,8 @@ async function runFindingAgent(params: {
     params.client,
     nimRole,
     params.model,
-    `${roleInstructions(params.role)} Respond with one JSON object only.`,
-    `${JSON.stringify(params.evidence)}\n\nReturn exactly: {"verdict":"support|oppose|mixed|insufficient","score":-1.0,"confidence":0.0,"evidence":[],"risks":[],"data_gaps":[]}`,
+    `${roleInstructions(params.role)} Respond with a single valid JSON object without Markdown. Choose one verdict from support, oppose, mixed, insufficient. Use a numeric score from -1 to 1 and numeric confidence from 0 to 1. Include evidence, risks and data_gaps as arrays of at most three short strings each. Do not use objects as array items.`,
+    JSON.stringify(params.evidence),
     800,
   );
   const parsed = findingSchema.safeParse(extractJsonObject(response));
@@ -206,8 +206,8 @@ export async function runStrategyResearchCouncil(
     client,
     "reasoning",
     NIM_MODELS.REASONING,
-    "You are the research manager. Synthesize the supplied agent findings, enforce the stated gates, and make a research-only decision. You have no order or execution authority. Respond with one JSON object only.",
-    `${JSON.stringify({ ...baseEvidence, findings })}\n\nReturn exactly: {"decision":"reject|revise|backtest|paper_review","confidence":0.0,"thesis":"","reasons":[],"required_next_steps":[],"proposed_tests":[]}`,
+    "You are the research manager. Synthesize the supplied agent findings and enforce the stated gates. You have no order or execution authority. Respond with one valid JSON object without Markdown. Choose one decision from reject, revise, backtest, paper_review. Include numeric confidence from 0 to 1, a nonempty short thesis string, reasons as an array of one to five short strings, and required_next_steps and proposed_tests as arrays of at most three short strings. Do not use objects as array items.",
+    JSON.stringify({ ...baseEvidence, findings }),
     1_200,
   );
   const manager = decisionSchema.safeParse(extractJsonObject(managerResponse));

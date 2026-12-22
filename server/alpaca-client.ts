@@ -682,6 +682,7 @@ export interface StockBar {
 export interface StockBarsRangeOptions {
   feed?: string;
   adjustment?: "raw" | "split" | "dividend" | "all";
+  asof?: string;
 }
 
 export async function getStockBars(
@@ -722,6 +723,7 @@ export async function getStockBarsRange(
       feed,
     });
     if (options?.adjustment) params.set("adjustment", options.adjustment);
+    if (options?.asof) params.set("asof", options.asof);
     if (pageToken) params.set("page_token", pageToken);
     await barFetchLimiter.throttle();
     const data = await alpacaFetch(`${DATA_URL}/stocks/bars?${params.toString()}`, {}, userId);
