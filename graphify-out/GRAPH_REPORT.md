@@ -4,12 +4,12 @@
 - cluster-only mode — file stats not available
 
 ## Summary
-- 5840 nodes · 13746 edges · 263 communities (188 shown, 75 thin omitted)
-- Extraction: 99% EXTRACTED · 1% INFERRED · 0% AMBIGUOUS · INFERRED: 148 edges (avg confidence: 0.85)
+- 5883 nodes · 13808 edges · 263 communities (187 shown, 76 thin omitted)
+- Extraction: 99% EXTRACTED · 1% INFERRED · 0% AMBIGUOUS · INFERRED: 149 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `f46e7257`
+- Built from commit: `7c8bf282`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -227,15 +227,14 @@
 - @radix-ui/react-tooltip
 - react-dom
 - react-hook-form
-- react-icons@^5.4.0
 - react-resizable-panels
 - tailwindcss-animate@^1.0.7
 - tw-animate-css@^1.2.5
 - uuid@^13.0.0
 - 0003_add_ml_runtime_ml_role.sql
-- 0003_add_ml_runtime_ml_role.sql
 - 0005_add_model_performance_regime_fields.sql
 - 0014_set_ml_logging_only.sql
+- model_performance_history
 - postcss.config.js
 - start-local.ps1
 - vitest.setup.ts
@@ -276,8 +275,6 @@
 10. `initStorage()` - 60 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `random()` --indirect_call--> `seed()`  [INFERRED]
-  work/next-independent-screen/run.ts → server/ml/shadow-evaluation-maintenance.test.ts
 - `Paper-Only Safety Posture` --semantically_similar_to--> `Fail-Closed Paper Execution Gate`  [INFERRED] [semantically similar]
   README.md → docs/research-validation-suite.md
 - `Untouched Test AUC Promotion Bar` --semantically_similar_to--> `Strategy Tournament and Promotion Gates`  [INFERRED] [semantically similar]
@@ -286,6 +283,8 @@
   server/analytics/strategy-attribution.ts → shared/schema.ts
 - `AdaptiveThresholdOptions` --references--> `Trade`  [EXTRACTED]
   server/research/adaptive-thresholds.ts → shared/schema.ts
+- `replay()` --calls--> `dailyNavMetrics()`  [EXTRACTED]
+  work/allocation-screen/holdout.ts → server/backtest/etf-distance-pairs.ts
 
 ## Import Cycles
 - None detected.
@@ -294,415 +293,415 @@
 - **Controlled Restart Control Chain** — docs_controlled_restart_runbook_controlled_restart, docs_controlled_restart_runbook_pre_restart_reconciliation_gate, docs_controlled_restart_runbook_graceful_restart_lifecycle [EXTRACTED 1.00]
 - **Research-to-Paper Evidence Chain** — docs_research_validation_suite_source_aware_ingestion, docs_research_validation_suite_no_lookahead_availability, docs_research_validation_suite_strategy_sweeps, docs_research_validation_suite_strategy_tournament, docs_research_validation_suite_paper_execution_gate, docs_research_validation_suite_paper_validation, docs_research_validation_suite_live_readiness_governance [EXTRACTED 1.00]
 
-## Communities (263 total, 75 thin omitted)
+## Communities (263 total, 76 thin omitted)
 
 ### Community 0 - "cn"
 Cohesion: 0.03
-Nodes (145): AccordionContent, AccordionItem, AccordionTrigger, Alert, AlertDescription, AlertTitle, alertVariants, AlertDialogAction (+137 more)
+Nodes (146): AccordionContent, AccordionItem, AccordionTrigger, Alert, AlertDescription, AlertTitle, alertVariants, AlertDialogAction (+138 more)
 
 ### Community 1 - "trading-engine.ts"
 Cohesion: 0.02
-Nodes (128): getMarketIntelligenceSnapshot(), getRSRankings(), rankingsCache, RelativeStrengthRanking, clamp(), computeKellySizing(), deriveDynamicExitThresholds(), activeTradeSubmissionLocks (+120 more)
+Nodes (124): getMarketIntelligenceSnapshot(), getRSRankings(), rankingsCache, RelativeStrengthRanking, activeTradeSubmissionLocks, ALPACA_STOCK_REST_BATCH_SIZE, ALPACA_STOCK_STREAM_MAX_SYMBOLS, ALPACA_STOCK_STREAM_SYMBOLS (+116 more)
 
 ### Community 2 - "dashboard.tsx"
 Cohesion: 0.03
-Nodes (127): getUserEngineSnapshot(), requestUserEngineSnapshot(), addUtcDays(), alpacaCredsBodySchema, appendBackfillJobLog(), applyDashboardAccountToPortfolio(), backtestConfigSchema, backtestRunMatchesCandidate() (+119 more)
+Nodes (125): getUserEngineSnapshot(), requestUserEngineSnapshot(), addUtcDays(), alpacaCredsBodySchema, appendBackfillJobLog(), applyDashboardAccountToPortfolio(), backtestConfigSchema, backtestRunMatchesCandidate() (+117 more)
 
 ### Community 3 - "routes.ts"
 Cohesion: 0.02
 Nodes (115): PerplexityAttribution(), PopoverContent, AlpacaAdminStatus, AttributionBucket, AttributionInsight, AttributionReport, BotTradeRecord, CanadaPaperSummary (+107 more)
 
 ### Community 4 - "schema.ts"
+Cohesion: 0.04
+Nodes (17): buildFallbackRegimeSnapshot(), DbStorage, deleteByIds(), uniqueIds(), extractUnderlyingSymbolKey(), RunStrategySweepOptions, SweepResult, SignalHealth (+9 more)
+
+### Community 5 - "package.json"
 Cohesion: 0.03
 Nodes (102): DEFAULT_WEIGHTS, EQUITY_LIMIT, SQLITE_BUSY_RETRY_DELAYS_MS, agentRewards, alpacaCredentials, AlpacaCredentialsRow, backtestRuns, backtestTrainingExamples (+94 more)
 
-### Community 5 - "package.json"
-Cohesion: 0.04
-Nodes (12): buildFallbackRegimeSnapshot(), DbStorage, deleteByIds(), uniqueIds(), extractUnderlyingSymbolKey(), SignalHealthWindow, InsertBacktestTrainingExample, InsertExecutionCostProfile (+4 more)
-
 ### Community 6 - "DbStorage"
 Cohesion: 0.03
-Nodes (9): PreparedSignalSample, extractUnderlyingSymbolKey(), MemStorage, DeferredLiquidationRow, InsertSignal, ReconciliationLogRow, Signal, SignalHealthCacheRow (+1 more)
+Nodes (8): seedGoodContext(), extractUnderlyingSymbolKey(), MemStorage, DeferredLiquidationRow, InsertUser, ReconciliationLogRow, UserRow, UserTuningConfigRow
 
 ### Community 7 - "IStorage"
 Cohesion: 0.04
-Nodes (71): App(), AppRouter(), ThemeProvider(), AlpacaPaperBenchmarkPanel(), State, usd(), PaperSandboxPanel(), Snapshot (+63 more)
+Nodes (70): App(), AppRouter(), ThemeProvider(), AlpacaPaperBenchmarkPanel(), State, usd(), PaperSandboxPanel(), Snapshot (+62 more)
 
 ### Community 8 - "analytics.tsx"
 Cohesion: 0.04
-Nodes (27): ShadowEvaluationMaintenanceReport, SignalContext, EngineMaintenanceHealthCheck, MarketRegimeSnapshot, createStorage(), resolveSqlitePath(), MlReadinessStats, ShadowEvaluationMaintenanceStats (+19 more)
-
-### Community 9 - "MemStorage"
-Cohesion: 0.04
 Nodes (73): TopNav(), SelectContent, SelectItem, SelectLabel, SelectScrollDownButton, SelectScrollUpButton, SelectSeparator, SelectTrigger (+65 more)
 
-### Community 10 - "kronos-sidecar/app.py"
+### Community 9 - "MemStorage"
 Cohesion: 0.03
-Nodes (5): seedClosedTrade(), seedClosedTrade(), IStorage, InsertTrade, Trade
+Nodes (5): IStorage, InsertRegimeTransitionEvent, InsertTrade, RegimeTransitionEventRow, Trade
+
+### Community 10 - "kronos-sidecar/app.py"
+Cohesion: 0.05
+Nodes (52): dotenv, getAlpacaCredentialsForUserOrThrow(), hashPassword(), main(), prompt(), main(), main(), main() (+44 more)
 
 ### Community 11 - "alpaca-client.ts"
+Cohesion: 0.04
+Nodes (67): adjustSignalForTradeContext(), BACKFILL_DELAY_MS, BackfillCacheContext, BackfillReport, BackfillResult, backfillTradeFeatures(), BacktestFoldTrainingTrade, buildBackfillCacheContext() (+59 more)
+
+### Community 12 - "model-training.ts"
 Cohesion: 0.08
 Nodes (54): DataStatusPanel(), DataStatusPanelProps, jobLabel(), ResearchBackfillJob, ResearchDataStatusRow, statusClass(), DISABLED_STRATEGY_AUDIT, DisabledStrategiesPanel() (+46 more)
 
-### Community 12 - "model-training.ts"
-Cohesion: 0.06
-Nodes (57): appendGroupedTrade(), applyEntrySlippage(), applyExitSlippage(), averageDailyDollarVolume(), BacktestRunOptions, barDollarVolume(), buildExitReasonSummary(), buildGroupSummary() (+49 more)
-
 ### Community 13 - "charts.tsx"
-Cohesion: 0.07
-Nodes (45): ALFRED_DEFAULT_SERIES, asIso(), backfillPublicContext(), createPublicContextClients(), fetchJson(), fetchText(), fetchWithRetry(), gdeltTimestamp() (+37 more)
+Cohesion: 0.04
+Nodes (23): EngineMaintenanceHealthCheck, createStorage(), resolveSqlitePath(), MlReadinessStats, SignalAssetCount, BacktestTrainingExampleRow, ExternalApiKeysRow, HistoricalBarCacheRow (+15 more)
 
 ### Community 14 - "backtest-dmc-levels.ts"
+Cohesion: 0.07
+Nodes (40): BacktestStrategy, active(), ActiveStatus, buildSweepResponse(), inputKey(), normalizeSweepStartError(), snapshot(), stableJson() (+32 more)
+
+### Community 15 - "bar-backfill.ts"
+Cohesion: 0.06
+Nodes (56): ACCOUNT_CACHE_TTL_MS, accountCache, ALPACA_RETRY_BASE_MS, ALPACA_RETRY_MAX_ATTEMPTS, ALPACA_RETRY_MAX_MS, AlpacaAccount, AlpacaActivityFill, alpacaFetch() (+48 more)
+
+### Community 16 - "startTradingEngine"
 Cohesion: 0.06
 Nodes (46): model_promotions, model_promotions_user_promoted_at_idx, research_events, research_events_lookup_idx, research_events_unique_idx, research_market_bars, research_market_bars_availability_idx, research_market_bars_lookup_idx (+38 more)
 
-### Community 15 - "bar-backfill.ts"
-Cohesion: 0.07
-Nodes (55): EventContextLabel, AttributedPaperTrade, PaperOutcomeDriftReport, applyMaxWeightCap(), buildCandidates(), buildPortfolioAllocationReport(), clamp(), correlationSnapshot() (+47 more)
-
-### Community 16 - "startTradingEngine"
-Cohesion: 0.08
-Nodes (55): cancelOppositeSideOpenOrders(), getOpenOrdersForSymbol(), optionMidPrice(), submitOrder(), batchProcessTradeOutcomes(), processTradeOutcome(), updateModelPerformance(), calculateReward() (+47 more)
-
 ### Community 17 - "storage.ts"
-Cohesion: 0.09
-Nodes (49): addDaysYmd(), AutomationStatus, AutoNimPrefetchResult, AutoPromoteResult, AutoRetrainResult, AutoTrainingSummary, buildAutoBacktestConfig(), buildAutoWalkForwardConfig() (+41 more)
+Cohesion: 0.05
+Nodes (44): BacktestRegimeTrend, BacktestTradeOutcome, BacktestTradeSide, ExitReasonBacktestSummary, HistoricalBar, HourBacktestSummary, MonthlyBacktestSummary, WalkForwardFoldModelSummary (+36 more)
 
 ### Community 18 - "react"
 Cohesion: 0.07
-Nodes (37): dotenv, hashPassword(), main(), prompt(), main(), main(), main(), main() (+29 more)
+Nodes (53): applyEntrySlippage(), applyExitSlippage(), averageDailyDollarVolume(), barDollarVolume(), buildRegimeLabel(), buildReplayContext(), buildReplayContexts(), buildTimeline() (+45 more)
 
 ### Community 19 - "sweep-runner.ts"
-Cohesion: 0.06
-Nodes (48): buildCoefficientSummary(), buildSignalLearningSummary(), buildSignalReplayPage(), buildStrategySignalLabelConfig(), clamp(), clampNumber(), CLEAR_SIGNAL_MIN_SAMPLES, computeAuc() (+40 more)
+Cohesion: 0.05
+Nodes (49): CANONICAL_SIP_SOURCE, expectedSessionBars(), FetchBars, RegularSession, repairRegularSessions(), Store, bars(), half (+41 more)
 
 ### Community 20 - "signal-replayer.ts"
-Cohesion: 0.06
-Nodes (36): dailyNavMetrics(), HistoricalBar, fetchYahooAdjustedDailyBars(), FetchYahooDailyBarsOptions, finite(), mapYahooAdjustedDailyBars(), unixSeconds(), main() (+28 more)
+Cohesion: 0.08
+Nodes (54): cancelOppositeSideOpenOrders(), cancelOrder(), getOpenOrdersForSymbol(), submitOrder(), batchProcessTradeOutcomes(), processTradeOutcome(), updateModelPerformance(), calculateReward() (+46 more)
 
 ### Community 21 - "currentEngineUserId"
-Cohesion: 0.04
-Nodes (45): active, base, bond, closes, cut, Cycle, dates, equalSector (+37 more)
+Cohesion: 0.07
+Nodes (54): getRegimeAdjustedWeight(), isSentimentAligned(), activateCryptoBalanceGuard(), appendRegimeContext(), assessImmediateExecutionFeasibility(), buildDailyTradeTargetState(), buildTradeSubmissionLockKey(), buildTradingViewRuntimeNote() (+46 more)
 
 ### Community 22 - "backtest.tsx"
-Cohesion: 0.04
-Nodes (45): BACKFILL_DELAY_MS, BackfillCacheContext, BackfillReport, BackfillResult, BacktestFoldTrainingResult, BacktestFoldTrainingTrade, CALIBRATION_BUCKETS, CALIBRATION_REPORT_BUCKETS (+37 more)
+Cohesion: 0.08
+Nodes (50): addDaysYmd(), AutomationStatus, AutoNimPrefetchResult, AutoPromoteResult, AutoRetrainResult, AutoTrainingSummary, buildAutoBacktestConfig(), buildAutoWalkForwardConfig() (+42 more)
 
 ### Community 23 - "signal-learning.ts"
-Cohesion: 0.05
-Nodes (41): active, base, bond, close(), cut, dates, equalSector, equalWeights (+33 more)
+Cohesion: 0.06
+Nodes (34): clamp(), DEFAULT_CONFIG, detectModelDrift(), getLearningStatistics(), getModelAdaptationRecommendations(), getModelConfidence(), getModelPerformanceTrend(), getOnlineLearningConfig() (+26 more)
 
 ### Community 24 - "performance.ts"
 Cohesion: 0.06
-Nodes (46): ACCOUNT_CACHE_TTL_MS, accountCache, ALPACA_RETRY_BASE_MS, ALPACA_RETRY_MAX_ATTEMPTS, ALPACA_RETRY_MAX_MS, AlpacaAccount, AlpacaActivityFill, AlpacaOrder (+38 more)
+Nodes (48): buildCoefficientSummary(), buildSignalLearningSummary(), buildSignalReplayPage(), buildStrategySignalLabelConfig(), clamp(), clampNumber(), CLEAR_SIGNAL_MIN_SAMPLES, computeAuc() (+40 more)
 
 ### Community 25 - "types.ts"
+Cohesion: 0.04
+Nodes (45): active, base, bond, closes, cut, Cycle, dates, equalSector (+37 more)
+
+### Community 26 - "execution-cost-model.ts"
+Cohesion: 0.05
+Nodes (41): active, base, bond, close(), cut, dates, equalSector, equalWeights (+33 more)
+
+### Community 27 - "storage-types.ts"
 Cohesion: 0.07
 Nodes (43): RFC-7692, ws@^8.18.0, ws, getAlpacaCredentialsOrThrow(), AUTH_TIMEOUT_COOLDOWN_MS, clearTimer(), connectCryptoSocket(), CONNECTION_LIMIT_COOLDOWN_MS (+35 more)
 
-### Community 26 - "execution-cost-model.ts"
+### Community 28 - "regime-detector.ts"
 Cohesion: 0.07
 Nodes (38): ALL_RESEARCH_STRATEGIES, BreadthBar, BreadthRegime, BreadthSeriesBar, buildCurrentResearchMarketRegime(), computeBreadth(), CurrentResearchRegimeResponse, daysAgoIso() (+30 more)
 
-### Community 27 - "storage-types.ts"
+### Community 29 - "auto-runner.ts"
 Cohesion: 0.08
 Nodes (40): CouncilDecision, CouncilReview, CouncilReviewPanelProps, CouncilReviewResult, CouncilStatus, CouncilTournamentEvidence, decisionBadgeVariant(), formatTimestamp() (+32 more)
 
-### Community 28 - "regime-detector.ts"
-Cohesion: 0.04
-Nodes (46): dependencies, class-variance-authority@^0.7.1, date-fns@^3.6.0, dotenv@^17.3.1, drizzle-orm@^0.39.3, drizzle-zod@^0.7.0, embla-carousel-react@^8.6.0, express-session@^1.18.1 (+38 more)
-
-### Community 29 - "auto-runner.ts"
-Cohesion: 0.09
-Nodes (40): dayDiff(), EarningsPhase, eventContextLabels(), eventType(), EventWindowFlags, getEventsAsOf(), getEventWindowFlagsAsOf(), getNearestEarningsEventAsOf() (+32 more)
-
 ### Community 30 - "backtest-rayner-rsi-universe.ts"
+Cohesion: 0.09
+Nodes (40): activatePaperStrategy(), ActivatePaperStrategyInput, assertImmutableIbsActivation(), assertPaperCandidate(), assertPaperOnlyUser(), buildGateSnapshot(), buildPaperActivationConfig(), findStrategyEntry() (+32 more)
+
+### Community 31 - "alpaca-market-stream.ts"
+Cohesion: 0.04
+Nodes (44): dependencies, class-variance-authority@^0.7.1, dotenv@^17.3.1, drizzle-zod@^0.7.0, framer-motion@^11.13.1, @hookform/resolvers@^3.10.0, lucide-react@^0.453.0, memorystore@^1.6.7 (+36 more)
+
+### Community 32 - "sentiment-scorer.ts"
 Cohesion: 0.10
 Nodes (42): buildCurrentStreak(), buildDailyPnLSeries(), buildDailyReport(), buildPerformanceSummary(), buildRollingWinRateSeries(), buildStrategyBreakdown(), buildStrategyDaySummary(), buildTopBlockers() (+34 more)
 
-### Community 31 - "alpaca-market-stream.ts"
-Cohesion: 0.08
-Nodes (44): getRegimeAdjustedWeight(), isSentimentAligned(), activateCryptoBalanceGuard(), appendRegimeContext(), assessImmediateExecutionFeasibility(), buildDailyTradeTargetState(), buildTradeSubmissionLockKey(), buildTradingViewRuntimeNote() (+36 more)
-
-### Community 32 - "sentiment-scorer.ts"
+### Community 33 - "tournament.ts"
 Cohesion: 0.08
 Nodes (42): addIndicators(), addUtcDays(), aggregate(), AggregateSummary, averageDollarVolume(), buildLevels(), chooseSignal(), DailyBar (+34 more)
 
-### Community 33 - "tournament.ts"
+### Community 34 - "devDependencies"
 Cohesion: 0.08
 Nodes (41): addIndicators(), addUtcDays(), aggregate(), AggregateSummary, buildDateMap(), DailyBar, DataSource, dateOnly() (+33 more)
 
-### Community 34 - "devDependencies"
+### Community 35 - "index.ts"
 Cohesion: 0.06
 Nodes (36): active(), Bar, benchmarkPrices, benchmarkRaw, beta(), candidateTargets(), changedWeeks(), cut (+28 more)
 
-### Community 35 - "index.ts"
-Cohesion: 0.07
-Nodes (26): express@^5.0.1, drizzle-kit@^0.31.8, vite@^7.3.0, @vitejs/plugin-react@^4.7.0, drizzle-kit, express, vite, @vitejs/plugin-react (+18 more)
-
 ### Community 36 - "diversification.ts"
-Cohesion: 0.05
-Nodes (40): devDependencies, autoprefixer@^10.4.20, cross-env@^10.1.0, esbuild@^0.25.0, postcss@^8.4.47, tailwindcss@^3.4.17, @tailwindcss/typography@^0.5.15, @tailwindcss/vite@^4.1.18 (+32 more)
+Cohesion: 0.06
+Nodes (30): dailyNavMetrics(), seed(), benchmark(), random(), spyBuyHold(), Baseline, Block, main() (+22 more)
 
 ### Community 37 - "live-readiness.test.ts"
-Cohesion: 0.07
-Nodes (32): CANONICAL_SIP_SOURCE, expectedSessionBars(), FetchBars, RegularSession, repairRegularSessions(), Store, bars(), half (+24 more)
-
-### Community 38 - "macro-regime.ts"
 Cohesion: 0.09
 Nodes (30): addDaysIso(), backfillFredMacroSnapshots(), BackfillMacroInput, BackfillMacroReport, buildMacroSnapshots(), dateOnlyIso(), defaultFredClient(), envFlag() (+22 more)
 
+### Community 38 - "macro-regime.ts"
+Cohesion: 0.09
+Nodes (34): activationTradeWindow(), buildBucketDrift(), buildPaperOutcomeDriftReport(), driftPct(), evaluateAutoPause(), evaluateDrift(), EVENT_CONTEXTS, extractWalkForwardGuardMetrics() (+26 more)
+
 ### Community 39 - "kronos-client.ts"
+Cohesion: 0.09
+Nodes (37): applyMaxWeightCap(), buildCandidates(), buildPortfolioAllocationReport(), clamp(), correlationSnapshot(), costPenaltyPerTrade(), DEFAULT_PORTFOLIO_ALLOCATION_CAPS, evaluateFailures() (+29 more)
+
+### Community 40 - "portfolio-allocation.ts"
 Cohesion: 0.09
 Nodes (38): analyzeSentiment(), analyzeText(), BEARISH_WORDS, buildArticleDigest(), buildArticleText(), buildFinbertCacheSubject(), buildKeywordSentiment(), buildNimSentimentPrompt() (+30 more)
 
-### Community 40 - "portfolio-allocation.ts"
+### Community 41 - "public-context-backfill.ts"
+Cohesion: 0.05
+Nodes (38): devDependencies, autoprefixer@^10.4.20, cross-env@^10.1.0, postcss@^8.4.47, tailwindcss@^3.4.17, @tailwindcss/typography@^0.5.15, @tailwindcss/vite@^4.1.18, tsx@^4.20.5 (+30 more)
+
+### Community 42 - "macro-backfill.ts"
 Cohesion: 0.12
 Nodes (32): buildCryptoSnapshot(), buildSummary(), buildUnavailableCryptoSnapshot(), COINGECKO_TIMEOUT_MS, CoinGeckoGlobalResponse, getCryptoRegimeFeatureValues(), getCryptoRegimeSnapshot(), nullableRound() (+24 more)
 
-### Community 41 - "public-context-backfill.ts"
+### Community 43 - "paper-outcome-drift.ts"
 Cohesion: 0.08
 Nodes (35): averageTrueRangePct(), CheckSignalParams, checkSignalWithKronos(), clamp(), DEFAULT_CONFIG, deterministicKronosResponse(), disabledCheck(), evaluateKronosResponse() (+27 more)
-
-### Community 42 - "macro-backfill.ts"
-Cohesion: 0.09
-Nodes (28): clampInt(), idKey(), readShadowEvaluationSamplingConfig(), SampleEntry, sampleKey(), ShadowEvaluationSampler, ShadowEvaluationSamplingConfig, base (+20 more)
-
-### Community 43 - "paper-outcome-drift.ts"
-Cohesion: 0.09
-Nodes (31): calculateSectorExposure(), calculateThemeExposure(), checkDiversification(), DEFAULT_CONSTRAINTS, DiversificationConstraints, DiversificationResult, getAllowedSectorsForSymbol(), getDiversificationRecommendations() (+23 more)
 
 ### Community 44 - "scripts"
 Cohesion: 0.05
 Nodes (31): base, close(), controls, cut, dates, evidence, flags, gates (+23 more)
 
 ### Community 45 - "use-toast.ts"
-Cohesion: 0.07
-Nodes (33): seed(), adjusted, Bar, byTimestamp, [calendarFile, priceFile, output], calendarRaw, compact(), cut (+25 more)
-
-### Community 46 - "event-backfill.ts"
-Cohesion: 0.09
-Nodes (36): NimModelConfig, backtestMetrics(), buildCouncilReviewKey(), canonicalHash(), canonicalJson(), coolingDownRoles(), CouncilEvidenceSource, CouncilInputProvenance (+28 more)
-
-### Community 47 - "tradingview-hybrid.ts"
 Cohesion: 0.09
 Nodes (22): seedCostsAndTelemetry(), seedPortfolioReport(), seedSweep(), seedTournament(), seedValidation(), seedActivation(), seedCostAndTelemetry(), seedDaily() (+14 more)
 
-### Community 48 - "qqe-ssl-hybrid.ts"
+### Community 46 - "event-backfill.ts"
 Cohesion: 0.12
-Nodes (31): alpacaFetch(), getAccount(), getCachedValue(), getEquityCalendar(), getMarketClock(), getOrder(), getOrders(), getPositions() (+23 more)
+Nodes (30): getAccount(), getCachedValue(), getEquityCalendar(), getMarketClock(), getOrder(), getOrders(), getPositions(), getStockSnapshots() (+22 more)
 
-### Community 49 - "evidence-export.ts"
-Cohesion: 0.09
-Nodes (27): buildDailyResearchReport(), computeHealth(), DailyResearchHealth, DailyResearchReportResult, DailyResearchStep, DailyResearchStepStatus, getLatestDailyResearchReport(), latestReportsByActivation() (+19 more)
-
-### Community 50 - "historical-fetcher.ts"
+### Community 47 - "tradingview-hybrid.ts"
 Cohesion: 0.10
-Nodes (29): analyzeResearchBars(), buildDataQualityReport(), buildReportOnly(), DataQualityIssue, DataQualityRunInput, DataQualitySourceStatus, DataQualityStatus, DataQualityStorage (+21 more)
+Nodes (34): NimModelConfig, backtestMetrics(), coolingDownRoles(), CouncilEvidenceSource, CouncilInputProvenance, CouncilProviderOutcome, CouncilReviewError, CouncilReviewStorage (+26 more)
 
-### Community 51 - "ensemble-predictor.ts"
+### Community 48 - "qqe-ssl-hybrid.ts"
 Cohesion: 0.12
 Nodes (27): buildResearchEvent(), addDays(), BackfillEventsInput, BackfillEventsReport, backfillResearchEvents(), buildManualMacroEvents(), createFinnhubEarningsClient(), createFmpEarningsClient() (+19 more)
 
-### Community 52 - "canada-paper-trading.ts"
+### Community 49 - "evidence-export.ts"
 Cohesion: 0.11
 Nodes (28): addSourceMetadata(), AlpacaResearchBarClient, assetTypeForSymbol(), backfillAlpacaResearchBars(), BackfillBarsFailure, BackfillBarsInput, BackfillBarsReport, BackfillBarsSymbolResult (+20 more)
 
-### Community 53 - "nim-client.ts"
-Cohesion: 0.06
-Nodes (33): cmdk@^1.1.1, input-otp@^1.4.2, memorystore@^1.6.7, passport@^0.7.0, pg@^8.16.3, @radix-ui/react-avatar@^1.1.4, @radix-ui/react-menubar@^1.1.7, @radix-ui/react-select@^2.1.7 (+25 more)
-
-### Community 54 - "scheduled-engine-maintenance.ts"
+### Community 50 - "historical-fetcher.ts"
 Cohesion: 0.06
 Nodes (34): scripts, build, check, db:push, dev, dev:backtest, ops:pre-restart-check, ops:resolve-reviewed-reconciliation (+26 more)
 
-### Community 55 - "torontoTodayYmd"
-Cohesion: 0.14
-Nodes (31): CanadaConfig, canadaExchange(), DEFAULT_CANADA_WATCHLIST, displayCanadaSymbol(), getCanadaConfig(), normalizeCanadaSymbol(), parseBooleanEnv(), parseFloatEnv() (+23 more)
+### Community 51 - "ensemble-predictor.ts"
+Cohesion: 0.10
+Nodes (26): buildDailyResearchReport(), computeHealth(), DailyResearchHealth, DailyResearchReportResult, DailyResearchStep, DailyResearchStepStatus, getLatestDailyResearchReport(), latestReportsByActivation() (+18 more)
 
-### Community 56 - "nim-feature-generator.ts"
-Cohesion: 0.12
-Nodes (31): activationTradeWindow(), buildBucketDrift(), buildPaperOutcomeDriftReport(), driftPct(), evaluateAutoPause(), evaluateDrift(), EVENT_CONTEXTS, extractWalkForwardGuardMetrics() (+23 more)
+### Community 52 - "canada-paper-trading.ts"
+Cohesion: 0.07
+Nodes (30): adjusted, Bar, byTimestamp, [calendarFile, priceFile, output], calendarRaw, compact(), cut, dates (+22 more)
 
-### Community 57 - "cleanup.ts"
+### Community 53 - "nim-client.ts"
+Cohesion: 0.08
+Nodes (19): express@^5.0.1, drizzle-kit@^0.31.8, esbuild@^0.25.0, vite@^7.3.0, @vitejs/plugin-react@^4.7.0, drizzle-kit, esbuild, express (+11 more)
+
+### Community 54 - "scheduled-engine-maintenance.ts"
 Cohesion: 0.13
 Nodes (27): Bars, BASE_COSTS, BASE_RULES, Costs, Etf, ETF_UNIVERSE, Exit, Fold (+19 more)
 
-### Community 58 - "live-readiness.ts"
-Cohesion: 0.12
-Nodes (26): TrendExitSimulation, BacktestResultSummary, BacktestTrade, envBackup, canPromoteModelToLive(), modelControlsLiveEntries(), allowedMacroRegimes(), average() (+18 more)
+### Community 55 - "torontoTodayYmd"
+Cohesion: 0.14
+Nodes (30): CanadaConfig, canadaExchange(), DEFAULT_CANADA_WATCHLIST, displayCanadaSymbol(), getCanadaConfig(), normalizeCanadaSymbol(), parseBooleanEnv(), parseFloatEnv() (+22 more)
 
-### Community 59 - "data-quality.ts"
+### Community 56 - "nim-feature-generator.ts"
 Cohesion: 0.11
 Nodes (27): buildDashboardMlPayload(), buildShadowSummaryPayload(), DEFAULT_CRYPTO_WATCHLIST, DEFAULT_STOCK_WATCHLIST, buildSignalLabelQualitySummary(), ShadowPromotionGate, ShadowSummary, summarizeShadowEvaluations() (+19 more)
 
-### Community 60 - "evidence-diff.ts"
+### Community 57 - "cleanup.ts"
 Cohesion: 0.10
 Nodes (29): archivePayload(), artifact(), collectExportFiles(), cutoffIso(), DEFAULT_RESEARCH_RETENTION_POLICY, groupPush(), keepNewestAndFilter(), parseJson() (+21 more)
 
-### Community 61 - "sweep-recovery.ts"
+### Community 58 - "live-readiness.ts"
 Cohesion: 0.10
-Nodes (30): calculateQqeSeries(), centerOnFifty(), clamp(), combineNullableSeries(), computeConfluenceBias(), computeEma(), computeHma(), computeJma() (+22 more)
+Nodes (31): calculateQqeSeries(), centerOnFifty(), clamp(), combineNullableSeries(), computeConfluenceBias(), computeEma(), computeHma(), computeJma() (+23 more)
+
+### Community 59 - "data-quality.ts"
+Cohesion: 0.07
+Nodes (30): above, ad, adN, agg, benchmark, bond, breadth, byTimestamp (+22 more)
+
+### Community 60 - "evidence-diff.ts"
+Cohesion: 0.06
+Nodes (31): clsx@^2.1.1, connect-pg-simple@^10.0.0, date-fns@^3.6.0, passport-local@^1.0.0, @radix-ui/react-checkbox@^1.1.5, @radix-ui/react-progress@^1.1.3, @radix-ui/react-radio-group@^1.2.4, @radix-ui/react-scroll-area@^1.2.4 (+23 more)
+
+### Community 61 - "sweep-recovery.ts"
+Cohesion: 0.11
+Nodes (27): analyzeResearchBars(), buildDataQualityReport(), buildReportOnly(), DataQualityIssue, DataQualityRunInput, DataQualitySourceStatus, DataQualityStatus, DataQualityStorage (+19 more)
 
 ### Community 62 - "App.tsx"
+Cohesion: 0.13
+Nodes (29): buildCandidateLeaderboard(), buildEvidenceDiffReport(), buildEvidenceSnapshot(), CandidateLeaderboardEntry, CandidateLeaderboardReport, candidateStatusChanges(), candidateStatuses(), candidateTrend() (+21 more)
+
+### Community 63 - "engine-manager.ts"
+Cohesion: 0.10
+Nodes (26): applyCalibratedCostToTrade(), buildPayload(), buildTelemetryObservation(), CostObservation, CostProfilePayload, ExecutionCostModelConfig, ExecutionCostModelMode, executionCostReportForUi() (+18 more)
+
+### Community 64 - "signal-shadow-report.ts"
 Cohesion: 0.11
 Nodes (22): maybeResolveMlPrediction(), applyNimFeatureScaler(), clamp(), ML_PREDICTION_THRESHOLD, NIM_FEATURE_KEYS, parseModelMetadata(), predictSignalProbability(), predictSignalProbabilityFromModel() (+14 more)
 
-### Community 63 - "engine-manager.ts"
+### Community 65 - "pre-restart-check.ts"
 Cohesion: 0.13
 Nodes (17): configuredModel(), DEFAULT_NIM_MODELS, hasAnyNimApiKey(), intEnv(), KeyState, NIM_MODELS, NimClient, nimClient (+9 more)
 
-### Community 64 - "signal-shadow-report.ts"
-Cohesion: 0.14
-Nodes (28): buildCandidateLeaderboard(), buildEvidenceDiffReport(), buildEvidenceSnapshot(), CandidateLeaderboardEntry, CandidateLeaderboardReport, candidateStatusChanges(), candidateStatuses(), candidateTrend() (+20 more)
-
-### Community 65 - "pre-restart-check.ts"
-Cohesion: 0.07
-Nodes (24): candidate, evidence, hash, raw, request, summary, Baseline, Block (+16 more)
-
 ### Community 66 - "getStockBarsRange"
-Cohesion: 0.18
-Nodes (27): getCryptoSnapshots(), StockBar, applyStreamTickToCrypto(), applyStreamTickToStock(), buildRaynerFallbackPriceData(), fetchAndCachePrices(), getRaynerExecutionPriceData(), calculateATR() (+19 more)
+Cohesion: 0.11
+Nodes (20): AlpacaPosition, BuildPreRestartCheckOptions, buildPreRestartCheckReport(), defaultLogPath(), isCryptoDust(), normalizeBrokerPosition(), normalizeDbPositions(), NormalizedBrokerPosition (+12 more)
 
 ### Community 67 - "fetchAndCachePrices"
 Cohesion: 0.12
 Nodes (25): AlphaVantageQuarterlyEarnings, classifyEarningsGuidance(), EarningsCalendarFetchOptions, EarningsCalendarRecord, earningsEventTime(), EarningsGuidance, fetchAlphaVantageEarningsCalendar(), GuidanceInputs (+17 more)
 
 ### Community 68 - "trend-following-pullback.ts"
-Cohesion: 0.14
-Nodes (28): averageNimFeatures(), buildHeadlinesPrompt(), buildMacroFallbackStance(), buildMacroSnapshotString(), CacheEntry, cacheGet(), cacheSet(), clamp() (+20 more)
-
-### Community 69 - "stacking-learner.ts"
 Cohesion: 0.12
 Nodes (24): checkSignalHealthAfterRestart(), clampInt(), completedScheduleKeys, computeNextRunAt(), DEFAULT_TIMES, EngineMaintenanceRun, formatError(), getScheduledEngineMaintenanceState() (+16 more)
 
-### Community 70 - "signal-shadow-scheduler.ts"
+### Community 69 - "stacking-learner.ts"
 Cohesion: 0.15
 Nodes (23): DailyResearchReport, DataQualityReport, EvidenceSnapshot, buildEvidenceExportBundle(), bulletList(), EvidenceExportBundle, EvidenceExportStorage, idList() (+15 more)
 
+### Community 70 - "signal-shadow-scheduler.ts"
+Cohesion: 0.19
+Nodes (26): StockBar, applyStreamTickToCrypto(), applyStreamTickToStock(), buildRaynerFallbackPriceData(), fetchAndCachePrices(), getRaynerExecutionPriceData(), calculateATR(), calculateBollinger() (+18 more)
+
 ### Community 71 - "daily-report.ts"
-Cohesion: 0.11
-Nodes (19): AlpacaPosition, BuildPreRestartCheckOptions, buildPreRestartCheckReport(), defaultLogPath(), isCryptoDust(), normalizeBrokerPosition(), normalizeDbPositions(), NormalizedBrokerPosition (+11 more)
+Cohesion: 0.15
+Nodes (27): averageNimFeatures(), buildHeadlinesPrompt(), buildMacroFallbackStance(), buildMacroSnapshotString(), CacheEntry, cacheGet(), cacheSet(), clamp() (+19 more)
 
 ### Community 72 - "strategy-pipeline.ts"
+Cohesion: 0.15
+Nodes (25): ALFRED_DEFAULT_SERIES, createPublicContextClients(), fetchJson(), fetchText(), fetchWithRetry(), gdeltTimestamp(), inWindow(), mapAlfredObservations() (+17 more)
+
+### Community 73 - "paper-activation.ts"
 Cohesion: 0.13
 Nodes (25): ACTIVE_STATUSES, closeIncompleteVariants(), completedVariantCount(), getSweepRecoveryConfig(), isStale(), LogFn, parseBooleanEnv(), parseIntEnv() (+17 more)
 
-### Community 73 - "paper-activation.ts"
+### Community 74 - "ibs-daily-mean-reversion.ts"
 Cohesion: 0.11
 Nodes (13): CircuitBreaker, CircuitBreakerCheck, CircuitBreakerConfig, CircuitStatus, computeDailyLossAmount(), computeDailyLossPct(), DEFAULT_CONFIG, describeBlockedReason() (+5 more)
 
-### Community 75 - "rayner-rsi-pullback.ts"
-Cohesion: 0.09
-Nodes (18): getAlpacaCredentialsForUserOrThrow(), getCryptoBars(), getCryptoBarsRange(), getStockBars(), getStockBarsRange(), mergeBarPayload(), RateLimiter, sortBarMapOldestFirst() (+10 more)
-
 ### Community 76 - "tuning-config.ts"
+Cohesion: 0.13
+Nodes (23): AutoBacktestState, ActiveBacktestJob, activeJobs, buildInitialProgress(), buildSummaryJson(), cancelBacktestRun(), getBacktestJobStatus(), getCancellationError() (+15 more)
+
+### Community 77 - "strategy-research-council.ts"
 Cohesion: 0.15
 Nodes (23): EffectiveSignalDirection, getEffectiveSignalDirection(), isEffectivelyActionableSignal(), SignalOutcomeVerdict, average(), bucketBy(), buildBucket(), buildSignalShadowReport() (+15 more)
 
-### Community 77 - "strategy-research-council.ts"
-Cohesion: 0.11
-Nodes (23): isRaynerEntrySignal(), RaynerIndicatorBar, advancePaperSandbox(), config, configHash, dayOffset(), eastern, easternDate() (+15 more)
-
 ### Community 78 - "strategy-attribution.ts"
 Cohesion: 0.14
-Nodes (22): raynerExitSignal(), addDays(), adjustedRow(), dateOnly(), eventFromPayload(), evolveObservation(), freshPayload(), hasLongDailyGap() (+14 more)
+Nodes (24): clearScheduledRestart(), computeRestartDelayMs(), EngineLifecycleState, engines, engineStates, EngineStatus, ensureCleanupHandlers(), cleanup() (+16 more)
 
 ### Community 79 - "backtest/opening-range-breakout.ts"
 Cohesion: 0.14
-Nodes (23): clearScheduledRestart(), computeRestartDelayMs(), EngineLifecycleState, engines, engineStates, EngineStatus, ensureCleanupHandlers(), cleanup() (+15 more)
+Nodes (22): atr(), HybridConfig, makeTrade(), normalizeQqeSslHybridConfig(), nyFormatter, OpenPosition, ProgressHandler, regularSessionBars() (+14 more)
 
 ### Community 80 - "signal-gate-recommendations.ts"
-Cohesion: 0.11
-Nodes (18): vitest, averageExposure(), buildIbsTournamentBaselines(), BuyAndHoldBaseline, ibs(), IbsTournamentBaselines, percentile(), performanceFromReturns() (+10 more)
+Cohesion: 0.12
+Nodes (22): evaluateResearchExecutionSafety(), normalizeSymbol(), SafetyDecision, SafetyOrderIntent, SafetyPortfolioState, SafetyRulesConfig, assessCorrelationRisk(), calculateCorrelationFromPrices() (+14 more)
 
 ### Community 81 - "strategy-health.ts"
-Cohesion: 0.15
-Nodes (22): AutoBacktestState, ActiveBacktestJob, activeJobs, buildInitialProgress(), buildSummaryJson(), cancelBacktestRun(), getBacktestJobStatus(), getCancellationError() (+14 more)
+Cohesion: 0.11
+Nodes (22): RaynerIndicatorBar, advancePaperSandbox(), config, configHash, dayOffset(), eastern, easternDate(), easternIso() (+14 more)
 
 ### Community 82 - "portfolio-allocation.test.ts"
-Cohesion: 0.09
-Nodes (6): RunStrategySweepOptions, SweepResult, InsertStrategySweepRun, InsertStrategySweepVariant, StrategySweepRunRow, StrategySweepVariantRow
+Cohesion: 0.16
+Nodes (20): adx(), ema(), ibs(), isTrendPullbackSignal(), makeTrade(), mean(), normalizeTrendFollowingConfig(), OpenPosition (+12 more)
 
 ### Community 83 - "order-telemetry.ts"
-Cohesion: 0.14
-Nodes (14): active(), ActiveStatus, buildSweepResponse(), inputKey(), normalizeSweepStartError(), snapshot(), stableJson(), SweepJobError (+6 more)
+Cohesion: 0.15
+Nodes (21): addDays(), adjustedRow(), dateOnly(), eventFromPayload(), evolveObservation(), freshPayload(), hasLongDailyGap(), isFinitePositive() (+13 more)
 
 ### Community 84 - "paper-execution-gate.ts"
-Cohesion: 0.09
-Nodes (22): Bar, benchmark(), benchmarkBase, benchmarkHoldout, [calendarPath, outputPath], calendarRaw, CandidateName, candidates (+14 more)
-
-### Community 85 - "backtest/relative-strength-rotation.ts"
 Cohesion: 0.20
 Nodes (11): auc_or_none(), choose_params(), chronological_split(), config_for_dataset(), EvalConfig, evaluate(), load_rows(), main() (+3 more)
 
-### Community 86 - "strategy-gates.ts"
-Cohesion: 0.13
-Nodes (19): zod@^3.24.2, zod, NimRole, askCouncilModel(), CouncilModelClient, decisionSchema, enforceResearchGates(), extractJsonObject() (+11 more)
-
-### Community 87 - "prepareTrainingDataset"
+### Community 85 - "backtest/relative-strength-rotation.ts"
 Cohesion: 0.18
 Nodes (21): addDays(), addYears(), completeDailyResearchRows(), fetchHistoricalDataset(), fetchHistoricalRange(), fetchRangeFromAlpaca(), fetchWatchlistHistory(), getOrFetchRange() (+13 more)
 
-### Community 88 - "trainLogisticModel"
+### Community 86 - "strategy-gates.ts"
+Cohesion: 0.16
+Nodes (22): BacktestResult, WalkForwardReport, EventRiskLevel, IbsTournamentBaselines, PromotionGates, adaptRunResult(), buildEventContextLookupForTrades(), buildMacroRegimeLookupForTrades() (+14 more)
+
+### Community 87 - "prepareTrainingDataset"
 Cohesion: 0.14
 Nodes (15): seedSignal(), clampInt(), DEFAULT_STATUSES, getSignalShadowScheduler(), Labeler, readSignalShadowSchedulerConfigFromEnv(), SignalShadowFreshnessStatus, SignalShadowScheduler (+7 more)
+
+### Community 88 - "trainLogisticModel"
+Cohesion: 0.16
+Nodes (21): getLatestDataQualityReport(), buildLiveReadinessReport(), candidateStatus(), evaluateCandidate(), findSweepVariant(), getLatestLiveReadinessReport(), latestReportsByActivation(), LiveReadinessStorage (+13 more)
 
 ### Community 89 - "pairs-correlation.ts"
 Cohesion: 0.17
 Nodes (22): assertCandidateStrategy(), buildStrategyPipeline(), candidateFor(), CANDIDATES, CandidateStrategyName, countBars(), daysAgoIso(), DEFAULT_DAILY_SYMBOLS (+14 more)
 
 ### Community 90 - "compilerOptions"
-Cohesion: 0.17
-Nodes (19): buildBaseConfig(), buildSweepVariants(), complexityPenalty(), defaultValidationRunner(), defaultWalkForwardConfig(), expandParameterGrid(), normalizeDate(), normalizeSymbols() (+11 more)
-
-### Community 91 - "Fail-Closed Paper Execution Gate"
-Cohesion: 0.14
-Nodes (22): assessIbsEntryEligibility(), attestIbsPaperActivation(), completedDailyBars(), computeIbs(), determineIbsExit(), IBS_DAILY_BACKTEST_RUN_ID, IBS_DAILY_EMERGENCY_STOP_PCT, IBS_DAILY_ENTRY_THRESHOLD (+14 more)
-
-### Community 92 - "daily-etf-mean-reversion.ts"
 Cohesion: 0.19
 Nodes (14): _atr_pct(), Bar, check_signal(), CheckSignalRequest, CheckSignalResponse, _deterministic_forecast(), _finite(), forecast() (+6 more)
 
-### Community 93 - "engine-worker.ts"
-Cohesion: 0.15
-Nodes (20): fetchStoredResearchBars(), addMinutes(), buildOpeningRangeBreakoutTrades(), ETF_WITHOUT_EARNINGS, hasRequiredCoverage(), makeTrade(), mean(), normalizeBars() (+12 more)
+### Community 91 - "Fail-Closed Paper Execution Gate"
+Cohesion: 0.18
+Nodes (20): addDays(), applyEntrySlippage(), applyExitSlippage(), buildFoldWindows(), buildRaynerIndicatorBars(), dateOnly(), isRaynerEntrySignal(), loadDailyBars() (+12 more)
 
-### Community 94 - "online-learning.ts"
-Cohesion: 0.17
-Nodes (18): adx(), ema(), ibs(), isTrendPullbackSignal(), makeTrade(), mean(), normalizeTrendFollowingConfig(), OpenPosition (+10 more)
-
-### Community 95 - "components.json"
+### Community 92 - "daily-etf-mean-reversion.ts"
 Cohesion: 0.19
 Nodes (19): average(), bucketMetrics(), durationMs(), eventLabels(), groupBy(), latestOrderTelemetrySnapshot(), normalizeBrokerOrderTelemetry(), orderSlippageBps() (+11 more)
 
-### Community 96 - "auth.ts"
+### Community 93 - "engine-worker.ts"
+Cohesion: 0.18
+Nodes (20): allowedMacroRegimes(), average(), buildStrategyTournamentReport(), computeExposureTimePct(), countPositiveFolds(), DEFAULT_PROMOTION_GATES, emptyMacroPerformance(), evaluatePromotion() (+12 more)
+
+### Community 94 - "online-learning.ts"
 Cohesion: 0.09
 Nodes (20): base, benchmark, byDate, controls, dataFile, Day, [directory,calendarFile,key,host], eligible (+12 more)
 
-### Community 97 - "canada-market-data.ts"
+### Community 95 - "components.json"
+Cohesion: 0.14
+Nodes (17): zod@^3.24.2, zod, NimRole, askCouncilModel(), CouncilModelClient, decisionSchema, enforceResearchGates(), extractJsonObject() (+9 more)
+
+### Community 96 - "auth.ts"
 Cohesion: 0.15
 Nodes (20): aggregateBuckets(), AttributionInsight, AttributionRegime, BucketAccumulator, buildAttributionReport(), buildInsights(), ClassifiedTrade, classifyTradesByRegime() (+12 more)
 
+### Community 97 - "canada-market-data.ts"
+Cohesion: 0.15
+Nodes (19): addMinutes(), buildOpeningRangeBreakoutTrades(), ETF_WITHOUT_EARNINGS, hasRequiredCoverage(), makeTrade(), mean(), normalizeBars(), normalizedSymbols() (+11 more)
+
 ### Community 98 - "UserRow"
-Cohesion: 0.18
-Nodes (19): addDays(), applyEntrySlippage(), applyExitSlippage(), buildFoldWindows(), buildRaynerIndicatorBars(), dateOnly(), loadDailyBars(), makeEntryIso() (+11 more)
+Cohesion: 0.13
+Nodes (13): clampInt(), idKey(), readShadowEvaluationSamplingConfig(), SampleEntry, sampleKey(), ShadowEvaluationSampler, ShadowEvaluationSamplingConfig, base (+5 more)
 
 ### Community 99 - "strategy-evaluator.ts"
-Cohesion: 0.18
-Nodes (20): BacktestResult, WalkForwardReport, EventRiskLevel, DEFAULT_PROMOTION_GATES, PromotionGates, adaptRunResult(), buildEventContextLookupForTrades(), buildMacroRegimeLookupForTrades() (+12 more)
+Cohesion: 0.17
+Nodes (19): buildCandidateRules(), CandidateRule, candidateScoreRows(), chunkFolds(), classify(), formatMetrics(), main(), maxDrawdownFromPnl() (+11 more)
 
 ### Community 100 - "form.tsx"
-Cohesion: 0.16
-Nodes (19): buildLiveReadinessReport(), candidateStatus(), evaluateCandidate(), findSweepVariant(), latestReportsByActivation(), LiveReadinessCandidateReport, LiveReadinessStorage, mergeStatus() (+11 more)
-
-### Community 101 - "backtest-rayner-rsi-pullback.ts"
 Cohesion: 0.12
 Nodes (6): features(), health(), load_model(), predict(), PredictRequest, PredictResponse
 
+### Community 101 - "backtest-rayner-rsi-pullback.ts"
+Cohesion: 0.13
+Nodes (15): vitest, bucket(), seedPaperCandidate(), tournamentEntry(), tournamentReport(), canPromoteModelToLive(), modelControlsLiveEntries(), PRELIVE_CHECKLIST_LABELS (+7 more)
+
 ### Community 102 - "vitest"
-Cohesion: 0.15
-Nodes (20): MlFeatureVector, KronosSignalCheck, KronosSnapshot, ReconstructedTradeFeatures, MlPrediction, SignalOpportunityShadowPrediction, StackingTrainingExample, ibsAuditPayload() (+12 more)
+Cohesion: 0.10
+Nodes (3): PreparedSignalSample, InsertSignal, Signal
 
 ### Community 103 - "canada-indicators.ts"
 Cohesion: 0.15
@@ -718,263 +717,267 @@ Nodes (17): Command, CommandDialog(), CommandEmpty, CommandGroup, CommandInput, 
 
 ### Community 106 - "research-backfill-earnings.ts"
 Cohesion: 0.19
-Nodes (16): buildDailyNavCurve(), ibs(), isDailyEtfMeanReversionEntrySignal(), isDailyEtfMeanReversionExitSignal(), makeTrade(), MeanReversionConfig, MeanReversionStrategy, monthPositions() (+8 more)
-
-### Community 107 - "carousel.tsx"
-Cohesion: 0.20
-Nodes (16): atr(), HybridConfig, makeTrade(), normalizeQqeSslHybridConfig(), nyFormatter, OpenPosition, ProgressHandler, regularSessionBars() (+8 more)
-
-### Community 108 - "weight-recommender.ts"
-Cohesion: 0.19
 Nodes (16): buildRelativeStrengthCandidates(), dailyReturns(), makeTrade(), mean(), movingAverage(), normalizeRelativeStrengthConfig(), OpenPosition, ProgressHandler (+8 more)
 
-### Community 109 - "training-generator.ts"
-Cohesion: 0.17
-Nodes (14): calculateAgreement(), calculateStackingPrediction(), calculateVariance(), clamp(), createDefaultStackingModel(), DEFAULT_STACKING_WEIGHTS, generateStackingPrediction(), generateStackingRationale() (+6 more)
-
-### Community 110 - "risk-parity.ts"
-Cohesion: 0.21
-Nodes (16): activatePaperStrategy(), ActivatePaperStrategyInput, assertImmutableIbsActivation(), assertPaperCandidate(), assertPaperOnlyUser(), buildGateSnapshot(), buildPaperActivationConfig(), findStrategyEntry() (+8 more)
-
-### Community 111 - "strategy-allocator.ts"
+### Community 107 - "carousel.tsx"
 Cohesion: 0.15
 Nodes (19): assessConfiguredStrategyGate(), assessStrictMomentum(), createGateCounters(), DEFAULT_EXCLUDED_SYMBOLS, GATE_COUNTER_KEYS, GateCounterKey, GateCounters, GateDirection (+11 more)
 
-### Community 112 - "news-aggregator.ts"
+### Community 108 - "weight-recommender.ts"
+Cohesion: 0.20
+Nodes (15): buildDailyNavCurve(), ibs(), isDailyEtfMeanReversionEntrySignal(), isDailyEtfMeanReversionExitSignal(), makeTrade(), MeanReversionConfig, MeanReversionStrategy, monthPositions() (+7 more)
+
+### Community 109 - "training-generator.ts"
+Cohesion: 0.16
+Nodes (19): applyNimFeatureScaler(), applyNimFeatureScalerToSamples(), averageOf(), buildNimFeatureScaler(), buildNormalizationStats(), computeRecentTradeRate(), deduplicateTrainingTrades(), isFiniteNumber() (+11 more)
+
+### Community 110 - "risk-parity.ts"
 Cohesion: 0.22
 Nodes (19): buildCalibrationBuckets(), buildCalibrationReport(), buildCoefficientSummary(), buildDroppedFeatureNotes(), clamp(), computeAuc(), computeBrierScore(), dot() (+11 more)
 
-### Community 113 - "run-manager.ts"
+### Community 111 - "strategy-allocator.ts"
 Cohesion: 0.11
 Nodes (18): Controlled Restart Runbook, Graceful Restart and Rollback Lifecycle, Pre-Restart Reconciliation Gate, Scheduled Engine Maintenance, Live-Readiness Governance and Evidence Audit, Fail-Closed Paper Execution Gate, Paper Outcome Validation and Drift Monitoring, Signal Shadow Learning and Gate Suggestions (+10 more)
+
+### Community 112 - "news-aggregator.ts"
+Cohesion: 0.17
+Nodes (14): boundaries, construct(), [dataDirectory, existingDirectory, historicalCalendar, calendarDeps], getCboe(), main(), names, nullControl(), sha() (+6 more)
+
+### Community 113 - "run-manager.ts"
+Cohesion: 0.22
+Nodes (17): BacktestResultSummary, EventContextLabel, AttributedPaperTrade, PaperOutcomeDriftReport, PortfolioAllocationCandidate, bucket(), candidate(), driftReport() (+9 more)
 
 ### Community 114 - "BacktestRunRow"
 Cohesion: 0.20
 Nodes (13): DailyVixBar, FetchVixDailyBarsOptions, fetchYahooVixDailyBars(), mapVixBarsToResearchRows(), toNumber(), unixSeconds(), BackfillVixInput, lookbackDateRange() (+5 more)
 
 ### Community 115 - "earnings-calendar.ts"
-Cohesion: 0.20
-Nodes (17): main(), publishSnapshot(), refreshMlSummaryCache(), refreshSignalHealthCache(), refreshStrategyAllocation(), refreshStrategyHealthMetrics(), send(), shutdown() (+9 more)
-
-### Community 116 - "CanadaPaperTradeRow"
-Cohesion: 0.15
-Nodes (11): clamp(), DEFAULT_CONFIG, detectModelDrift(), getLearningStatistics(), getModelAdaptationRecommendations(), getModelConfidence(), getModelPerformanceTrend(), getOnlineLearningConfig() (+3 more)
-
-### Community 117 - "ShadowEvaluationRow"
 Cohesion: 0.14
 Nodes (14): assessStrategyCompatibility(), BLOCK_MEAN_REVERSION_IN_UNCERTAIN, calculateAdx(), calculateAtr(), classifyMarketRegime(), createDefaultMultipliers(), DEFAULT_LOOKBACK, getRegimePositionSizeMultiplier() (+6 more)
 
+### Community 116 - "CanadaPaperTradeRow"
+Cohesion: 0.24
+Nodes (16): dayDiff(), EarningsPhase, eventContextLabels(), eventType(), EventWindowFlags, getEventsAsOf(), getEventWindowFlagsAsOf(), getNearestEarningsEventAsOf() (+8 more)
+
+### Community 117 - "ShadowEvaluationRow"
+Cohesion: 0.14
+Nodes (17): refreshSentimentBatch(), fetchCompanyNews(), fetchRecentNews(), FINNHUB_API_KEY, getNewsApiKeyHint(), getSentimentBatchDelayMs(), getSentimentBatchSize(), getSentimentTtlMs() (+9 more)
+
 ### Community 118 - "model-selector.ts"
-Cohesion: 0.12
-Nodes (14): calendarControls(), calendarOrders, controls, dates, first, hold, monthStarts, Order (+6 more)
-
-### Community 119 - "pipeline-status.ts"
-Cohesion: 0.17
-Nodes (14): FormControl, FormDescription, FormFieldContext, FormFieldContextValue, FormItem, FormItemContext, FormItemContextValue, FormLabel (+6 more)
-
-### Community 120 - "MlModelRow"
 Cohesion: 0.12
 Nodes (16): aliases, components, hooks, lib, ui, utils, rsc, $schema (+8 more)
 
-### Community 122 - "chart.tsx"
+### Community 119 - "pipeline-status.ts"
+Cohesion: 0.22
+Nodes (16): main(), publishSnapshot(), refreshMlSummaryCache(), refreshSignalHealthCache(), refreshStrategyAllocation(), refreshStrategyHealthMetrics(), send(), shutdown() (+8 more)
+
+### Community 120 - "MlModelRow"
+Cohesion: 0.20
+Nodes (13): calculateSectorExposure(), calculateThemeExposure(), checkDiversification(), DEFAULT_CONSTRAINTS, DiversificationConstraints, DiversificationResult, getAllowedSectorsForSymbol(), getDiversificationRecommendations() (+5 more)
+
+### Community 121 - "PaperStrategyActivationRow"
 Cohesion: 0.22
 Nodes (13): AdaptiveThresholdOptions, confidenceBucket(), evaluateAdaptiveThresholdAdjustment(), buildRecommendation(), buildStrategyEvaluations(), closedPnl(), evaluateStrategy(), evaluateStrategyPerformance() (+5 more)
 
+### Community 122 - "chart.tsx"
+Cohesion: 0.19
+Nodes (13): FormControl, FormDescription, FormFieldContext, FormFieldContextValue, FormItem, FormItemContext, FormItemContextValue, FormLabel (+5 more)
+
 ### Community 123 - "SignalMlModelRow"
-Cohesion: 0.14
-Nodes (17): buildRaynerRsiCandidate(), calculateWilderRsiSeries(), clampNumber(), evaluateAndExecuteRaynerRsiPullbacks(), getTorontoMinutesSinceMidnight(), isAfterStockEntryCutoff(), isPreCloseEodWindow(), isRaynerEntryWindowActive() (+9 more)
-
-### Community 124 - "feature-engineering.ts"
-Cohesion: 0.18
-Nodes (14): boundaries, construct(), [dataDirectory, existingDirectory, historicalCalendar, calendarDeps], getCboe(), main(), names, nullControl(), sha() (+6 more)
-
-### Community 125 - "labelPendingSignalOutcomes"
 Cohesion: 0.21
 Nodes (13): buildCookie(), clearSessionCookie(), createSessionExpiry(), Express, Request, generateSessionToken(), parseCookies(), readSessionToken() (+5 more)
 
-### Community 126 - "kelly-sizer.ts"
+### Community 124 - "feature-engineering.ts"
+Cohesion: 0.23
+Nodes (15): CanadaMarketDataProvider, CanadaBar, CanadaPriceSnapshot, alphaVantageApiKey(), AlphaVantageDailyResponse, CachedCanadaBarsPayload, CanadaSnapshotResult, fetchAlphaVantageDailyBars() (+7 more)
+
+### Community 125 - "labelPendingSignalOutcomes"
 Cohesion: 0.27
 Nodes (14): atr(), average(), baseFeatures(), buildBreakoutSignal(), buildCanadaPriceSnapshot(), buildCanadaStrategySignals(), buildMeanReversionSignal(), buildMomentumSignal() (+6 more)
 
-### Community 127 - "readiness-evaluator.ts"
+### Community 126 - "kelly-sizer.ts"
 Cohesion: 0.12
 Nodes (16): compilerOptions, allowImportingTsExtensions, baseUrl, esModuleInterop, incremental, jsx, lib, module (+8 more)
 
-### Community 128 - "dashboard-ml-summary.ts"
+### Community 127 - "readiness-evaluator.ts"
 Cohesion: 0.12
 Nodes (12): byId, dateIndex, evidence, failures, Interval, marks, Terms, terms (+4 more)
 
-### Community 129 - "CircuitBreakerStateRow"
+### Community 128 - "dashboard-ml-summary.ts"
 Cohesion: 0.17
 Nodes (13): Carousel, CarouselApi, CarouselContent, CarouselContext, CarouselContextProps, CarouselItem, CarouselNext, CarouselOptions (+5 more)
 
-### Community 130 - "EnsemblePredictionRow"
+### Community 129 - "CircuitBreakerStateRow"
 Cohesion: 0.18
 Nodes (12): AttributionReport, StrategyRegimeBucket, clamp(), clampNumber(), computeRecommendation(), generateWeightRecommendations(), normalizeCurrentRegime(), normalizeWeights() (+4 more)
 
+### Community 130 - "EnsemblePredictionRow"
+Cohesion: 0.21
+Nodes (12): fetchStoredResearchBars(), buildVixMeanReversionTrades(), makeTrade(), mean(), normalizeVixConfig(), OpenPosition, ProgressHandler, runVixMeanReversionBacktest() (+4 more)
+
 ### Community 131 - "ModelPerformanceHistoryRow"
-Cohesion: 0.20
-Nodes (4): BacktestRunKind, RunTournamentResult, BacktestRunRow, InsertBacktestRun
+Cohesion: 0.21
+Nodes (11): BacktestConfig, averageExposure(), buildIbsTournamentBaselines(), BuyAndHoldBaseline, ibs(), percentile(), performanceFromReturns(), RandomEntryBaseline (+3 more)
 
 ### Community 132 - "RegimeTransitionEventRow"
-Cohesion: 0.18
-Nodes (7): baseInput, finding(), managerDecision(), MemoryReviewStorage, successfulClient(), InsertResearchEvent, ResearchEventRow
-
-### Community 133 - "NewsSentiment"
 Cohesion: 0.20
 Nodes (12): calculateRiskMetrics(), calculateRiskParityAllocation(), calculateRiskParityWeights(), DEFAULT_STRATEGIES, generateRiskParityRationale(), getRiskParityPositionSize(), getStrategyRiskMetrics(), getStrategyRiskParityWeight() (+4 more)
 
-### Community 134 - "StrategyAllocationHistoryRow"
+### Community 133 - "NewsSentiment"
 Cohesion: 0.21
 Nodes (13): AllocationResult, calculatePerformanceAdjustments(), calculateRegimeWeights(), calculateStrategyAllocations(), clamp(), DEFAULT_STRATEGIES, generateRationale(), getCurrentStrategyAllocation() (+5 more)
 
-### Community 135 - "StrategyHealthMetricsRow"
+### Community 134 - "StrategyAllocationHistoryRow"
 Cohesion: 0.18
 Nodes (10): DataFreshnessReport, detectStaleBars(), envFlag(), eventIsUsableAsOf(), fetchFromEnabledProvider(), getResearchProviderConfig(), hasEnv(), ResearchEventCategory (+2 more)
 
-### Community 136 - "StrategyResearchStatusRow"
-Cohesion: 0.16
-Nodes (14): refreshSentimentBatch(), fetchCompanyNews(), FINNHUB_API_KEY, getNewsApiKeyHint(), getSentimentBatchDelayMs(), getSentimentBatchSize(), getSentimentTtlMs(), isNewsApiConfigured() (+6 more)
-
-### Community 137 - "TradeRationaleRow"
+### Community 135 - "StrategyHealthMetricsRow"
 Cohesion: 0.26
 Nodes (13): addIndicators(), addUtcDays(), BacktestSummary, dateOnly(), IndicatorBar, isEntrySignal(), main(), parseArg() (+5 more)
 
-### Community 138 - "MarketRegimeSnapshot"
+### Community 136 - "StrategyResearchStatusRow"
 Cohesion: 0.25
 Nodes (13): buildTrainingNimCacheKey(), clamp(), classifyTradeQuality(), extractTrainingTrades(), generateTrainingData(), generateTrainingDataFromRun(), numericFeature(), parseTrainingSourceRun() (+5 more)
 
-### Community 139 - "StrategyTournamentRunRow"
+### Community 137 - "TradeRationaleRow"
 Cohesion: 0.22
-Nodes (11): buildVixMeanReversionTrades(), makeTrade(), mean(), normalizeVixConfig(), OpenPosition, ProgressHandler, runVixMeanReversionBacktest(), bar() (+3 more)
+Nodes (3): BacktestRunKind, BacktestRunRow, InsertBacktestRun
 
 ### Community 140 - "SessionRow"
-Cohesion: 0.24
-Nodes (13): CanadaMarketDataProvider, CanadaBar, CanadaPriceSnapshot, alphaVantageApiKey(), AlphaVantageDailyResponse, CachedCanadaBarsPayload, CanadaSnapshotResult, fetchAlphaVantageDailyBars() (+5 more)
+Cohesion: 0.22
+Nodes (13): MlFeatureVector, KronosSignalCheck, KronosSnapshot, ReconstructedTradeFeatures, MlPrediction, SignalOpportunityShadowPrediction, StackingTrainingExample, chooseLiveMlPrediction() (+5 more)
 
-### Community 142 - "ExternalDataCacheRow"
-Cohesion: 0.23
-Nodes (9): calculateModelScore(), clamp(), generateModelSelectionRationale(), getModelPerformanceByRegime(), getModelSelectionRecommendations(), ModelPerformanceByRegime, ModelSelection, selectBestModel() (+1 more)
-
-### Community 143 - "StrategyEvaluationRow"
-Cohesion: 0.16
-Nodes (14): adjustSignalForTradeContext(), backfillTradeFeatures(), buildBackfillCacheContext(), classifyReconstructionQuality(), fetchCryptoGroupedBars(), fetchStockGroupedBars(), getHistoricalSeriesForTrade(), logBackfillReport() (+6 more)
-
-### Community 144 - "buildSignalReplayDetail"
+### Community 141 - "Portfolio"
 Cohesion: 0.21
 Nodes (11): buildResearchPipelineStatus(), daysAgoIso(), PipelineStorage, readyStrategy(), ResearchPipelineStatus, ResearchPipelineStrategy, summarizeBars(), BASE_RESEARCH_SYMBOLS (+3 more)
 
-### Community 145 - "research-data-quality.ts"
+### Community 142 - "ExternalDataCacheRow"
+Cohesion: 0.15
+Nodes (12): completed(), [directory, maxBatchesArg], failures, filename(), Job, jobs, Plan, plan (+4 more)
+
+### Community 143 - "StrategyEvaluationRow"
+Cohesion: 0.22
+Nodes (12): ChartConfig, ChartContainer, ChartContext, ChartContextProps, ChartLegendContent, ChartStyle(), ChartTooltipContent, getPayloadConfigFromPayload() (+4 more)
+
+### Community 144 - "buildSignalReplayDetail"
 Cohesion: 0.18
-Nodes (12): BacktestRegimeTrend, BacktestRegimeType, BacktestRegimeVolatility, BacktestTradeOutcome, BacktestTradeSide, ExitReasonBacktestSummary, HourBacktestSummary, MonthlyBacktestSummary (+4 more)
+Nodes (4): BacktestRunOptions, BacktestFoldTrainingResult, InsertMlModel, MlModelRow
 
-### Community 147 - "strategy-validation-chain.ts"
-Cohesion: 0.32
-Nodes (12): buildCryptoFeatures(), buildFeatureVector(), buildFeatureVectorWithNim(), buildMacroFeatures(), clamp(), encodeBias(), MlPriceSnapshot, MlSignalContext (+4 more)
-
-### Community 148 - "ModelPromotionRow"
-Cohesion: 0.24
-Nodes (11): ChartConfig, ChartContainer, ChartContext, ChartContextProps, ChartLegendContent, ChartStyle(), ChartTooltipContent, getPayloadConfigFromPayload() (+3 more)
-
-### Community 149 - "ExternalBrokerPositionRow"
+### Community 146 - "paper-validation.ts"
 Cohesion: 0.20
 Nodes (3): LoadedSignalModelArtifact, InsertSignalMlModel, SignalMlModelRow
 
-### Community 150 - "AgentReward"
+### Community 147 - "strategy-validation-chain.ts"
+Cohesion: 0.27
+Nodes (8): clampInt(), clampNumber(), readShadowEvaluationMaintenanceDefaults(), runShadowEvaluationMaintenance(), SHADOW_MAINTENANCE_CONFIRMATION, ShadowEvaluationMaintenanceInput, ShadowEvaluationMaintenanceReport, ShadowEvaluationMaintenanceStats
+
+### Community 148 - "ModelPromotionRow"
+Cohesion: 0.36
+Nodes (11): buildCryptoFeatures(), buildFeatureVector(), buildFeatureVectorWithNim(), buildMacroFeatures(), clamp(), encodeBias(), MlPriceSnapshot, MlSignalContext (+3 more)
+
+### Community 149 - "ExternalBrokerPositionRow"
 Cohesion: 0.24
 Nodes (12): buildOutcomeLabelsForSignal(), buildSingleOutcomeLabel(), classifyOutcomeVerdict(), findEndOfDayTarget(), getBarsForSignal(), labelPendingSignalOutcomes(), resolveEndBar(), resolveSignalContext() (+4 more)
 
-### Community 151 - "MlRuntimeConfigRow"
+### Community 150 - "AgentReward"
 Cohesion: 0.33
 Nodes (10): calculateKellyFraction(), calculateKellySizing(), clamp(), generateKellyRationale(), getPositionSize(), getRegimeKellyAdjustment(), getStrategyKellySizing(), getTradeStatistics() (+2 more)
 
-### Community 152 - "SignalGateRecommendationActionRow"
+### Community 151 - "MlRuntimeConfigRow"
 Cohesion: 0.21
 Nodes (10): assessPaperStrategyExecution(), loadPaperExecutionGate(), PaperExecutionGateActivation, PaperExecutionGateMode, PaperExecutionGateSnapshot, PaperStrategyGateDecision, readPaperExecutionGateModeFromEnv(), DynamicExitThresholds (+2 more)
+
+### Community 152 - "SignalGateRecommendationActionRow"
+Cohesion: 0.23
+Nodes (9): asIso(), backfillPublicContext(), normalizeList(), PUBLIC_CONTEXT_SOURCES, PublicContextBackfillError, requireEnv(), arg(), main() (+1 more)
 
 ### Community 153 - "defaultCandidateDates"
 Cohesion: 0.24
 Nodes (10): RAYNER_FORWARD_VARIANT, RaynerForwardObserverReport, dayOffset(), getRaynerForwardObserverScheduler(), intValue(), RaynerForwardObserverSchedulerConfig, RaynerForwardObserverSchedulerState, readRaynerForwardObserverSchedulerConfig() (+2 more)
 
 ### Community 154 - "research-signal-shadow.ts"
-Cohesion: 0.17
-Nodes (9): failures, grouped, headers, Job, plan, planHash, planRaw, summary (+1 more)
+Cohesion: 0.18
+Nodes (12): buildRaynerRsiCandidate(), calculateWilderRsiSeries(), clampNumber(), latestRaynerCompletedBars(), latestWilderRsi(), loadRaynerDailyBars(), mapRaynerCacheRows(), mapRaynerStockBars() (+4 more)
 
 ### Community 155 - "PaperOrderTelemetryRow"
-Cohesion: 0.18
-Nodes (9): better-sqlite3@^12.8.0, better-sqlite3, args, Database, db, symbols, Database, db (+1 more)
+Cohesion: 0.17
+Nodes (9): failures, grouped, headers, Job, plan, planHash, planRaw, summary (+1 more)
 
 ### Community 156 - "resolve-reconciliation-discrepancies.ts"
 Cohesion: 0.31
 Nodes (9): avgPnl(), daysSince(), evaluateLiveReadiness(), findLastProfitableWalkForward(), parseWalkForward(), profitFactor(), winRate(), LiveReadinessReport (+1 more)
 
+### Community 165 - "backup-sqlite.sh"
+Cohesion: 0.20
+Nodes (4): MemoryReviewStorage, PublicContextFetchResult, InsertResearchEvent, ResearchEventRow
+
 ### Community 166 - "bootstrap-ubuntu.sh"
 Cohesion: 0.35
 Nodes (8): RESEARCH_BAR_TIMEFRAMES, lookbackDateRange(), main(), parseBackfillBarsArgs(), readArg(), readBooleanArg(), readPositiveIntArg(), utcYmd()
 
-### Community 168 - "drizzle-orm"
-Cohesion: 0.24
-Nodes (10): applyNimFeatureScaler(), applyNimFeatureScalerToSamples(), buildNimFeatureScaler(), buildNormalizationStats(), deduplicateTrainingTrades(), isFiniteNumber(), pearsonCorrelation(), prepareTrainingDataset() (+2 more)
+### Community 167 - "deploy-app.sh"
+Cohesion: 0.31
+Nodes (9): PublicContextBackfillReport, PublicContextSource, getPublicContextScheduler(), intValue(), PublicContextSchedulerConfig, PublicContextSchedulerState, readPublicContextSchedulerConfig(), splitCsv() (+1 more)
 
-### Community 169 - "express-session@^1.18.1"
-Cohesion: 0.38
-Nodes (8): alignCloseSeries(), computePairCorrelationSnapshot(), mean(), PairCorrelationSnapshot, PairDefinition, pearson(), regressionBeta(), stdDev()
+### Community 168 - "drizzle-orm"
+Cohesion: 0.31
+Nodes (9): optionMidPrice(), addDays(), diffUtcCalendarDays(), parseOccOptionSymbol(), pickClosestAtmOption(), PickedOption, startOfUtcDay(), utcYmd() (+1 more)
 
 ### Community 170 - "input-otp"
-Cohesion: 0.36
-Nodes (7): BacktestStrategy, SweepInput, main(), parseGrid(), parseSweepArgs(), readArg(), scriptPath
+Cohesion: 0.38
+Nodes (8): alignCloseSeries(), computePairCorrelationSnapshot(), mean(), PairCorrelationSnapshot, PairDefinition, pearson(), regressionBeta(), stdDev()
 
 ### Community 174 - "@radix-ui/react-menubar"
 Cohesion: 0.28
 Nodes (3): StrategyEvaluationResult, InsertStrategyEvaluation, StrategyEvaluationRow
 
 ### Community 175 - "@radix-ui/react-toast"
-Cohesion: 0.39
-Nodes (9): averageOf(), computeRecentTradeRate(), isWinningTrade(), mostCommonModel(), resolveTradeTime(), summarizeByStrategy(), summarizeFeatureInsights(), summarizeHistoricalMlPerformance() (+1 more)
+Cohesion: 0.31
+Nodes (8): ensureDir(), fileLogger, LOG_PATH, orig, serialize(), writeLine(), log(), formatTorontoLogTimestamp()
 
 ### Community 176 - "tailwindcss-animate@^1.0.7"
 Cohesion: 0.31
 Nodes (9): buildFallbackFeatureSnapshot(), buildReplaySummaryRow(), buildSignalReplayDetail(), parseFeatureSnapshot(), parseJsonRecord(), parseOutcomeSummary(), parseShadowSnapshot(), resolveSignalStrategyKey() (+1 more)
 
 ### Community 177 - "earnings-drift.ts"
+Cohesion: 0.31
+Nodes (8): buildCouncilReviewKey(), canonicalHash(), canonicalJson(), normalizeCanonical(), baseInput, finding(), managerDecision(), successfulClient()
+
+### Community 178 - "strategies/opening-range-breakout.ts"
 Cohesion: 0.39
 Nodes (7): assertChronologicalSplit(), assertNoEventLookahead(), filterEventsAsOf(), findEventLookaheadViolations(), LeakageViolation, ModelLabelWindow, validateModelLabelWindow()
 
-### Community 178 - "strategies/opening-range-breakout.ts"
+### Community 179 - "pairs-trading.ts"
 Cohesion: 0.28
 Nodes (6): average(), buildPaperValidationReport(), ExpectedReplaySignal, PaperExecutionObservation, PaperValidationReport, PaperValidationRow
 
-### Community 179 - "pairs-trading.ts"
+### Community 180 - "strategies/relative-strength-rotation.ts"
 Cohesion: 0.33
 Nodes (7): beatsBaseline(), finite(), STRATEGY_VALIDATION_CHAIN_THRESHOLDS, StrategyValidationChain, StrategyValidationChainDecision, passingChain, validateStrategyValidationChain()
 
-### Community 185 - "start-local.ps1"
-Cohesion: 0.29
-Nodes (3): RunPaperOutcomeValidationResult, InsertPaperValidationReport, PaperValidationReportRow
-
-### Community 187 - "@radix-ui/react-accordion"
-Cohesion: 0.46
-Nodes (6): clampInt(), clampNumber(), readShadowEvaluationMaintenanceDefaults(), runShadowEvaluationMaintenance(), SHADOW_MAINTENANCE_CONFIRMATION, ShadowEvaluationMaintenanceInput
+### Community 186 - "vitest.setup.ts"
+Cohesion: 0.32
+Nodes (3): SignalContext, MarketRegimeSnapshot, RegimeStateRow
 
 ### Community 188 - "@radix-ui/react-progress"
 Cohesion: 0.43
-Nodes (7): addDays(), diffUtcCalendarDays(), parseOccOptionSymbol(), pickClosestAtmOption(), PickedOption, startOfUtcDay(), utcYmd()
-
-### Community 190 - "@radix-ui/react-select"
-Cohesion: 0.43
 Nodes (7): Args, formatPct(), main(), parseArgs(), parseNonNegativeInt(), parsePositiveInt(), splitCsv()
 
-### Community 191 - "@radix-ui/react-tabs"
+### Community 189 - "@radix-ui/react-radio-group"
 Cohesion: 0.43
 Nodes (5): strategy_evaluations, strategy_evaluations_evaluated_at_idx, strategy_evaluations_strategy_idx, strategy_evaluations_user_evaluated_at_idx, strategy_evaluations_user_strategy_idx
 
-### Community 192 - "@radix-ui/react-tooltip"
+### Community 191 - "@radix-ui/react-tabs"
 Cohesion: 0.48
 Nodes (6): approxEqual(), assertExpectedExternalPositions(), EXTERNAL_POSITIONS, main(), normalizeSymbol(), STALE_TRADE_IDS
 
-### Community 193 - "react-hook-form"
+### Community 192 - "@radix-ui/react-tooltip"
 Cohesion: 0.38
 Nodes (6): EARNINGS_GUARD_HOURS, EarningsGuardResult, earningsRiskCache, isEarningsRisk(), isoDate(), normalizeSymbol()
+
+### Community 193 - "react-hook-form"
+Cohesion: 0.29
+Nodes (6): compilerOptions, incremental, target, tsBuildInfoFile, extends, include
 
 ### Community 194 - "react-resizable-panels"
 Cohesion: 0.29
@@ -1022,51 +1025,43 @@ Nodes (6): compilerOptions, incremental, target, tsBuildInfoFile, extends, inclu
 
 ### Community 205 - "ensure-local-running.ps1"
 Cohesion: 0.33
-Nodes (6): closeTo(), deriveTrainingFeatures(), getMissingFeatureDefault(), normalizeStrategy(), parseFeatureTrade(), readNumericFeature()
+Nodes (5): better-sqlite3@^12.8.0, better-sqlite3, Database, db, evidence
 
 ### Community 206 - "postcss.config.js"
 Cohesion: 0.40
 Nodes (5): Nginx HTTPS Reverse-Proxy Posture, Oracle Cloud Free Tier Deployment, Oracle Runtime Stack, Daily SQLite Backup Cron, Oracle Free Tier Deployment Path
 
 ### Community 207 - "start-local.ps1"
-Cohesion: 0.70
-Nodes (4): bucket(), seedPaperCandidate(), tournamentEntry(), tournamentReport()
-
-### Community 209 - "@radix-ui/react-toggle-group"
 Cohesion: 0.40
 Nodes (4): backtestRunId, request, strategyName, tournamentRunId
 
-### Community 211 - "react-dom"
+### Community 209 - "@radix-ui/react-toggle-group"
 Cohesion: 0.50
 Nodes (4): No-Lookahead Availability Semantics, Source-Aware Research Data Ingestion, Strategy Research and Validation Suite, Research-First Strategy Validation Workflow
 
-### Community 215 - "tailwindcss-animate@^1.0.7"
+### Community 212 - "react-hook-form"
 Cohesion: 0.67
 Nodes (3): @esbuild-kit/esm-loader, overrides, drizzle-kit
 
-### Community 216 - "tw-animate-css@^1.2.5"
-Cohesion: 0.67
-Nodes (3): formatMetric(), formatPct(), logCalibrationReport()
-
 ## Knowledge Gaps
 - **14 isolated node(s):** `RFC-7692`, `React SPA Entry Shell`, `Perplexity Computer`, `Python ML Sidecar Runtime Dependencies`, `Scheduled Engine Maintenance` (+9 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 1812 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **75 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 1844 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **76 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `IStorage` connect `kronos-sidecar/app.py` to `ModelPerformanceHistoryRow`, `schema.ts`, `package.json`, `RegimeTransitionEventRow`, `StrategyHealthMetricsRow`, `analytics.tsx`, `DbStorage`, `charts.tsx`, `Portfolio`, `bar-backfill.ts`, `buildSignalReplayDetail`, `paper-validation.ts`, `ExternalBrokerPositionRow`, `SignalGateRecommendationActionRow`, `defaultCandidateDates`, `execution-cost-model.ts`, `auto-runner.ts`, `earnings-guard.ts`, `Oracle Cloud Free Tier Deployment`, `SidebarContextProps`, `Source-Aware Research Data Ingestion`, `@radix-ui/react-aspect-ratio`, `@radix-ui/react-collapsible`, `overrides`, `live-readiness.test.ts`, `macro-regime.ts`, `Perplexity Computer`, `backup-sqlite.sh`, `deploy-app.sh`, `@jridgewell/trace-mapping@^0.3.25`, `passport-local@^1.0.0`, `@radix-ui/react-context-menu`, `event-backfill.ts`, `@radix-ui/react-menubar`, `qqe-ssl-hybrid.ts`, `evidence-export.ts`, `historical-fetcher.ts`, `ensemble-predictor.ts`, `canada-paper-trading.ts`, `strategies/relative-strength-rotation.ts`, `strategies/vix-mean-reversion.ts`, `ecosystem.config.cjs`, `nim-feature-generator.ts`, `ensure-local-running.ps1`, `postcss.config.js`, `@radix-ui/react-accordion`, `evidence-diff.ts`, `@radix-ui/react-radio-group`, `start-local.ps1`, `vitest.setup.ts`, `signal-shadow-report.ts`, `data-quality.ts`, `stacking-learner.ts`, `signal-shadow-scheduler.ts`, `daily-report.ts`, `strategy-pipeline.ts`, `tuning-config.ts`, `strategy-research-council.ts`, `strategy-attribution.ts`, `portfolio-allocation.test.ts`, `order-telemetry.ts`, `trainLogisticModel`, `pairs-correlation.ts`, `compilerOptions`, `components.json`, `strategy-evaluator.ts`, `form.tsx`, `canada-indicators.ts`, `risk-parity.ts`, `PaperStrategyActivationRow`, `chart.tsx`?**
-  _High betweenness centrality (0.060) - this node is a cross-community bridge._
+- **Why does `IStorage` connect `MemStorage` to `schema.ts`, `package.json`, `StrategyAllocationHistoryRow`, `DbStorage`, `TradeRationaleRow`, `MarketRegimeSnapshot`, `StrategyTournamentRunRow`, `Portfolio`, `backtest-dmc-levels.ts`, `charts.tsx`, `buildSignalReplayDetail`, `research-data-quality.ts`, `paper-validation.ts`, `strategy-validation-chain.ts`, `sweep-runner.ts`, `MlRuntimeConfigRow`, `defaultCandidateDates`, `nim-feature-generator.ts`, `regime-detector.ts`, `earnings-guard.ts`, `backtest-rayner-rsi-universe.ts`, `Oracle Cloud Free Tier Deployment`, `SidebarContextProps`, `Source-Aware Research Data Ingestion`, `@radix-ui/react-aspect-ratio`, `@radix-ui/react-collapsible`, `overrides`, `backup-sqlite.sh`, `live-readiness.test.ts`, `macro-regime.ts`, `kronos-client.ts`, `deploy-app.sh`, `express-session@^1.18.1`, `@jridgewell/trace-mapping@^0.3.25`, `passport-local@^1.0.0`, `@radix-ui/react-context-menu`, `event-backfill.ts`, `tradingview-hybrid.ts`, `qqe-ssl-hybrid.ts`, `earnings-drift.ts`, `evidence-export.ts`, `ensemble-predictor.ts`, `@radix-ui/react-menubar`, `strategies/vix-mean-reversion.ts`, `ecosystem.config.cjs`, `ensure-local-running.ps1`, `postcss.config.js`, `cleanup.ts`, `vitest.setup.ts`, `@radix-ui/react-accordion`, `Perplexity Computer`, `sweep-recovery.ts`, `App.tsx`, `engine-manager.ts`, `@radix-ui/react-select`, `start-local.ps1`, `getStockBarsRange`, `trend-following-pullback.ts`, `stacking-learner.ts`, `strategy-pipeline.ts`, `paper-activation.ts`, `tuning-config.ts`, `strategy-research-council.ts`, `strategy-health.ts`, `order-telemetry.ts`, `strategy-gates.ts`, `prepareTrainingDataset`, `trainLogisticModel`, `pairs-correlation.ts`, `daily-etf-mean-reversion.ts`, `vitest`, `canada-indicators.ts`, `CanadaPaperTradeRow`, `PaperStrategyActivationRow`?**
+  _High betweenness centrality (0.062) - this node is a cross-community bridge._
 - **What connects `RFC-7692`, `React SPA Entry Shell`, `Perplexity Computer` to the rest of the system?**
   _14 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `cn` be split into smaller, more focused modules?**
-  _Cohesion score 0.026038942167974425 - nodes in this community are weakly interconnected._
-- **Why does `vitest` connect `signal-gate-recommendations.ts` to `RegimeTransitionEventRow`, `StrategyHealthMetricsRow`, `StrategyTournamentRunRow`, `charts.tsx`, `bar-backfill.ts`, `signal-replayer.ts`, `SignalGateRecommendationActionRow`, `execution-cost-model.ts`, `auto-runner.ts`, `index.ts`, `diversification.ts`, `live-readiness.test.ts`, `macro-regime.ts`, `bootstrap-ubuntu.sh`, `public-context-backfill.ts`, `macro-backfill.ts`, `input-otp`, `tradingview-hybrid.ts`, `qqe-ssl-hybrid.ts`, `earnings-drift.ts`, `historical-fetcher.ts`, `ensemble-predictor.ts`, `canada-paper-trading.ts`, `nim-client.ts`, `strategies/opening-range-breakout.ts`, `pairs-trading.ts`, `nim-feature-generator.ts`, `cleanup.ts`, `live-readiness.ts`, `@radix-ui/react-accordion`, `evidence-diff.ts`, `engine-manager.ts`, `getStockBarsRange`, `fetchAndCachePrices`, `trend-following-pullback.ts`, `stacking-learner.ts`, `signal-shadow-scheduler.ts`, `daily-report.ts`, `strategy-pipeline.ts`, `tuning-config.ts`, `strategy-research-council.ts`, `strategy-attribution.ts`, `start-local.ps1`, `vitest.setup.ts`, `strategy-gates.ts`, `prepareTrainingDataset`, `trainLogisticModel`, `compilerOptions`, `Fail-Closed Paper Execution Gate`, `engine-worker.ts`, `online-learning.ts`, `components.json`, `UserRow`, `strategy-evaluator.ts`, `canada-indicators.ts`, `research-backfill-earnings.ts`, `carousel.tsx`, `weight-recommender.ts`, `risk-parity.ts`, `BacktestRunRow`, `chart.tsx`, `labelPendingSignalOutcomes`?**
+  _Cohesion score 0.025932953826691967 - nodes in this community are weakly interconnected._
+- **Why does `MemStorage` connect `DbStorage` to `schema.ts`, `StrategyAllocationHistoryRow`, `TradeRationaleRow`, `MarketRegimeSnapshot`, `StrategyTournamentRunRow`, `MemStorage`, `charts.tsx`, `backtest-dmc-levels.ts`, `buildSignalReplayDetail`, `research-data-quality.ts`, `paper-validation.ts`, `strategy-validation-chain.ts`, `sweep-runner.ts`, `MlRuntimeConfigRow`, `regime-detector.ts`, `earnings-guard.ts`, `backtest-rayner-rsi-universe.ts`, `Oracle Cloud Free Tier Deployment`, `SidebarContextProps`, `Source-Aware Research Data Ingestion`, `@radix-ui/react-aspect-ratio`, `@radix-ui/react-collapsible`, `overrides`, `live-readiness.test.ts`, `macro-regime.ts`, `backup-sqlite.sh`, `Perplexity Computer`, `express-session@^1.18.1`, `@jridgewell/trace-mapping@^0.3.25`, `passport-local@^1.0.0`, `use-toast.ts`, `@radix-ui/react-context-menu`, `@radix-ui/react-menubar`, `qqe-ssl-hybrid.ts`, `evidence-export.ts`, `ensemble-predictor.ts`, `strategies/vix-mean-reversion.ts`, `ecosystem.config.cjs`, `ensure-local-running.ps1`, `postcss.config.js`, `start-local.ps1`, `vitest.setup.ts`, `sweep-recovery.ts`, `engine-manager.ts`, `stacking-learner.ts`, `paper-activation.ts`, `strategy-research-council.ts`, `react-icons@^5.4.0`, `strategy-gates.ts`, `prepareTrainingDataset`, `daily-etf-mean-reversion.ts`, `backtest-rayner-rsi-pullback.ts`, `vitest`, `canada-indicators.ts`, `run-manager.ts`, `CanadaPaperTradeRow`?**
   _High betweenness centrality (0.042) - this node is a cross-community bridge._
 - **Should `trading-engine.ts` be split into smaller, more focused modules?**
-  _Cohesion score 0.0160081053698075 - nodes in this community are weakly interconnected._
-- **Why does `MemStorage` connect `DbStorage` to `ModelPerformanceHistoryRow`, `RegimeTransitionEventRow`, `package.json`, `StrategyHealthMetricsRow`, `analytics.tsx`, `kronos-sidecar/app.py`, `Portfolio`, `bar-backfill.ts`, `paper-validation.ts`, `ExternalBrokerPositionRow`, `SignalGateRecommendationActionRow`, `execution-cost-model.ts`, `auto-runner.ts`, `earnings-guard.ts`, `Oracle Cloud Free Tier Deployment`, `SidebarContextProps`, `Source-Aware Research Data Ingestion`, `@radix-ui/react-aspect-ratio`, `@radix-ui/react-collapsible`, `overrides`, `live-readiness.test.ts`, `macro-regime.ts`, `Perplexity Computer`, `backup-sqlite.sh`, `deploy-app.sh`, `@jridgewell/trace-mapping@^0.3.25`, `passport-local@^1.0.0`, `use-toast.ts`, `@radix-ui/react-context-menu`, `tradingview-hybrid.ts`, `@radix-ui/react-menubar`, `evidence-export.ts`, `historical-fetcher.ts`, `ensemble-predictor.ts`, `canada-paper-trading.ts`, `strategies/relative-strength-rotation.ts`, `strategies/vix-mean-reversion.ts`, `ecosystem.config.cjs`, `nim-feature-generator.ts`, `ensure-local-running.ps1`, `live-readiness.ts`, `@radix-ui/react-accordion`, `postcss.config.js`, `start-local.ps1`, `vitest.setup.ts`, `signal-shadow-scheduler.ts`, `strategy-pipeline.ts`, `tuning-config.ts`, `start-local.ps1`, `vitest.setup.ts`, `portfolio-allocation.test.ts`, `trainLogisticModel`, `compilerOptions`, `components.json`, `strategy-evaluator.ts`, `canada-indicators.ts`, `risk-parity.ts`, `PaperStrategyActivationRow`?**
-  _High betweenness centrality (0.039) - this node is a cross-community bridge._
+  _Cohesion score 0.016208673250322027 - nodes in this community are weakly interconnected._
+- **Why does `cn()` connect `cn` to `dashboard-ml-summary.ts`, `routes.ts`, `IStorage`, `analytics.tsx`, `data-layer.ts`, `model-training.ts`, `StrategyEvaluationRow`, `chart.tsx`, `auto-runner.ts`?**
+  _High betweenness centrality (0.034) - this node is a cross-community bridge._
 - **Should `dashboard.tsx` be split into smaller, more focused modules?**
-  _Cohesion score 0.0283840190816935 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.028666338582677166 - nodes in this community are weakly interconnected._
