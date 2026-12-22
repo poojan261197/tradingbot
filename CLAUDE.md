@@ -45,6 +45,6 @@ Verify current runtime, broker state, working tree and dataset coverage before r
 
 - Update `docs/PROJECT_MEMORY.md` in the same change whenever architecture, validated data, experiment results, active runtime or operational procedures materially change. Date volatile observations and revise superseded priorities.
 - This file contains durable instructions and a dated handoff. Update it when the mission, conventions or milestone changes. The native memory import loads the latest detailed state on the next Claude session.
-- Refresh Graphify after material code changes using the documented commands. Desktop commits automatically attempt a code-only refresh through the tracked Git post-commit hook. On a new clone, enable it with `git config --local core.hooksPath .githooks` after checking existing hook configuration.
-- Keep local datasets, credentials, raw logs and generated graph files outside commits. Commit handoff and memory changes with relevant work.
+- Refresh Graphify after material code changes using the documented commands. The tracked pre-commit hook refreshes and stages the three shared graph artifacts when the working tree matches the staged source. On a new clone, enable it with `git config --local core.hooksPath .githooks` after checking existing hook configuration.
+- Commit handoff, memory and the shared Graphify artifacts with relevant work. Keep local datasets, credentials, raw logs and Graphify caches/backups outside commits.
 - Before ending a session, leave enough verified context in project memory for Claude or Codex to resume with a focused graph query.

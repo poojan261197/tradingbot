@@ -177,7 +177,7 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
 
 ## Graphify
 
-- Persistent graph lives in `graphify-out/` and is intentionally untracked unless the team chooses otherwise.
+- Persistent graph lives in `graphify-out/`. The shared artifacts `graph.json`, `GRAPH_REPORT.md` and `graph.html` are tracked in GitHub so Claude and Codex can reuse them on other machines. Local extraction caches, manifests and backups are ignored.
 - As of 2026-11-30 after the council/pairs update: 5,188 nodes, 12,610 edges, 218 communities. Because the graph exceeds 5,000 nodes, `graph.html` is an aggregated 218-community view; CLI queries retain node-level lookup.
 - 2026-12-21 allocation/laptop research refresh: 5,262 nodes, 12,741 edges; code-only extraction (no LLM token cost). Graphify reported partial extraction of `client/src/pages/analytics.tsx` around line 905 despite TypeScript passing; consult source for that region. Full graph remains at `graphify-out/graph.json`.
 - 2026-12-21 intraday repair and local paper-sandbox refresh: 5,385 nodes, 13,001 edges, 232 communities; code-only, zero LLM tokens. The HTML is aggregated; same existing analytics.tsx extraction warning.
@@ -188,7 +188,7 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
   - `graphify path "<node A>" "<node B>"`
   - `graphify explain "<node>"`
 - After code changes: `graphify . --update --code-only`, then `graphify cluster-only .`, then `graphify export html`.
-- The tracked `.githooks/post-commit` runs these code-only commands after commits when enabled locally. Check existing hook configuration before enabling with `git config --local core.hooksPath .githooks`. If the hook reports failure or the graph predates uncommitted changes, run the commands manually. Read `graphify-out/GRAPH_REPORT.md` for the latest graph counts and extraction warnings.
+- The tracked `.githooks/pre-commit` refreshes and stages the three shared artifacts when enabled locally and the working tree matches staged source. Check existing hook configuration before enabling with `git config --local core.hooksPath .githooks`. If deferred or unsuccessful, refresh manually after staging the source work and commit the three artifacts. Because the graph is generated before the commit is finalized, its built-at hash identifies the parent commit. Read `graphify-out/GRAPH_REPORT.md` for counts and extraction warnings.
 - The Graphify SQL extra (`tree-sitter-sql`) was installed in Graphify's `uv` interpreter on 2026-11-30. Rebuild the graph after material code changes so migration AST nodes are included.
 - The supplemental local `references/update.md` may be ACL-blocked; the supported CLI update path above is the established fallback.
 

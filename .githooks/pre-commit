@@ -1,0 +1,27 @@
+#!/bin/sh
+# Refresh and stage the shared graph without model tokens.
+if ! command -v graphify >/dev/null 2>&1; then
+    echo "Graphify not found on PATH; refresh the shared graph when available." >&2
+    exit 0
+fi
+
+repo_root=$(git rev-parse --show-toplevel) || exit 0
+cd "$repo_root" || exit 0
+
+# Graphify reads the working tree. Avoid publishing a graph of uncommitted work.
+if ! git diff --quiet -- . ':(exclude)graphify-out/**' ||
+    test -n "$(git ls-files --others --exclude-standard -- . ':(exclude)graphify-out/**')"; then
+    echo "Graphify refresh deferred: other working-tree changes are present." >&2
+    exit 0
+fi
+
+if graphify . --update --code-only &&
+    graphify cluster-only . &&
+    graphify export html &&
+    git add -- graphify-out/graph.json graphify-out/GRAPH_REPORT.md graphify-out/graph.html; then
+    echo "Shared Graphify artifacts refreshed and staged."
+else
+    echo "Graphify refresh incomplete; rerun the commands in docs/PROJECT_MEMORY.md." >&2
+fi
+
+exit 0
