@@ -31,6 +31,11 @@ const studies: Record<string, { name: string; hypothesis: string; limitations: s
     hypothesis: "Highest-quartile original positive book equity divided by positive reported common shares times a strictly earlier identity-scoped raw SIP close, ranked against earlier eligible original filing peers. Next open and 60-session hold. Historical benchmark and matched control fail; 2026 diagnostic is positive. Evaluate independent hypotheses without tuning viewed results.",
     limitations: "45 of 48 verified identities, twelve excluded for multiple cover symbols; original inline reconciliation and share-class/split validation pending. Raw valuation marks and ordinary trade marks audited; adjusted execution diagnostic and unresolved terminal economics. No formal walk-forward or tournament or orders authorized.",
   },
+  original_direct_insider_purchase: {
+    name: "sec_original_direct_insider_purchase_v1",
+    hypothesis: "Original single officer or director Form 4 direct common-stock purchase code P with at least $50,000 reported notional. Next open and 20-session hold. Historical PF, stress, benchmark and matched controls fail; 2026 through September negative. Evaluate independent hypotheses.",
+    limitations: "45 of 48 verified identities; original SEC flat-file archive rows matched to SEC acceptance metadata, 57 unmatched cached accessions and 1,433 symbol exclusions. Code P includes private purchases; original XML and footnote audit pending. Two zero-mark historical exits; adjusted execution diagnostic. Reserved issuer cohort unopened. No formal walk-forward, tournament or orders authorized.",
+  },
   original_quarterly_cash_flow_yield_rank: {
     name: "sec_original_quarterly_cash_flow_yield_rank_v1",
     hypothesis: "Highest quartile original annualized operating cash flow divided by original shares times a strictly earlier raw SIP close, ranked against earlier eligible peers. Next open and 60-session hold. Historical PF, cost, benchmark and matched control fail; viewed 2026 diagnostic positive. Evaluate independent hypotheses without retuning.",
@@ -47,7 +52,7 @@ const { review, reused } = await runOrGetStrategyCouncilReview(
       strategyName: study.name,
       hypothesis: study.hypothesis,
       mode: "fast",
-      evidenceAsOf: "2026-11-30T23:59:59.000Z",
+      evidenceAsOf: `${candidate.diagnosticEnd ?? "2026-11-30"}T23:59:59.000Z`,
       metrics: {
         winRate: base.winRate,
         profitFactor: base.pf,

@@ -24,7 +24,10 @@ for sym in ('SPY', 'AGG'):
     by_date = {b['t'][:10]: (b['o'], b['c']) for b in benchmark[sym]}
     prices[sym] = {i: by_date[d] for i, d in enumerate(dates) if d in by_date}
 
-start, cut, end = [dates.index(x) for x in ('2020-01-02', '2026-01-02', '2026-11-30')]
+diagnostic_end = filings.get('diagnosticEnd', '2026-11-30')
+if not '2026-01-05' <= diagnostic_end <= '2026-11-30':
+    raise ValueError('Invalid diagnostic end')
+start, cut, end = [dates.index(x) for x in ('2020-01-02', '2026-01-02', diagnostic_end)]
 boundaries = (start, dates.index('2022-01-03'), dates.index('2024-01-02'), cut, end + 1)
 
 def active(s, i):
@@ -207,6 +210,8 @@ if external_events:
     result.update(strategy=filings['strategy'], sourceAudit=filings['audit'])
     if 'holdSessions' in filings:
         result['holdSessions'] = holding_period
+    if 'diagnosticEnd' in filings:
+        result['diagnosticEnd'] = diagnostic_end
 marks_raw = (root / 'sp500-membership/terminal-marks.json').read_bytes()
 marks = json.loads(marks_raw)
 assert marks['universeSha256'] == hashlib.sha256((root / 'sp500-membership/universe-bars.json').read_bytes()).hexdigest()
