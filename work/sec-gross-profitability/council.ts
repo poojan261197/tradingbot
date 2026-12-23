@@ -11,6 +11,11 @@ const raw = readFileSync(input);
 const candidate = JSON.parse(raw.toString());
 const base = candidate.historical.base;
 const studies: Record<string, { name: string; hypothesis: string; limitations: string }> = {
+  original_annual_piotroski_strength: {
+    name: "sec_original_annual_piotroski_strength_v1",
+    hypothesis: "Original annual nine-component financial strength with score at least eight and next-open 60-session holding. The explicit complete-facts pilot has no positive events and cannot establish an active strategy. Review coverage and prospective independent research without changing the threshold.",
+    limitations: "Cached submissions omit some archives, quarterly cover identity only, original annual inline numeric, issuance and settlement evidence pending. The explicit zero cash-proceeds requirement is an offering proxy. No trades, no definable PF or expectancy. Reserved issuer cohort unopened; no orders authorized.",
+  },
   original_quarterly_gross_profitability_rank: {
     name: "sec_original_quarterly_gross_profitability_rank_v1",
     hypothesis: "Highest-quartile original quarterly gross-profit-to-assets rank among at least 12 contemporaneous historical peers, next open entry and 60-session hold. Historical benchmark, matched control and sample gates fail; the 2026 viewed interval loses money. Evaluate independent hypotheses.",
@@ -70,13 +75,12 @@ const { review, reused } = await runOrGetStrategyCouncilReview(
       evidenceAsOf: `${candidate.diagnosticEnd ?? "2026-11-30"}T23:59:59.000Z`,
       metrics: {
         winRate: base.winRate,
-        profitFactor: base.pf,
-        expectancy:
-          candidate.historical.trades.reduce(
+        profitFactor: base.pf ?? undefined,
+        expectancy: base.trades ? candidate.historical.trades.reduce(
             (sum: number, t: { pnl: number; basis: number }) =>
               sum + t.pnl / t.basis,
             0,
-          ) / base.trades,
+          ) / base.trades : undefined,
         sharpeLike: base.sharpe,
         maxDrawdownPct: base.drawdown,
         positiveWalkForwardFolds: base.blocks.filter(
@@ -96,7 +100,7 @@ const { review, reused } = await runOrGetStrategyCouncilReview(
         marketRegimes: [],
         dataQualitySummary: JSON.stringify({
           hash,
-          sourceAudit: candidate.sourceAudit,
+          sourceAudit: candidate.sourceAudit && { ...candidate.sourceAudit, submissionSnapshotHashes: undefined },
           historical: base,
           stress: candidate.historical.stress,
           historicalNull: candidate.historical.null,

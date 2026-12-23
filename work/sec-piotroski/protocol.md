@@ -1,0 +1,11 @@
+# Original annual Piotroski-style financial strength
+
+Frozen 2026-12-23 before extracting annual scores or inspecting returns. Based on Joseph D. Piotroski (2000), https://www.ivey.uwo.ca/media/3775523/value_investing_the_use_of_historical_financial_statement_information.pdf . Adaptation to the previously frozen large-cap SEC development panel (ranks 24–71 of sec-filing-pilot-v1), without conditioning on book-to-market. Do not inspect reserved ranks 72–119 unless development passes. The 60-session hold and slot size are pre-existing research choices, not the paper's annual holding period.
+
+Use original 10-K acceptance metadata from cached SEC submissions, original-accession USD facts matching filed date and report period. Use strictly earlier accepted original annual reports for prior-year values, requiring consecutive fiscal periods 350–380 days apart and matching revenue concept. No missing-value imputation. Require explicit positive balance denominators, annual flow duration 350–380 days, and unambiguous figures. Nine binary indicators:
+- Positive net income / opening assets, positive operating cash flow / opening assets, strictly improved net income / opening assets, cash flow exceeding income.
+- Strictly lower long-term debt / average assets, strictly higher current ratio, no common-stock issuance cash proceeds (explicit zero).
+- Strictly higher gross profit / revenue, strictly higher sales / opening assets (main text definition).
+NetIncomeLoss is a proxy for income before extraordinary items, and explicit ProceedsFromIssuanceOfCommonStock is a proxy for equity offerings. Absence of proceeds data is unknown. Require explicit total long-term debt or consistent explicit current and noncurrent long-term debt components. Original inline confirmation of offering economics and exact annual cover identities is needed before promotion.
+
+Score 8 or 9 qualifies. No peer ranking. Require membership at original Eastern acceptance and next regular session open; 60 sessions, 1.25% NAV slots, no leverage, established costs and 256 issuer/block matched controls, same daily NAV benchmarks. Historical 2020–25, already-viewed 2026 diagnostic; reserved cohort and fresh temporal holdout remain sealed. No activation without all formal gates and raw economic execution/terminal settlement evidence.
