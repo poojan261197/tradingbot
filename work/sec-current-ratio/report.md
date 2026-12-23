@@ -1,0 +1,7 @@
+# Original quarterly current-ratio improvement — rejected 2026-12-23
+
+Frozen original AssetsCurrent / LiabilitiesCurrent, strictly exceeds earlier same fiscal-quarter original ratio, next open and 60-session hold. Motivation [Piotroski (2000)](https://www.ivey.uwo.ca/media/3775523/value_investing_the_use_of_historical_financial_statement_information.pdf). This is one liquidity signal adapted to original quarterly filings. No outcome tuning.
+
+45/48 verified identities, 865 original filings, 704 valid ratios, 161 missing/ambiguous classified amounts, 109 missing/ambiguous prior original periods, 595 comparable pairs, 272 positive events. Historical 229 trades (49/96/84), +6.456%, PF1.609, daily Sharpe .521, DD3.401%, stress +5.836% PF1.540, 3/3 positive blocks. Matched p97.5 Sharpe .652/PF1.887, SPY .780/static .760. Viewed 2026 35 trades +1.387% PF1.635, stress +1.296% PF1.587. Historical seven skipped and no locked; 2026 one skipped and one unresolved CAG 2026-06-30 zero valuation. Raw ordinary execution mark audit 527/527 available. Reject historical benchmark, matched control, source/execution and fresh holdout despite positive viewed 2026. Reserved issuer cohort unopened. Council reject .55, all roles available, authority none, key 4a1fadf0170d. No orders.
+
+External work/sec-current-ratio/events.json SHA256 f1c6aa0df98fe51422735a77aee3bad05597469b579e18d523f835afce5f0b49, replay.json 416463dfd8c6a10d29afb32320f32e1f4a19bc0b6d719880b38f2ea6beb73a34, council.json. Reproduce extract.py and shared SEC replay.
