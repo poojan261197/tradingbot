@@ -5,7 +5,7 @@ import { dailyNavMetrics } from "../../server/backtest/etf-distance-pairs";
 import { claimsSignals, type OriginalRow } from "../claims-risk-premium/signals";
 
 const [pricesFile, spreadsFile, oldCalendar, newCalendar, output, strategy = "creditSpread"] = process.argv.slice(2);
-if (!output) throw Error("Supply price snapshot, ALFRED first-release spreads, calendars and output");
+if (!output) throw Error("Supply price snapshot, signal source, calendars and output");
 const raw = [pricesFile,spreadsFile,oldCalendar,newCalendar].map(file=>readFileSync(file));
 const symbols = ["SPY","IEF","AGG"];
 const riskSymbols = symbols.slice(0,2);
@@ -34,15 +34,29 @@ const closes=dates.map((_,i)=>symbols.map(symbol=>prices[symbol][i].c));
 const weightsFor = (symbol:string)=>symbols.map(s=>s===symbol?.3:s==="AGG"?.2:0);
 const staticWeights=weightsFor("SPY"), equalWeights=[.15,.15,.2];
 type SpreadRow={date:string;realtime_start:string;realtime_end:string;value:string};
-const source=JSON.parse(raw[1].toString()) as {observations?:SpreadRow[];series?:Record<string,OriginalRow[]>};
-if (strategy!=="creditSpread"&&strategy!=="claims") throw Error("Unknown allocation strategy");
+const source=JSON.parse(raw[1].toString()) as {observations?:SpreadRow[];series?:Record<string,OriginalRow[]>; bars?:HistoricalBar[]; symbol?:string};
+if (strategy!=="creditSpread"&&strategy!=="claims"&&strategy!=="retail") throw Error("Unknown allocation strategy");
 const claims=strategy==="claims"?claimsSignals(source.series!,weeks,weightsFor):null;
-const rows=claims?source.series!.ICSA:source.observations!;
+const retail = strategy === "retail" ? source.bars : undefined;
+if (strategy === "retail" && (source.symbol !== "XRT" || !retail || retail.length !== dates.length ||
+  retail.some((bar, i) => bar.t.slice(0, 10) !== dates[i] ||
+    ![bar.o, bar.h, bar.l, bar.c, bar.v].every(x => Number.isFinite(x) && x > 0)))) {
+  throw Error("XRT source failed frozen full-calendar coverage");
+}
+const retailSignals = retail?.length ? weeks.map(week => {
+  const prior = week.start - 1, earlier = prior - 21;
+  const retailRatio = retail[prior].c / retail[earlier].c;
+  const marketRatio = prices.SPY[prior].c / prices.SPY[earlier].c;
+  const selected = retailRatio > marketRatio ? "SPY" : "IEF";
+  return { date: week.date, latestDate: dates[prior], previousDate: dates[earlier],
+    retailRatio, marketRatio, fallback: false, selected, weights: weightsFor(selected) };
+}) : undefined;
+const rows=retail?[]:claims?source.series!.ICSA:source.observations!;
 if(rows.some((row,i)=>(i>0&&rows[i-1].date>=row.date)||row.realtime_start<row.date||
   (row.value!=="."&&(!Number.isFinite(Number(row.value))||Number(row.value)<0)))) throw Error("Invalid first-release spread row");
 const finite=rows.filter(row=>row.value!==".");
 const daysBetween=(a:string,b:string)=>(Date.parse(a)-Date.parse(b))/86400000;
-const signals=claims?.signals??weeks.map(week=>{
+const signals=retailSignals??claims?.signals??weeks.map(week=>{
   const available=finite.filter(row=>row.realtime_start<week.date);
   const latest=available.at(-1), previous=available.at(-21);
   const gap=latest&&previous?daysBetween(latest.date,previous.date):NaN;
@@ -127,7 +141,7 @@ function summarize(controls:ReturnType<typeof replay>[]) {
   return {count:controls.length,sharpe:pct("sharpe"),profitFactor:pct("profitFactor")};
 }
 const timingNull=summarize(timing),labelNull=summarize(labels);
-const gates={...(claims?{coverage:signals.every(signal=>!signal.fallback)}:{}),sample:base.blocks.every(b=>b.cycles>=30&&b.changes>=30),winRate:base.winRate>=.48,
+const gates={...((claims||retail)?{coverage:signals.every(signal=>!signal.fallback)}:{}),sample:base.blocks.every(b=>b.cycles>=30&&b.changes>=30),winRate:base.winRate>=.48,
   profitFactor:(base.profitFactor??0)>=1.2,expectancy:base.expectancy>0&&base.totalReturnPct>0,
   drawdown:base.drawdownPct<=12,consistency:base.positiveFolds>=3,
   benchmark:base.sharpe!>Math.max(spy.sharpe!,monthlyStatic.sharpe!,weeklyStatic.sharpe!,equalRisk.sharpe!),
@@ -142,7 +156,7 @@ const covered={from:weeks[coveredStart].date,base:replay(active.slice(coveredSta
   stress:replay(active.slice(coveredStart,cut),coveredStart,cut,20),spy:spyBuyHold(coveredStart,cut,10),
   static:replay(constant(staticWeights,cut-coveredStart),coveredStart,cut,10)};
 const evidence={covered,sourceSha256:raw.map(x=>createHash("sha256").update(x).digest("hex")),symbols,
-  originalRows:rows.length, finiteObservations:finite.length, firstObservation:rows[0].date,
+  ...(retail ? { strategy: "retailLeadLag", signalSymbol: "XRT", sourceBars: retail.length, firstObservation: dates[0] } : { originalRows:rows.length, finiteObservations:finite.length, firstObservation:rows[0].date }),
   fallbackWeeks:signals.filter(signal=>signal.fallback).length,
   selectedHistorical:Object.fromEntries(riskSymbols.map(symbol=>[symbol,signals.slice(0,cut).filter(s=>s.selected===symbol).length])),
   base,stress,holdout,holdoutStress,spy,monthlyStatic,weeklyStatic,equalRisk,timingNull,labelNull,gates,
