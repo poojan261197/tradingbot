@@ -1,0 +1,90 @@
+{
+  "as_of": "2026-12-23",
+  "quantity_basis": "raw underlying common shares; not adjusted-share simulation units",
+  "events": [
+    {
+      "security_id": "CTLT@2020-09-21",
+      "effective_date": "2024-12-18",
+      "kind": "cash_merger",
+      "successors": [],
+      "cash_per_share": 63.5,
+      "announcement_date": "2024-02-05",
+      "sources": [
+        "https://www.sec.gov/Archives/edgar/data/1596783/000119312524280922/d902883d8k.htm"
+      ],
+      "uncertainty": "Actual delivery and cash credit timing unverified."
+    },
+    {
+      "security_id": "JNPR@2006-06-02",
+      "effective_date": "2025-07-02",
+      "kind": "cash_merger",
+      "successors": [],
+      "cash_per_share": 40,
+      "announcement_date": "2024-01-09",
+      "sources": [
+        "https://www.sec.gov/Archives/edgar/data/1645590/000114036125034206/ef20055124_ex99-3.htm"
+      ],
+      "uncertainty": "Actual delivery and cash credit timing unverified."
+    },
+    {
+      "security_id": "ANSS@2017-06-19",
+      "effective_date": "2025-07-17",
+      "kind": "stock_and_cash_merger",
+      "successors": [
+        {
+          "symbol": "SNPS",
+          "ratio": 0.3399
+        }
+      ],
+      "cash_per_share": 199.91,
+      "announcement_date": null,
+      "sources": [
+        "https://www.sec.gov/Archives/edgar/data/1013462/000114036125026141/ef20052066_8k.htm"
+      ],
+      "uncertainty": "Actual delivery and cash credit timing unverified."
+    },
+    {
+      "security_id": "K@1996-01-02",
+      "effective_date": "2025-12-11",
+      "kind": "cash_merger",
+      "successors": [],
+      "cash_per_share": 83.5,
+      "announcement_date": null,
+      "sources": [
+        "https://www.sec.gov/Archives/edgar/data/55067/000119312525315130/d90636d8k.htm"
+      ],
+      "uncertainty": "Actual delivery and cash credit timing unverified."
+    },
+    {
+      "security_id": "HOLX@2016-03-30",
+      "effective_date": "2026-04-07",
+      "kind": "cash_merger_with_contingent_value_right",
+      "successors": [],
+      "cash_per_share": 76,
+      "announcement_date": "2025-10-21",
+      "contingent_right": {
+        "units_per_raw_share": 1,
+        "maximum_cash_per_right": 3,
+        "transferable": false,
+        "status": "unresolved_payment_and_value"
+      },
+      "sources": [
+        "https://www.sec.gov/Archives/edgar/data/859737/000119312526144632/d135035d8k.htm"
+      ],
+      "uncertainty": "Only unconditional $76 cash; nontradeable CVR payments and actual settlement unverified."
+    },
+    {
+      "security_id": "EA@2011-12-20",
+      "effective_date": "2026-08-05",
+      "kind": "cash_merger",
+      "successors": [],
+      "cash_per_share": 210,
+      "announcement_date": "2025-09-29",
+      "transaction_close_date": "2026-08-04",
+      "sources": [
+        "https://www.ea.com/news/ea-announces-completion-of-acquisition"
+      ],
+      "uncertainty": "Transaction closed August 4; August 5 first unresolved session. Actual cash credit timing unverified."
+    }
+  ]
+}

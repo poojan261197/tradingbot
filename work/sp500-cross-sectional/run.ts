@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import type { HistoricalBar } from "../../server/backtest/types";
 import { dailyNavMetrics } from "../../server/backtest/etf-distance-pairs";
 
-type Name = "momentum" | "reversal" | "low_beta" | "ml_ridge" | "high_proximity";
+type Name = "momentum" | "reversal" | "low_beta" | "ml_ridge" | "high_proximity" | "low_idiosyncratic_volatility";
 type Bar = { open: number; close: number };
 type Interval = { id: string; ticker: string; company: string; start: string; end: string; removal_reason: string; bars: [number, number, number][] };
 type Security = Omit<Interval, "bars"> & { bars: Map<number, Bar> };
@@ -57,6 +57,19 @@ function beta(bars: Map<number, Bar>, prior: number) {
   return (xy - x * y / 126) / variance;
 }
 
+function residualVolatility(bars: Map<number, Bar>, prior: number) {
+  const market = securities.get("SPY")!.bars;
+  const coefficient = beta(bars, prior);
+  const residuals: number[] = [];
+  for (let j = prior - 125; j <= prior; j++) {
+    const stockReturn = bars.get(j)!.close / bars.get(j - 1)!.close - 1;
+    const marketReturn = market.get(j)!.close / market.get(j - 1)!.close - 1;
+    residuals.push(stockReturn - coefficient * marketReturn);
+  }
+  const mean = residuals.reduce((sum, value) => sum + value, 0) / residuals.length;
+  return Math.sqrt(residuals.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (residuals.length - 1));
+}
+
 function decisions(name: Name, from: number, to: number): Decision[] {
   if (name === "ml_ridge") {
     const list = ml!.decisions.filter(d => d.index >= from && d.index < to - 1);
@@ -74,6 +87,7 @@ function decisions(name: Name, from: number, to: number): Decision[] {
       const bars = securities.get(id)!.bars;
       const lookback = name === "high_proximity" ? 251 : 126;
       for (let j = prior - lookback; j <= prior; j++) if (!bars.has(j)) return [];
+      if (name === "low_idiosyncratic_volatility") return [{ id, score: residualVolatility(bars, prior) }];
       if (name === "high_proximity") {
         let high = 0;
         for (let j = prior - lookback; j <= prior; j++) high = Math.max(high, bars.get(j)!.close);
@@ -229,13 +243,13 @@ function randomized(list: Decision[]) {
   });
   return { randomTargets, mismatches };
 }
-const sensitivity = family === "terminal_sensitivity";
+const sensitivity = family === "terminal_sensitivity" || (family === "low_idiosyncratic_volatility" && !!terminalFile);
 const terminalRaw = sensitivity && terminalFile ? readFileSync(terminalFile) : undefined;
 if (sensitivity && !terminalRaw) throw new Error("Supply verified terminal mark file");
 const terminalEvidence = terminalRaw ? JSON.parse(terminalRaw.toString()) as { universeSha256: string; marks: Terminal[] } : undefined;
 if (terminalEvidence && terminalEvidence.universeSha256 !== createHash("sha256").update(raw).digest("hex")) throw new Error("Terminal marks source mismatch");
 const terminal = terminalEvidence ? new Map(terminalEvidence.marks.map(mark => [mark.event.security_id, mark])) : undefined;
-const candidates: Name[] = sensitivity ? ["momentum", "reversal", "low_beta"] : family === "low_beta" ? ["low_beta"] : family === "ml_ridge" ? ["ml_ridge"] : family === "high_proximity" ? ["high_proximity"] : ["momentum", "reversal"];
+const candidates: Name[] = family === "low_idiosyncratic_volatility" ? ["low_idiosyncratic_volatility"] : sensitivity ? ["momentum", "reversal", "low_beta"] : family === "low_beta" ? ["low_beta"] : family === "ml_ridge" ? ["ml_ridge"] : family === "high_proximity" ? ["high_proximity"] : ["momentum", "reversal"];
 const results = candidates.map(name => {
   const historical = decisions(name, start, cut), fresh = decisions(name, cut, dates.length);
   const base = replay(candidateTargets(historical), start, cut, 10, terminal);
@@ -251,7 +265,7 @@ const results = candidates.map(name => {
     const result = replay(candidateTargets(randomTargets), start, cut, 10);
     return { sharpe: result.sharpe, profitFactor: result.profitFactor, locked: result.locked.length, mismatches };
   });
-  const threshold = name === "high_proximity" ? .99 : name === "ml_ridge" ? .9875 : name === "low_beta" ? .9833 : .975;
+  const threshold = name === "low_idiosyncratic_volatility" ? 1 - .05 / 6 : name === "high_proximity" ? .99 : name === "ml_ridge" ? .9875 : name === "low_beta" ? .9833 : .975;
   const percentile = (key: "sharpe" | "profitFactor") => controls.map(c => c[key] ?? -Infinity).sort((a,b) => a-b)[Math.ceil(controls.length * threshold) - 1];
   const control = { count: controls.length, sharpe: percentile("sharpe"), profitFactor: percentile("profitFactor"),
     maxRetentionMismatch: Math.max(...controls.map(c => c.mismatches)), maxLocked: Math.max(...controls.map(c => c.locked)) };

@@ -55,3 +55,5 @@ Verify current runtime, broker state, working tree and dataset coverage before r
 - Refresh Graphify after material code changes using the documented commands. The tracked pre-commit hook refreshes and stages the three shared graph artifacts when the working tree matches the staged source. On a new clone, enable it with `git config --local core.hooksPath .githooks` after checking existing hook configuration.
 - Commit handoff, memory and the shared Graphify artifacts with relevant work. Keep local datasets, credentials, raw logs and Graphify caches/backups outside commits.
 - Before ending a session, leave enough verified context in project memory for Claude or Codex to resume with a focused graph query.
+
+- Low market-model residual-volatility stock ranking (2026-12-23): rejected baseline and assumed-terminal sensitivity; report work/sp500-cross-sectional/low-idiosyncratic-volatility-report.md. Six additional official merger terms and raw marks extend terminal sensitivity without altering prior evidence.

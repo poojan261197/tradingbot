@@ -1,0 +1,7 @@
+# Historical S&P 500 low idiosyncratic volatility
+
+Frozen 2026-12-23 before inspecting idiosyncratic-volatility ranks or return outcomes. Ang, Hodrick, Xing and Zhang (2006), The Cross-Section of Volatility and Expected Returns, https://doi.org/10.1111/j.1540-6261.2006.00836.x, document a negative relationship between idiosyncratic volatility and subsequent stock returns. This pilot uses a market-model residual-volatility proxy rather than their Fama–French three-factor construction.
+
+For each stock active on the preceding completed session, require 127 contiguous positive-trade adjusted closes. Regress the 126 daily stock returns on simultaneous SPY returns with intercept. Rank ascending by sample standard deviation of the regression's residual returns. Tie-break by interval ID. Buy lowest 20 at next weekly regular-session open, 1.5% of NAV each, 20% AGG, 50% cash. Same existing historical-membership replay, costs, skipped orders and lower-bound unresolved terminal holdings as the broad stock studies. No future membership filter or imputation.
+
+Use existing 2020–25 historical blocks and Jan–Nov 2026 already-viewed diagnostic, 256 matched eligible-pool and retention controls; p = 1 - .05/6 for the sixth distinct family in this runner. Same costed SPY and weekly static benchmark, sample, absolute, stress, drawdown and data gates; fresh prospective evidence required. Market-model residual volatility is not a replication of the three-factor paper. No orders.
