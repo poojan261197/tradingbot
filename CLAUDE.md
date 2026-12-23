@@ -6,6 +6,8 @@ This is the US/Alpaca trading bot in `C:\Users\pooja\OneDrive\Desktop\trading-bo
 
 The reusable prompt for starting a fresh Claude or Codex session is [docs/SESSION_PROMPT.md](docs/SESSION_PROMPT.md).
 
+Permanent cross-agent workflow and promotion requirements are in [AGENTS.md](AGENTS.md). Follow the `lw` startup checks before research; use the `lw` rules throughout every continuation.
+
 ## Mission
 
 Build a locally operated trading research system that learns from historical data, discovers and rigorously tests strategies, and runs qualified strategies on actual Alpaca paper trading. Continue empirical research until at least one independent active strategy passes validation and starts broker-paper trading. Profitability must be established by evidence over time.
@@ -19,6 +21,7 @@ The application uses TypeScript, Express, React/Vite, Drizzle and SQLite. It con
 - The Rayner forward observer and local paper sandbox collect evidence without submitting broker orders. The observer's stale data and startup scheduling were repaired; it refreshes missing adjusted bars and records only timely signals.
 - The December 22 continuation tested 20/10 and 55/20 ETF channels and VIX-conditioned size rotation. All three failed one or more deterministic gates despite positive historical returns. Detailed results are in project memory and `work/next-independent-screen/`, `work/vix-size-rotation/`.
 - The December 23 SEC pilot verified 24 historical security identities and 381 exact same-accession EPS pairs. Frozen five-session post-10-Q EPS drift failed absolute performance, costs, matched event selection and benchmark gates, including after a PKI rename sensitivity. Reuse `work/sec-filing-pilot/` and the cached SEC snapshots for a distinct original 8-K earnings-release and novel 10-Q disclosure study.
+- Original Item 2.02 and incremental 10-Q CFO screens subsequently verified 538 original submissions, 352 fiscal-period links and 77 original CFO pairs. Both failed deterministic promotion gates. The next independent direction is original MD&A narrative disclosure, with fixed pre-test language definitions and strict earlier-filing comparisons. Continue past rejected experiments in the same turn as directed in `AGENTS.md`.
 - The laptop contains years of collected data, including an approximately 5.1 GB SQLite database. SSH is available for narrow, read-only queries. The older laptop US trading engine was stopped with the user's approval to prevent interference with desktop paper positions. Keep laptop SSH, web access and data available. The India bot is outside scope.
 - Canonical repaired SPY/QQQ/IWM five-minute SIP data covers 2020 through November 2026, including 404,118 validated bars. Use the exact source and calendar checks described in project memory.
 - NVIDIA NIM supports multiple key pools, fallback, bounded rate limits, asynchronous council reviews and evidence-hash caching. Use the council on meaningful new evidence and keep deterministic execution independent of model availability.
@@ -38,11 +41,11 @@ Verify current runtime, broker state, working tree and dataset coverage before r
 
 ## Low-context workflow
 
-1. Read the imported project memory and use `git status --short` before edits.
-2. Query the existing graph with `graphify query "<question>" --budget 1500`. Expand relevant symbols with `graphify explain` and `graphify path`.
+1. Follow the `lw` startup smoke checks in `AGENTS.md`, read the imported project memory and use `git status --short` before edits.
+2. Query the existing graph with `lw explore "<question>"`. Confirm behavior with `lw ask` or a short source read. Use direct Graphify queries only if `lw` is unavailable.
 3. Inspect relevant sources and existing tests. Use `docs/research-validation-suite.md` for research criteria.
 4. Reuse cached datasets, previous research evidence and council reviews. Record hypotheses, data provenance, results, failures, source paths and next actions.
-5. Verify targeted behavior. Run `npm.cmd test`, `npm.cmd run check`, `npm.cmd run build` when applicable and `git diff --check` before committing.
+5. Verify targeted behavior with `lw verify` and run the full `lw verify` before committing. Use the ordinary package scripts and diff check only if `lw` is unavailable.
 6. Check available usage before expensive work. Checkpoint in memory before usage exhaustion and resume after the reported reset when scheduling tools support it. The existing Codex heartbeat is documented in memory.
 
 ## Keep the handoff current

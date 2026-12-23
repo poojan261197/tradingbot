@@ -6,13 +6,12 @@ Repository: https://github.com/poojan261197/tradingbot
 
 Local path: `C:\Users\pooja\OneDrive\Desktop\trading-bot`
 
-First, read:
+First, follow the persistent repository instructions in `AGENTS.md`, including the three `lw` startup checks, then read:
 
 - `CLAUDE.md`
 - `docs/PROJECT_MEMORY.md`
-- `graphify-out/GRAPH_REPORT.md`
 
-Use Graphify to explore relevant code and dependencies. Avoid scanning the entire repository unnecessarily.
+Use `lw explore` for focused Graphify code lookups. Avoid reading the entire graph report or scanning the repository unnecessarily. The persistent `lw` workflow and promotion requirements in `AGENTS.md` apply without needing to be repeated in the chat.
 
 ## Primary objective
 
@@ -55,5 +54,7 @@ We already have a passive portfolio running on Alpaca paper trading. Verify its 
 - Checkpoint progress before approaching usage limits and resume after reset when scheduling is available.
 
 Work autonomously. Make reasonable implementation decisions, resolve recoverable errors and continue experimenting without waiting for routine approvals.
+
+A rejected strategy is a result, not a stopping point. After each experiment, update project memory, verify, commit and push, then start the next most promising unexplored strategy within the same turn. Continue until the independent active paper-trading objective is met or a decision only the owner can make blocks further progress.
 
 Start by verifying the current repository, paper trading status and latest research results, then proceed with the most promising unexplored strategies.

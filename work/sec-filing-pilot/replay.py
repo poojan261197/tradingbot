@@ -50,8 +50,21 @@ def metrics(nav, trades, start_value=100000):
             'winRate': sum(t['pnl'] > 0 for t in trades) / len(trades) if trades else 0}
 
 
+external_events = filings.get('strategy') is not None
 events, missing_pair, bad_time = [], 0, 0
-for item in filings['results']:
+if external_events:
+    seen = set()
+    for event in filings['events']:
+        i, s = event['i'], event['id']
+        accepted = dt.datetime.fromisoformat(event['accepted'].replace('Z', '+00:00'))
+        if (accepted.tzinfo is None or not start <= i <= end or not active(s, i)
+                or dates[i] <= accepted.astimezone(ZoneInfo('America/New_York')).date().isoformat()
+                or event['decisionDate'] >= dates[i]
+                or event['accession'] in seen or not isinstance(event['signal'], bool)):
+            raise ValueError('Invalid external event: ' + event['accession'])
+        seen.add(event['accession'])
+        events.append(event)
+for item in filings.get('results', []):
     if not item['identity']:
         continue
     for filing in item['filings']:
@@ -174,15 +187,21 @@ def test(begin, stop, seed):
         randomized = [e for pool in pools.values() for e in rng.sample(pool, sum(e['signal'] for e in pool))]
         m, _, _ = replay(randomized, begin, stop, .001)
         nulls.append(m)
+    control_metrics = {'n': len(nulls),'p95Sharpe': quantile([m['sharpe'] for m in nulls], .95),
+                       'p95PF': quantile([m['pf'] for m in nulls], .95)}
+    if external_events:
+        control_metrics.update(p975Sharpe=quantile([m['sharpe'] for m in nulls], .975),
+                               p975PF=quantile([m['pf'] for m in nulls], .975))
     return {'base': base, 'stress': stress, 'spy': control(begin,stop,{'SPY':1}),
             'static': control(begin,stop,{'SPY':.3,'AGG':.2}),
-            'null': {'n': len(nulls),'p95Sharpe': quantile([m['sharpe'] for m in nulls], .95),
-                     'p95PF': quantile([m['pf'] for m in nulls], .95)}, 'trades': trades, 'nav': nav}
+            'null': control_metrics, 'trades': trades, 'nav': nav}
 
 result = {'filingsSha256': hashlib.sha256(raw).hexdigest(), 'universeHash': filings['universeHash'],
-          'panel': len(filings['panel']), 'verified': sum(bool(r['identity']) for r in filings['results']),
+          'panel': len(filings['panel']), 'verified': len(filings['panel']) if external_events else sum(bool(r['identity']) for r in filings['results']),
           'eligibleEvents': len(events), 'positiveEvents': sum(e['signal'] for e in events), 'missingPair': missing_pair, 'badTime': bad_time,
           'events': events, 'historical': test(start,cut,230120), 'holdout': test(cut,end+1,230121)}
+if external_events:
+    result.update(strategy=filings['strategy'], sourceAudit=filings['audit'])
 marks_raw = (root / 'sp500-membership/terminal-marks.json').read_bytes()
 marks = json.loads(marks_raw)
 assert marks['universeSha256'] == hashlib.sha256((root / 'sp500-membership/universe-bars.json').read_bytes()).hexdigest()
