@@ -26,6 +26,11 @@ const studies: Record<string, { name: string; hypothesis: string; limitations: s
     hypothesis: "Original quarterly filing lag in exchange sessions is strictly shorter than the previously accepted same-quarter original filing. Next open entry and 20-session hold. Historical PF, consistency, benchmark, matched controls and cost gates fail. Evaluate independent hypotheses without adjusting viewed results.",
     limitations: "Bounded 45-of-48 verified cohort, original SEC submission acceptance metadata, original filing header audit pending, adjusted SIP, 2026 repeatedly viewed. No formal walk-forward or tournament or orders authorized.",
   },
+  original_quarterly_book_to_market_rank: {
+    name: "sec_original_quarterly_book_to_market_rank_v1",
+    hypothesis: "Highest-quartile original positive book equity divided by positive reported common shares times a strictly earlier identity-scoped raw SIP close, ranked against earlier eligible original filing peers. Next open and 60-session hold. Historical benchmark and matched control fail; 2026 diagnostic is positive. Evaluate independent hypotheses without tuning viewed results.",
+    limitations: "45 of 48 verified identities, twelve excluded for multiple cover symbols; original inline reconciliation and share-class/split validation pending. Raw valuation marks and ordinary trade marks audited; adjusted execution diagnostic and unresolved terminal economics. No formal walk-forward or tournament or orders authorized.",
+  },
 };
 const study = studies[candidate.strategy];
 if (!study) throw new Error("Unknown SEC study");
