@@ -10,15 +10,32 @@ if (!input || !output)
 const raw = readFileSync(input);
 const candidate = JSON.parse(raw.toString());
 const base = candidate.historical.base;
-const repurchase = candidate.strategy === "original_common_stock_repurchase_intensity";
+const studies: Record<string, { name: string; hypothesis: string; limitations: string }> = {
+  original_quarterly_gross_profitability_rank: {
+    name: "sec_original_quarterly_gross_profitability_rank_v1",
+    hypothesis: "Highest-quartile original quarterly gross-profit-to-assets rank among at least 12 contemporaneous historical peers, next open entry and 60-session hold. Historical benchmark, matched control and sample gates fail; the 2026 viewed interval loses money. Evaluate independent hypotheses.",
+    limitations: "Bounded development cohort, 45 of 48 identities verified, incomplete gross-profit fact coverage, original inline fact audit pending, adjusted SIP, 2026 repeatedly viewed and negative. Reserved issuer cohort remains untested. No formal walk-forward or tournament and no orders authorized.",
+  },
+  original_common_stock_repurchase_intensity: {
+    name: "sec_original_common_stock_repurchase_intensity_v1",
+    hypothesis: "Highest-quartile original common-stock repurchase cash outlay normalized to assets and fiscal duration, ranked against earlier eligible peers. Historical benchmark and matched controls fail with two unresolved exits; 2026 diagnostic is positive. Evaluate independent hypotheses without tuning viewed results.",
+    limitations: "Bounded 45-of-48 verified cohort, same-accession facts, original inline audit pending, adjusted SIP, unresolved terminal events and repeatedly viewed 2026. Reserved issuer cohort remains untested. No formal walk-forward or tournament or orders authorized.",
+  },
+  original_quarterly_filing_acceleration: {
+    name: "sec_original_quarterly_filing_acceleration_v1",
+    hypothesis: "Original quarterly filing lag in exchange sessions is strictly shorter than the previously accepted same-quarter original filing. Next open entry and 20-session hold. Historical PF, consistency, benchmark, matched controls and cost gates fail. Evaluate independent hypotheses without adjusting viewed results.",
+    limitations: "Bounded 45-of-48 verified cohort, original SEC submission acceptance metadata, original filing header audit pending, adjusted SIP, 2026 repeatedly viewed. No formal walk-forward or tournament or orders authorized.",
+  },
+};
+const study = studies[candidate.strategy];
+if (!study) throw new Error("Unknown SEC study");
 const hash = createHash("sha256").update(raw).digest("hex");
 await initStorage();
 const { review, reused } = await runOrGetStrategyCouncilReview(
   {
     input: {
-      strategyName: repurchase ? "sec_original_common_stock_repurchase_intensity_v1" : "sec_original_quarterly_gross_profitability_rank_v1",
-      hypothesis:
-        repurchase ? "Highest-quartile original common-stock repurchase cash outlay normalized to assets and fiscal duration, ranked against earlier eligible peers. Historical benchmark and matched controls fail with two unresolved exits; 2026 diagnostic is positive. Evaluate independent hypotheses without tuning viewed results." : "Highest-quartile original quarterly gross-profit-to-assets rank among at least 12 contemporaneous historical peers, next open entry and 60-session hold. Historical benchmark, matched control and sample gates fail; the 2026 viewed interval loses money. Evaluate independent hypotheses.",
+      strategyName: study.name,
+      hypothesis: study.hypothesis,
       mode: "fast",
       evidenceAsOf: "2026-11-30T23:59:59.000Z",
       metrics: {
@@ -58,8 +75,7 @@ const { review, reused } = await runOrGetStrategyCouncilReview(
           holdout: candidate.holdout.base,
           holdoutStress: candidate.holdout.stress,
           holdoutNull: candidate.holdout.null,
-          limitations:
-            repurchase ? "Bounded 45-of-48 verified cohort, same-accession facts, original inline audit pending, adjusted SIP, unresolved terminal events and repeatedly viewed 2026. Reserved issuer cohort remains untested. No formal walk-forward or tournament or orders authorized." : "Bounded development cohort, 45 of 48 identities verified, incomplete gross-profit fact coverage, original inline fact audit pending, adjusted SIP, 2026 repeatedly viewed and negative. Reserved issuer cohort remains untested. No formal walk-forward or tournament and no orders authorized.",
+          limitations: study.limitations,
         }),
       },
     },
