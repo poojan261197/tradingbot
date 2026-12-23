@@ -1,0 +1,9 @@
+# Regular quarterly cash dividend increase — rejected 2026-12-23
+
+Frozen 45/48 verified development cohort, regular domestic cash dividend rate strictly above comparable previous quarterly rate, adjusted for intervening splits, next open and 60-session hold. Cash dividend process and ex-dates are obtained from the [Alpaca historical corporate actions endpoint](https://docs.alpaca.markets/us/v1.1/reference/corporateactions-1). Uses later of ex-date/process date as conservative decision-day proxy; original declaration and source availability require separate validation. Prior 70–110-calendar-day quarterly gap. No outcome tuning.
+
+24 bounded historical data calls and 24 cached batches, 45 symbols, 1,199 cash dividends, 3 split records, 15 special/foreign/unknown excluded, 144 membership/time exclusions, 39 nonquarterly pairs, one split-adjusted pair, 959 eligible events, 200 positive signals. Historical 2020–25 177 trades (55/65/57), +4.645%, PF 1.514, daily Sharpe .362, DD 3.697%, stress +4.174% PF 1.452. Negative 2022–23 block -.521%, PF .766. Matched p97.5 Sharpe .957/PF 2.597, SPY .780/static .760. Viewed 2026 22 trades +1.500%, PF 3.787, stress +1.441%, PF 3.608. No locked or skipped exits; 398/398 ordinary raw marks audited.
+
+Reject benchmark, matched controls, fold consistency, point-in-time vendor provenance and fresh validation despite positive viewed 2026. No reserved issuer holdout opened. Council reject .72, key 4cf6f398774a, all roles available, authority none. The special/foreign/unknown dividends were excluded, not counted as qualifying events. No orders.
+
+Reproduce collect.ts, extract.py and the shared SEC replay. External work/dividend-increase/actions/manifest.json stores cohort hash and cache hashes, events.json SHA256 fb89b90bf9755c20ff3733bff175701eeef1910b6bad8adc7e817d7bfe1f9bb5, replay.json 1083a497139209ada900bcfa6a7de614a2a475283f6784887de937d5c3841688, council.json.

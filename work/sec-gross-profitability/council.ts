@@ -31,6 +31,11 @@ const studies: Record<string, { name: string; hypothesis: string; limitations: s
     hypothesis: "Highest-quartile original positive book equity divided by positive reported common shares times a strictly earlier identity-scoped raw SIP close, ranked against earlier eligible original filing peers. Next open and 60-session hold. Historical benchmark and matched control fail; 2026 diagnostic is positive. Evaluate independent hypotheses without tuning viewed results.",
     limitations: "45 of 48 verified identities, twelve excluded for multiple cover symbols; original inline reconciliation and share-class/split validation pending. Raw valuation marks and ordinary trade marks audited; adjusted execution diagnostic and unresolved terminal economics. No formal walk-forward or tournament or orders authorized.",
   },
+  regular_quarterly_dividend_increase: {
+    name: "regular_quarterly_dividend_increase_v1",
+    hypothesis: "Regular domestic quarterly cash dividend strictly increases versus prior comparable dividend adjusted by intervening splits. Decision on the later of ex-date and vendor process date, next open and 60-session hold. Historical benchmark and matched controls fail despite positive viewed 2026.",
+    limitations: "45 of 48 verified historical identities; historical action archive lacks original declaration and point-in-time source availability evidence, adjusted execution diagnostic, no formal walk-forward or tournament or orders authorized. Reserved issuer holdout unopened.",
+  },
   original_direct_insider_purchase: {
     name: "sec_original_direct_insider_purchase_v1",
     hypothesis: "Original single officer or director Form 4 direct common-stock purchase code P with at least $50,000 reported notional. Next open and 20-session hold. Historical PF, stress, benchmark and matched controls fail; 2026 through September negative. Evaluate independent hypotheses.",
