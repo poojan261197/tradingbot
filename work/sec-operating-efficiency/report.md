@@ -1,0 +1,7 @@
+# Original quarterly operating efficiency improvement — rejected 2026-12-23
+
+Frozen original annualized quarterly sales / ending assets, strictly increases against earlier accepted same fiscal-quarter original ratio with identical revenue tag, next open and 60-session hold. Adapted operating-efficiency component of Piotroski (2000). 45/48 verified original issuer identities, 865 filings, 817 valid ratios; 48 missing/ambiguous sales/assets, 151 missing/ambiguous comparable original reports or tags, 666 eligible pairs and 416 positives.
+
+Historical 335 trades (86/136/113), +7.721%, PF1.487, daily Sharpe .402, DD6.698%, stress +6.807% PF1.422, two positive blocks. Matched p97.5 Sharpe .590/PF1.774, SPY .780/static .760. Viewed 2026 70 trades +3.412%, PF1.965, stress +3.225% PF1.898. Historical eight skipped, two locked FB and RE; 2026 three skipped, one locked CAG. Ordinary raw execution marks 807/807, zero missing. Locked valuations are unresolved lower-bound outcomes. Reject historical benchmark, matched, consistency, source/execution and fresh holdout despite positive viewed 2026. Reserved issuer cohort unopened. Council reject .55, all roles available, authority none, key 8c77a9267ac7. No orders.
+
+External work/sec-operating-efficiency/events.json SHA256 0ed3f86f2a4ca961200e14dd03c9bfa01951b8e42917c31f2c0b47aef0715803, replay.json 61d98e0fc587a3ca9e73f21a9febe52c062a796116fb5896220a9ef6fa45f29f, council.json. Reproduce extract.py and shared SEC replay.

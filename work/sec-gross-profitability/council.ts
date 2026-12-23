@@ -31,6 +31,11 @@ const studies: Record<string, { name: string; hypothesis: string; limitations: s
     hypothesis: "Highest-quartile original positive book equity divided by positive reported common shares times a strictly earlier identity-scoped raw SIP close, ranked against earlier eligible original filing peers. Next open and 60-session hold. Historical benchmark and matched control fail; 2026 diagnostic is positive. Evaluate independent hypotheses without tuning viewed results.",
     limitations: "45 of 48 verified identities, twelve excluded for multiple cover symbols; original inline reconciliation and share-class/split validation pending. Raw valuation marks and ordinary trade marks audited; adjusted execution diagnostic and unresolved terminal economics. No formal walk-forward or tournament or orders authorized.",
   },
+  original_quarterly_operating_efficiency_improvement: {
+    name: "sec_original_quarterly_operating_efficiency_improvement_v1",
+    hypothesis: "Original annualized quarterly revenue/ending assets strictly increases against earlier same-quarter original ratio with identical revenue tag. Next open and 60-session hold. Historical benchmark and matched controls fail despite positive viewed 2026.",
+    limitations: "45 of 48 verified identities; original inline validation pending, adjusted execution diagnostic with two historical and one 2026 locked exits. Reserved issuer cohort unopened. No formal walk-forward or tournament or orders authorized.",
+  },
   original_quarterly_current_ratio_improvement: {
     name: "sec_original_quarterly_current_ratio_improvement_v1",
     hypothesis: "Original classified current assets/current liabilities strictly increases versus earlier accepted same fiscal quarter original ratio. Next open and 60-session hold. Historical benchmark and matched controls fail despite positive viewed 2026.",
