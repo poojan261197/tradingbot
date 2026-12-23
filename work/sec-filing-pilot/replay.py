@@ -51,6 +51,9 @@ def metrics(nav, trades, start_value=100000):
 
 
 external_events = filings.get('strategy') is not None
+holding_period = filings.get('holdSessions', 5) if external_events else 5
+if not isinstance(holding_period, int) or not 1 <= holding_period <= 252:
+    raise ValueError('Invalid frozen holding period')
 events, missing_pair, bad_time = [], 0, 0
 if external_events:
     seen = set()
@@ -128,7 +131,7 @@ def replay(chosen, begin, stop, cost, rename_marks=None):
                 continue
             qty = (budget - 1) / (bar[0] * (1 + cost))
             cash -= budget
-            held[s] = {'id': s, 'entry': i, 'exitDue': min(i+5, stop-1), 'qty': qty, 'basis': budget,
+            held[s] = {'id': s, 'entry': i, 'exitDue': min(i+holding_period, stop-1), 'qty': qty, 'basis': budget,
                        'accession': e['accession']}
         nav.append(cash + sum(pos['qty'] * prices[s][i][1] for s, pos in held.items()))
     summary = metrics(nav, trades)
@@ -202,6 +205,8 @@ result = {'filingsSha256': hashlib.sha256(raw).hexdigest(), 'universeHash': fili
           'events': events, 'historical': test(start,cut,230120), 'holdout': test(cut,end+1,230121)}
 if external_events:
     result.update(strategy=filings['strategy'], sourceAudit=filings['audit'])
+    if 'holdSessions' in filings:
+        result['holdSessions'] = holding_period
 marks_raw = (root / 'sp500-membership/terminal-marks.json').read_bytes()
 marks = json.loads(marks_raw)
 assert marks['universeSha256'] == hashlib.sha256((root / 'sp500-membership/universe-bars.json').read_bytes()).hexdigest()

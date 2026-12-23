@@ -13,7 +13,7 @@ Read `CLAUDE.md` and `docs/PROJECT_MEMORY.md` at the start of each session. `doc
 - From the repo, first run `lw status`, `lw verify --only diff`, and `'echo hi' | lw run -`. If any fails, report once and continue with ordinary tools without retrying `lw` in a loop.
 - Run `lw verify` for TypeScript, tests, build and diff checks (`--only test --test server/x.test.ts` for a single test).
 - Use `lw run '<command>'` for scripts, backtests and laptop queries. Pipe a PowerShell here-string into `lw run -` if the command contains double quotes. For laptop SSH, use `lw run --cmd -` and redirect the query script with `<`. Run long-lived services normally.
-- Use `lw explore "<question>"` to locate code, `lw ask` or a short source read to verify behavior, `lw json` for large JSON evidence and `lw web` for web pages. `--nim` can assist with difficult lookups. Do not read the entire Graphify report or skill; inspect relevant excerpts only.
+- Use `lw explore "<question>"` to locate code, `lw ask` or a short source read to verify behavior, `lw json` for large JSON evidence and `lw web` for web pages. NVIDIA NIM's Nemotron 3.5 Super free tier is the default reasoning worker, with automatic laptop-model fallback; `--local` sends ask/explore/web to the laptop first. Do not read the entire Graphify report or skill; inspect relevant excerpts only.
 - Keep tool output small. Decision-driving figures must be taken from verbatim JSON or directly read source lines, never model summaries. Delegate labor only; decisions, risk limits, promotion and execution remain deterministic. If independent subagents are used, give concise self-contained briefs, ask for answers under 150 words, and have them use `lw` too.
 
 ## Research and paper promotion
