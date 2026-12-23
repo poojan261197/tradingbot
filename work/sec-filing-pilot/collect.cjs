@@ -4,6 +4,8 @@ const crypto = require("node:crypto");
 require("dotenv").config({ quiet: true });
 const root = process.argv[2],
   dest = process.argv[3];
+const offset = Number(process.argv[4] ?? 0), count = Number(process.argv[5] ?? 24);
+if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(count) || count < 1) throw Error("Invalid panel slice");
 fs.mkdirSync(dest, { recursive: true });
 const sha = (x) => crypto.createHash("sha256").update(x).digest("hex");
 const json = (name, value) =>
@@ -93,7 +95,7 @@ function eps(facts, filing) {
         sha("sec-filing-pilot-v1|" + b.id),
       ),
     )
-    .slice(0, 24)
+    .slice(offset, offset + count)
     .map(({ bars, ...r }) => r);
   const tickers = parse(
     await cache(
@@ -152,7 +154,7 @@ function eps(facts, filing) {
             .filter(
               (f) =>
                 f.form === "10-Q" &&
-                f.filed >= "2020-01-02" &&
+                f.filed >= "2020-01-02" && f.filed >= member.start &&
                 f.filed <= "2026-11-30" &&
                 (!member.end || f.filed < member.end),
             )
