@@ -234,6 +234,10 @@ All strategy work must include realistic costs, stress costs, non-overlapping wa
 
 - Frozen published positive prior close to first-half-hour return, QQQ buy 15:30/sell 15:55, 30% sleeve. 1,733/1,737 canonical raw SIP sessions, 13 early closes excluded from entries, 1,487 historical / 228 diagnostic eligible. Historical 843 trades (303/262/278), -41.330%, PF .137, Sharpe -7.871, daily DD 41.684%, intraday DD 41.790%, 0/3 positive blocks, stress -64.843% PF .044. Matched p95 Sharpe -7.135/PF .168, SPY .780/static .760. 2026 123 trades -6.637% PF .087, stress -13.275% PF .006. Reject all numerical gates except sample, raw signal corporate-action reconciliation and untouched holdout incomplete. Council reject .94 all roles, authority none key 1c40efd9ef0f; suggested already-run controls. Evidence 9524b23ddd75; reproduction work/intraday-momentum/report.md. No orders.
 
+### Original unemployment-claims risk-premium allocation (2026-12-23, rejected)
+
+- Official initial-release ALFRED ICSA 914 observations from May 2009 and USPRIV 251 from Jan 2006; 910 strictly earlier payroll-normalized claims. Frozen latest four mean versus prior 52-week median, high selects 30% SPY otherwise IEF, 20% AGG and 50% cash; 141 static fallback weeks. Historical 888 cycles/52 switches (5/8/20/19), +54.127%, PF1.300, Sharpe .642, DD11.199%, 3/4 positive blocks, stress +48.893% PF1.273. Matched timing p97.5 .845/PF1.396, swap .689/PF1.334; SPY .859/static monthly .940/weekly .925/equal .998. 2026 49 cycles/zero changes +2.013% PF1.199/+1.893% stress PF1.187. Covered-period Sharpe .628 vs SPY .888/static .941. Reject data, independent-switch sample, benchmark, matched and diagnostic changes, execution and fresh holdout. Council reject .68 all roles, authority none f0dfb207e408; mischaracterized three positive blocks. Prior Baa replay byte-identical after shared adapter extension. Report work/claims-risk-premium/report.md, source f5381811413f/evidence a82a041e8b5b. No orders.
+
 ## NVIDIA NIM and council
 
 - NIM uses the OpenAI-compatible NVIDIA endpoint configured in `server/nim/nim-client.ts`.
@@ -406,3 +410,5 @@ Operating efficiency checkpoint: full `lw verify` passed TypeScript, 71 test fil
 Annual financial-strength checkpoint: full lw verify passed TypeScript, 71 test files / 297 tests, build and diff.
 
 QQQ intraday momentum checkpoint: targeted TypeScript check and full lw verify passed TypeScript, 71 test files / 297 tests, build and diff.
+
+Claims risk-premium checkpoint: targeted shared runner TypeScript check and full lw verify passed TypeScript, 71 test files / 297 tests, build and diff; Baa evidence byte-identical.

@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import type { HistoricalBar } from "../../server/backtest/types";
 import { dailyNavMetrics } from "../../server/backtest/etf-distance-pairs";
+import { claimsSignals, type OriginalRow } from "../claims-risk-premium/signals";
 
-const [pricesFile, spreadsFile, oldCalendar, newCalendar, output] = process.argv.slice(2);
+const [pricesFile, spreadsFile, oldCalendar, newCalendar, output, strategy = "creditSpread"] = process.argv.slice(2);
 if (!output) throw Error("Supply price snapshot, ALFRED first-release spreads, calendars and output");
 const raw = [pricesFile,spreadsFile,oldCalendar,newCalendar].map(file=>readFileSync(file));
 const symbols = ["SPY","IEF","AGG"];
@@ -33,13 +34,15 @@ const closes=dates.map((_,i)=>symbols.map(symbol=>prices[symbol][i].c));
 const weightsFor = (symbol:string)=>symbols.map(s=>s===symbol?.3:s==="AGG"?.2:0);
 const staticWeights=weightsFor("SPY"), equalWeights=[.15,.15,.2];
 type SpreadRow={date:string;realtime_start:string;realtime_end:string;value:string};
-const spreadSource=JSON.parse(raw[1].toString()) as {observations:SpreadRow[]};
-const rows=spreadSource.observations;
+const source=JSON.parse(raw[1].toString()) as {observations?:SpreadRow[];series?:Record<string,OriginalRow[]>};
+if (strategy!=="creditSpread"&&strategy!=="claims") throw Error("Unknown allocation strategy");
+const claims=strategy==="claims"?claimsSignals(source.series!,weeks,weightsFor):null;
+const rows=claims?source.series!.ICSA:source.observations!;
 if(rows.some((row,i)=>(i>0&&rows[i-1].date>=row.date)||row.realtime_start<row.date||
   (row.value!=="."&&(!Number.isFinite(Number(row.value))||Number(row.value)<0)))) throw Error("Invalid first-release spread row");
 const finite=rows.filter(row=>row.value!==".");
 const daysBetween=(a:string,b:string)=>(Date.parse(a)-Date.parse(b))/86400000;
-const signals=weeks.map(week=>{
+const signals=claims?.signals??weeks.map(week=>{
   const available=finite.filter(row=>row.realtime_start<week.date);
   const latest=available.at(-1), previous=available.at(-21);
   const gap=latest&&previous?daysBetween(latest.date,previous.date):NaN;
@@ -124,7 +127,7 @@ function summarize(controls:ReturnType<typeof replay>[]) {
   return {count:controls.length,sharpe:pct("sharpe"),profitFactor:pct("profitFactor")};
 }
 const timingNull=summarize(timing),labelNull=summarize(labels);
-const gates={sample:base.blocks.every(b=>b.cycles>=30&&b.changes>=30),winRate:base.winRate>=.48,
+const gates={...(claims?{coverage:signals.every(signal=>!signal.fallback)}:{}),sample:base.blocks.every(b=>b.cycles>=30&&b.changes>=30),winRate:base.winRate>=.48,
   profitFactor:(base.profitFactor??0)>=1.2,expectancy:base.expectancy>0&&base.totalReturnPct>0,
   drawdown:base.drawdownPct<=12,consistency:base.positiveFolds>=3,
   benchmark:base.sharpe!>Math.max(spy.sharpe!,monthlyStatic.sharpe!,weeklyStatic.sharpe!,equalRisk.sharpe!),
@@ -134,7 +137,7 @@ const gates={sample:base.blocks.every(b=>b.cycles>=30&&b.changes>=30),winRate:ba
   holdout:holdout.totalReturnPct>0&&holdoutStress.totalReturnPct>0&&holdout.expectancy>0&&
     (holdout.profitFactor??0)>=1.15&&(holdoutStress.profitFactor??0)>=1.15&&holdout.changes>=12};
 const coveredStart=signals.findIndex(signal=>!signal.fallback);
-if(coveredStart<0||coveredStart>=cut)throw Error("No historical credit spread coverage");
+if(coveredStart<0||coveredStart>=cut)throw Error("No historical original signal coverage");
 const covered={from:weeks[coveredStart].date,base:replay(active.slice(coveredStart,cut),coveredStart,cut,10),
   stress:replay(active.slice(coveredStart,cut),coveredStart,cut,20),spy:spyBuyHold(coveredStart,cut,10),
   static:replay(constant(staticWeights,cut-coveredStart),coveredStart,cut,10)};
@@ -143,6 +146,6 @@ const evidence={covered,sourceSha256:raw.map(x=>createHash("sha256").update(x).d
   fallbackWeeks:signals.filter(signal=>signal.fallback).length,
   selectedHistorical:Object.fromEntries(riskSymbols.map(symbol=>[symbol,signals.slice(0,cut).filter(s=>s.selected===symbol).length])),
   base,stress,holdout,holdoutStress,spy,monthlyStatic,weeklyStatic,equalRisk,timingNull,labelNull,gates,
-  qualified:Object.values(gates).every(Boolean),signals};
+  qualified:Object.values(gates).every(Boolean),signals,...(claims?{strategy:"claimsRiskPremium",claimsAudit:claims.audit}: {})};
 writeFileSync(output,JSON.stringify(evidence));
-console.log(JSON.stringify({...evidence,signals:undefined}));
+console.log(JSON.stringify({...evidence,signals:undefined,...(claims?{claimsAudit:{...claims.audit,normalizedRows:undefined}}:{})}));

@@ -9,13 +9,14 @@ if (!path || !output) throw new Error("Supply frozen evidence and council output
 const raw = readFileSync(path);
 const evidence = JSON.parse(raw.toString());
 const candidate = evidence;
+const claims = evidence.strategy === "claimsRiskPremium";
 const base = candidate.base;
 const artifactHash = createHash("sha256").update(raw).digest("hex");
 await initStorage();
 const result = await runOrGetStrategyCouncilReview({
   input: {
-    strategyName: "alfred_baa_credit_spread_trend_v1",
-    hypothesis: "Weekly 30% SPY if the latest strictly earlier ALFRED first-release Baa spread is lower than 20 observations earlier, else 30% IEF, always 20% AGG and 50% cash. Historical PF and stress pass but missing early original releases, sample, drawdown, benchmark and matched controls fail. 2026 positive but too few rotations. Evaluate independent research without retuning.",
+    strategyName: claims ? "alfred_claims_uncertainty_risk_premium_v1" : "alfred_baa_credit_spread_trend_v1",
+    hypothesis: claims ? "Weekly 30% SPY for above-median normalized initial claims uncertainty, otherwise IEF; 20% AGG and 50% cash. Data coverage, independent switch sample, matched timing and benchmark gates fail despite positive historic and viewed 2026 returns. Evaluate independent alternatives." : "Weekly 30% SPY if the latest strictly earlier ALFRED first-release Baa spread is lower than 20 observations earlier, else 30% IEF, always 20% AGG and 50% cash. Historical PF and stress pass but missing early original releases, sample, drawdown, benchmark and matched controls fail. 2026 positive but too few rotations. Evaluate independent research without retuning.",
     mode: "fast",
     evidenceAsOf: "2026-11-30T23:59:59.000Z",
     metrics: { totalTrades: base.cycleCount, winRate: base.winRate, profitFactor: base.profitFactor,
@@ -26,7 +27,7 @@ const result = await runOrGetStrategyCouncilReview({
       dataQualitySummary: JSON.stringify({ artifactHash, units: "Calendar daily NAV Sharpe, drawdown percent in artifact, portfolio expectancy per trade",
         base, stress: candidate.stress, holdout: candidate.holdout, holdoutStress: candidate.holdoutStress,
         controls: {timing: evidence.timingNull, labels: evidence.labelNull}, benchmarks: {spy: evidence.spy, monthlyStatic: evidence.monthlyStatic, weeklyStatic: evidence.weeklyStatic, equal: evidence.equalRisk}, gates: candidate.gates,
-        note: "Official FRED output type 4 first-release archive returns 3351 observations beginning 2014-01-27 with release dates; 145 missing and 293 fallback weeks. Covered-period same-window benchmark diagnostics also fail. Archival provenance and raw execution remain to be independently validated. Fresh prospective evidence required. Council has no execution authority." }) },
+        note: claims ? "Official ALFRED ICSA and USPRIV initial releases, normalized with strictly earlier private payroll. 141 static fallback weeks, 52 historical switches and zero 2026 switches. Original source endpoint audit, raw execution and fresh holdout pending. No broker authority." : "Official FRED output type 4 first-release archive returns 3351 observations beginning 2014-01-27 with release dates; 145 missing and 293 fallback weeks. Covered-period same-window benchmark diagnostics also fail. Archival provenance and raw execution remain to be independently validated. Fresh prospective evidence required. Council has no execution authority." }) },
   },
   evidence: {},
 }, 1, storage);

@@ -1,0 +1,9 @@
+# Original unemployment-claims uncertainty risk premium — rejected 2026-12-23
+
+Official ALFRED output_type 4: 914 ICSA original release rows starting May 30 2009 (release June 4), 251 USPRIV rows starting Jan 2006; 910 claims normalized using a strictly earlier released payroll observation. Four unavailable normalizations, first covered decision June 28 2010, 141 static fallback weeks. Frozen comparison of latest four normalized claims versus prior 52-week median, higher selects SPY, otherwise IEF. 265/623 SPY/IEF historical weeks.
+
+2009–25 888 cycles and 52 selection changes (5/8/20/19), +54.127%, PF1.300, daily Sharpe .642, DD11.199%, 3/4 positive blocks, stress +48.893% PF1.273 DD11.382%. SPY .859, monthly/weekly static .940/.925, equal risk .998. Matched timing p97.5 .845/PF1.396, label swap .689/PF1.334. Viewed 2026 49 cycles and zero changes, +2.013% PF1.199/+1.893% stress PF1.187. Descriptive covered-period Sharpe .628 vs SPY .888 and weekly static .941, still fails. Reject data, independent switch sample, benchmarks, matched controls, diagnostic changes, original source verification, raw execution, fresh holdout. No orders.
+
+Council reject .68, all roles, authority none key f0dfb207e408. Council incorrectly suggested three positive historical blocks itself implied overfitting; the frozen consistency pilot passed. Existing Baa replay from shared runner reproduced identical SHA256 dda27288a0d9288fcc389981c9e16c4d1b25f28c07b14afa68ef9007ab3823cc.
+
+External work/claims-risk-premium/first-release.json SHA256 f5381811413fa2bc2daf50e64d99889fd8bf7d5c7c2a8d1a5fdec6b0a352ca77, evidence.json a82a041e8b5bc4223a38400a5742dbeca97f1077f2c8e272b613d3b817151b58, council.json and manifest. Reproduce collect.cjs, shared credit-spread-allocation/run.ts with the claims argument after the output path, and shared council.ts.
