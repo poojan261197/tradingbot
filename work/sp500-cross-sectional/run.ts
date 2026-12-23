@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import type { HistoricalBar } from "../../server/backtest/types";
 import { dailyNavMetrics } from "../../server/backtest/etf-distance-pairs";
 
-type Name = "momentum" | "reversal" | "low_beta" | "ml_ridge";
+type Name = "momentum" | "reversal" | "low_beta" | "ml_ridge" | "high_proximity";
 type Bar = { open: number; close: number };
 type Interval = { id: string; ticker: string; company: string; start: string; end: string; removal_reason: string; bars: [number, number, number][] };
 type Security = Omit<Interval, "bars"> & { bars: Map<number, Bar> };
@@ -14,7 +14,7 @@ const raw = readFileSync(universeFile), benchmarkRaw = readFileSync(benchmarkFil
 const universe = JSON.parse(raw.toString()) as { coverage: { missing_jobs: string[]; membership_expected: number; membership_valid: number;
   intervals_cached: number; intervals_expected: number; snapshot_hash: string }; dates: string[]; intervals: Interval[] };
 const dates = universe.dates, start = dates.indexOf(family === "ml_ridge" ? "2022-01-03" : "2020-01-02"), cut = dates.findIndex(d => d >= "2026-01-01");
-if (start < 126 || cut < 0 || dates.at(-1) !== "2026-11-30") throw new Error("Unexpected date range");
+if (start < (family === "high_proximity" ? 252 : 126) || cut < 0 || dates.at(-1) !== "2026-11-30") throw new Error("Unexpected date range");
 const securities = new Map<string, Security>(universe.intervals.map(row => [row.id, { ...row, bars: new Map(row.bars.map(([i, o, c]) => [i, { open: o, close: c }])) }]));
 const stockIds = [...securities.keys()];
 const benchmarkPrices = JSON.parse(benchmarkRaw.toString()).prices as Record<string, HistoricalBar[]>;
@@ -72,14 +72,20 @@ function decisions(name: Name, from: number, to: number): Decision[] {
     const members = stockIds.filter(id => active(securities.get(id)!, prior));
     const ranks = members.flatMap(id => {
       const bars = securities.get(id)!.bars;
-      for (let j = prior - 126; j <= prior; j++) if (!bars.has(j)) return [];
+      const lookback = name === "high_proximity" ? 251 : 126;
+      for (let j = prior - lookback; j <= prior; j++) if (!bars.has(j)) return [];
+      if (name === "high_proximity") {
+        let high = 0;
+        for (let j = prior - lookback; j <= prior; j++) high = Math.max(high, bars.get(j)!.close);
+        return [{ id, score: bars.get(prior)!.close / high }];
+      }
       const score = name === "momentum"
         ? bars.get(prior - 21)!.close / bars.get(prior - 126)!.close - 1
         : name === "low_beta" ? beta(bars, prior) : bars.get(prior)!.close / bars.get(prior - 5)!.close - 1;
       return [{ id, score }];
     });
     if (ranks.length < slots) throw new Error("Insufficient eligible stocks on " + dates[prior]);
-    ranks.sort((a, b) => (name === "momentum" ? b.score - a.score : a.score - b.score) || a.id.localeCompare(b.id));
+    ranks.sort((a, b) => (name === "momentum" || name === "high_proximity" ? b.score - a.score : a.score - b.score) || a.id.localeCompare(b.id));
     return { index, selected: ranks.slice(0, slots).map(r => r.id), pool: ranks.map(r => r.id), activeCount: members.length };
   });
 }
@@ -229,7 +235,7 @@ if (sensitivity && !terminalRaw) throw new Error("Supply verified terminal mark 
 const terminalEvidence = terminalRaw ? JSON.parse(terminalRaw.toString()) as { universeSha256: string; marks: Terminal[] } : undefined;
 if (terminalEvidence && terminalEvidence.universeSha256 !== createHash("sha256").update(raw).digest("hex")) throw new Error("Terminal marks source mismatch");
 const terminal = terminalEvidence ? new Map(terminalEvidence.marks.map(mark => [mark.event.security_id, mark])) : undefined;
-const candidates: Name[] = sensitivity ? ["momentum", "reversal", "low_beta"] : family === "low_beta" ? ["low_beta"] : family === "ml_ridge" ? ["ml_ridge"] : ["momentum", "reversal"];
+const candidates: Name[] = sensitivity ? ["momentum", "reversal", "low_beta"] : family === "low_beta" ? ["low_beta"] : family === "ml_ridge" ? ["ml_ridge"] : family === "high_proximity" ? ["high_proximity"] : ["momentum", "reversal"];
 const results = candidates.map(name => {
   const historical = decisions(name, start, cut), fresh = decisions(name, cut, dates.length);
   const base = replay(candidateTargets(historical), start, cut, 10, terminal);
@@ -245,7 +251,7 @@ const results = candidates.map(name => {
     const result = replay(candidateTargets(randomTargets), start, cut, 10);
     return { sharpe: result.sharpe, profitFactor: result.profitFactor, locked: result.locked.length, mismatches };
   });
-  const threshold = name === "ml_ridge" ? .9875 : name === "low_beta" ? .9833 : .975;
+  const threshold = name === "high_proximity" ? .99 : name === "ml_ridge" ? .9875 : name === "low_beta" ? .9833 : .975;
   const percentile = (key: "sharpe" | "profitFactor") => controls.map(c => c[key] ?? -Infinity).sort((a,b) => a-b)[Math.ceil(controls.length * threshold) - 1];
   const control = { count: controls.length, sharpe: percentile("sharpe"), profitFactor: percentile("profitFactor"),
     maxRetentionMismatch: Math.max(...controls.map(c => c.mismatches)), maxLocked: Math.max(...controls.map(c => c.locked)) };

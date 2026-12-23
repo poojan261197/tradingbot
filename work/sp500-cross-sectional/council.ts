@@ -8,13 +8,14 @@ const [path, output, modeArg] = process.argv.slice(2);
 if (!path || !output) throw new Error("Supply frozen evidence and review output");
 const raw = readFileSync(path), artifactHash = createHash("sha256").update(raw).digest("hex");
 const e = JSON.parse(raw.toString()), candidate = e.results[0], base = candidate.base;
+const highProximity = candidate.name === "high_proximity";
 const summary = (r: typeof base) => ({ returnPct: r.totalReturnPct, pf: r.profitFactor, drawdownPct: r.drawdownPct,
   sharpe: r.sharpe, weeklyCount: r.weeklyCount, skipped: r.skipped, locked: r.locked.length, positiveBlocks: r.positiveBlocks });
 await initStorage();
 const result = await runOrGetStrategyCouncilReview({
   input: {
-    strategyName: "sp500_weekly_medium_term_momentum_v1",
-    hypothesis: "Evaluate the frozen weekly 6-to-1-month stock momentum diagnostic using historical S&P 500 membership. 2026 returns were strong, but historical lower-bound performance, data completeness, terminal execution, benchmark and matched null fail. Identify whether resolving terminal events or obtaining independent evidence can materially change research conclusions; propose distinct, falsifiable ideas without tuning on already-viewed 2026 prices.",
+    strategyName: highProximity ? "sp500_weekly_52week_high_proximity_v1" : "sp500_weekly_medium_term_momentum_v1",
+    hypothesis: highProximity ? "Evaluate the frozen weekly 52-week closing-high proximity diagnostic using historical S&P 500 membership. Both historical and 2026 diagnostics are negative, with unresolved terminal exits. Identify independent hypotheses without adjusting viewed parameters." : "Evaluate the frozen weekly 6-to-1-month stock momentum diagnostic using historical S&P 500 membership. 2026 returns were strong, but historical lower-bound performance, data completeness, terminal execution, benchmark and matched null fail. Identify whether resolving terminal events or obtaining independent evidence can materially change research conclusions; propose distinct, falsifiable ideas without tuning on already-viewed 2026 prices.",
     mode: modeArg === "fast" ? "fast" : "deep", evidenceAsOf: "2026-11-30T23:59:59.000Z",
     metrics: { winRate: base.winRate, profitFactor: base.profitFactor, expectancy: base.expectancy,
       maxDrawdownPct: base.drawdownPct / 100, sharpeLike: base.sharpe,
@@ -27,7 +28,7 @@ const result = await runOrGetStrategyCouncilReview({
         base: summary(base), stress: summary(candidate.stress), holdout: summary(candidate.holdout),
         holdoutStress: summary(candidate.holdoutStress), matchedControls: candidate.control, gates: candidate.gates,
         benchmark: { spySharpe: e.spy.sharpe, staticSharpe: e.staticBenchmark.sharpe },
-        terminalCases: base.locked, companionReversal: summary(e.results[1].base),
+        terminalCases: base.locked, companionReversal: highProximity ? undefined : summary(e.results[1].base),
         note: "The zero mark for unresolved held assets is a downside sensitivity, not verified sale or terminal value. No raw execution or prospective evidence yet. Caller-supplied unlinked research. Council cannot authorize orders." }) },
   }, evidence: {},
 }, 1, storage);
