@@ -9,7 +9,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `5cc2f2c4`
+- Built from commit: `d543f50b`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -1141,13 +1141,13 @@ Nodes (3): @esbuild-kit/esm-loader, overrides, drizzle-kit
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `IStorage` connect `IStorage` to `routes.ts`, `DbStorage`, `kronos-sidecar/app.py`, `alpaca-client.ts`, `react`, `backtest.tsx`, `performance.ts`, `types.ts`, `storage-types.ts`, `regime-detector.ts`, `tournament.ts`, `kronos-client.ts`, `paper-outcome-drift.ts`, `ensemble-predictor.ts`, `scheduled-engine-maintenance.ts`, `torontoTodayYmd`, `nim-feature-generator.ts`, `engine-manager.ts`, `signal-shadow-report.ts`, `trend-following-pullback.ts`, `stacking-learner.ts`, `daily-report.ts`, `strategy-pipeline.ts`, `tuning-config.ts`, `strategy-research-council.ts`, `strategy-attribution.ts`, `backtest/opening-range-breakout.ts`, `strategy-health.ts`, `paper-execution-gate.ts`, `prepareTrainingDataset`, `trainLogisticModel`, `pairs-correlation.ts`, `form.tsx`, `canada-indicators.ts`, `carousel.tsx`, `weight-recommender.ts`, `BacktestRunRow`, `earnings-calendar.ts`, `CanadaPaperTradeRow`, `SignalMlModelRow`, `labelPendingSignalOutcomes`, `readiness-evaluator.ts`, `dashboard-ml-summary.ts`, `StrategyAllocationHistoryRow`, `StrategyHealthMetricsRow`, `strategy-validation-chain.ts`, `ModelPromotionRow`, `ExternalBrokerPositionRow`, `defaultCandidateDates`, `resolve-reconciliation-discrepancies.ts`, `earnings-guard.ts`, `@radix-ui/react-aspect-ratio`, `Perplexity Computer`, `input-otp`, `@jridgewell/trace-mapping@^0.3.25`, `passport-local@^1.0.0`, `@radix-ui/react-context-menu`, `@radix-ui/react-menubar`, `@radix-ui/react-toast`, `tailwindcss-animate@^1.0.7`, `earnings-drift.ts`, `strategies/opening-range-breakout.ts`, `pairs-trading.ts`, `strategies/relative-strength-rotation.ts`, `start-local.ps1`, `vitest.setup.ts`, `@radix-ui/react-accordion`, `@radix-ui/react-progress`, `@radix-ui/react-radio-group`, `@radix-ui/react-tabs`, `vaul`, `earnings-drift.ts`, `strategies/opening-range-breakout.ts`, `pairs-trading.ts`, `strategies/relative-strength-rotation.ts`, `strategies/vix-mean-reversion.ts`, `passport-local@^1.0.0`?**
-  _High betweenness centrality (0.055) - this node is a cross-community bridge._
+  _High betweenness centrality (0.048) - this node is a cross-community bridge._
 - **What connects `RFC-7692`, `React SPA Entry Shell`, `Perplexity Computer` to the rest of the system?**
   _14 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `cn` be split into smaller, more focused modules?**
   _Cohesion score 0.025932953826691967 - nodes in this community are weakly interconnected._
 - **Why does `MemStorage` connect `kronos-sidecar/app.py` to `dashboard-ml-summary.ts`, `routes.ts`, `DbStorage`, `StrategyHealthMetricsRow`, `IStorage`, `StrategyAllocationHistoryRow`, `charts.tsx`, `react`, `strategy-validation-chain.ts`, `ModelPromotionRow`, `ExternalBrokerPositionRow`, `backtest.tsx`, `performance.ts`, `types.ts`, `storage-types.ts`, `resolve-reconciliation-discrepancies.ts`, `earnings-guard.ts`, `@radix-ui/react-aspect-ratio`, `kronos-client.ts`, `input-otp`, `@jridgewell/trace-mapping@^0.3.25`, `passport-local@^1.0.0`, `@radix-ui/react-context-menu`, `@radix-ui/react-menubar`, `tradingview-hybrid.ts`, `@radix-ui/react-toast`, `tailwindcss-animate@^1.0.7`, `earnings-drift.ts`, `pairs-trading.ts`, `ensemble-predictor.ts`, `strategies/relative-strength-rotation.ts`, `strategies/opening-range-breakout.ts`, `torontoTodayYmd`, `nim-feature-generator.ts`, `start-local.ps1`, `vitest.setup.ts`, `@radix-ui/react-accordion`, `@radix-ui/react-progress`, `@radix-ui/react-radio-group`, `@radix-ui/react-tabs`, `signal-shadow-report.ts`, `stacking-learner.ts`, `vaul`, `earnings-drift.ts`, `strategy-pipeline.ts`, `strategies/opening-range-breakout.ts`, `pairs-trading.ts`, `strategies/vix-mean-reversion.ts`, `strategies/relative-strength-rotation.ts`, `strategy-attribution.ts`, `backtest/opening-range-breakout.ts`, `strategy-health.ts`, `strategy-gates.ts`, `pairs-correlation.ts`, `form.tsx`, `carousel.tsx`, `BacktestRunRow`, `earnings-calendar.ts`, `CanadaPaperTradeRow`, `labelPendingSignalOutcomes`?**
-  _High betweenness centrality (0.041) - this node is a cross-community bridge._
+  _High betweenness centrality (0.043) - this node is a cross-community bridge._
 - **Should `trading-engine.ts` be split into smaller, more focused modules?**
   _Cohesion score 0.016135662898252825 - nodes in this community are weakly interconnected._
 - **Why does `better-sqlite3` connect `performance.ts` to `routes.ts`, `package.json`, `use-toast.ts`, `portfolio-allocation.test.ts`, `canada-paper-trading.ts`, `online-learning.ts`, `components.json`?**

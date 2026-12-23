@@ -31,6 +31,11 @@ const studies: Record<string, { name: string; hypothesis: string; limitations: s
     hypothesis: "Highest-quartile original positive book equity divided by positive reported common shares times a strictly earlier identity-scoped raw SIP close, ranked against earlier eligible original filing peers. Next open and 60-session hold. Historical benchmark and matched control fail; 2026 diagnostic is positive. Evaluate independent hypotheses without tuning viewed results.",
     limitations: "45 of 48 verified identities, twelve excluded for multiple cover symbols; original inline reconciliation and share-class/split validation pending. Raw valuation marks and ordinary trade marks audited; adjusted execution diagnostic and unresolved terminal economics. No formal walk-forward or tournament or orders authorized.",
   },
+  original_quarterly_cash_flow_yield_rank: {
+    name: "sec_original_quarterly_cash_flow_yield_rank_v1",
+    hypothesis: "Highest quartile original annualized operating cash flow divided by original shares times a strictly earlier raw SIP close, ranked against earlier eligible peers. Next open and 60-session hold. Historical PF, cost, benchmark and matched control fail; viewed 2026 diagnostic positive. Evaluate independent hypotheses without retuning.",
+    limitations: "45 of 48 verified identities; twelve multiple-symbol cover exclusions, original inline reconciliation and economic share-class/split audit pending, adjusted execution diagnostic with historical locked exits. No formal walk-forward or tournament or orders authorized.",
+  },
 };
 const study = studies[candidate.strategy];
 if (!study) throw new Error("Unknown SEC study");

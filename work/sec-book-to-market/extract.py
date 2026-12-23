@@ -1,4 +1,4 @@
-"""Rank original quarterly book-to-market using identity-scoped raw closes."""
+"""Rank original quarterly valuation inputs using identity-scoped raw closes."""
 import bisect
 from collections import Counter
 from datetime import date, datetime, timedelta
@@ -13,6 +13,9 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 root, cohort, dest = map(Path, sys.argv[1:4])
+if len(sys.argv) not in (4, 5) or (len(sys.argv) == 5 and sys.argv[4] != "cash_flow"):
+    raise ValueError("Provide root, cohort, destination and optionally cash_flow")
+cash_flow = len(sys.argv) == 5
 dest.mkdir(parents=True, exist_ok=True)
 raw = (cohort / 'filing-events.json').read_bytes()
 manifest = json.loads(raw)
@@ -52,9 +55,9 @@ def valid_raw(snapshot):
     return marks
 
 
-def matching(rows, filing):
+def matching(rows, filing, instant=True):
     return [r for r in rows if r['accn'] == filing['accession'] and r['form'] == '10-Q'
-            and r['filed'] == filing['filed'] and not r.get('start')]
+            and r['filed'] == filing['filed'] and (not r.get('start') if instant else bool(r.get('start')))]
 
 
 verified, reasons, seen, observations, raw_audit = {}, Counter(), set(), [], []
@@ -84,7 +87,8 @@ for issuer in manifest['results']:
     fact_raw = (cohort / f"{identity['cik']}-facts.json").read_bytes()
     assert hashlib.sha256(fact_raw).hexdigest() == identity['factsSha256']
     facts = json.loads(fact_raw)['facts']
-    equity_rows = facts.get('us-gaap', {}).get('StockholdersEquity', {}).get('units', {}).get('USD', [])
+    numerator_tag = 'NetCashProvidedByUsedInOperatingActivities' if cash_flow else 'StockholdersEquity'
+    numerator_rows = facts.get('us-gaap', {}).get(numerator_tag, {}).get('units', {}).get('USD', [])
     share_rows = facts.get('dei', {}).get('EntityCommonStockSharesOutstanding', {}).get('units', {}).get('shares', [])
     for filing in issuer['filings']:
         assert filing['accession'] not in seen
@@ -96,18 +100,28 @@ for issuer in manifest['results']:
         if not active(member, day):
             reasons['outside membership at acceptance'] += 1
             continue
-        equity = {Decimal(str(r['val'])) for r in matching(equity_rows, filing) if r['end'] == filing['report']}
+        if cash_flow:
+            flows = {(r['start'], Decimal(str(r['val']))) for r in matching(numerator_rows, filing, False)
+                     if r['end'] == filing['report'] and 70 <= (date.fromisoformat(r['end']) - date.fromisoformat(r['start'])).days <= 290}
+            if flows:
+                earliest = min(begin for begin, _ in flows)
+                flows = {(begin, amount) for begin, amount in flows if begin == earliest}
+            numerator = {amount for _, amount in flows}
+            flow_duration = (date.fromisoformat(filing['report']) - date.fromisoformat(next(iter(flows))[0])).days if len(flows) == 1 else None
+        else:
+            numerator = {Decimal(str(r['val'])) for r in matching(numerator_rows, filing) if r['end'] == filing['report']}
+            flow_duration = None
         shares = {(r['end'], Decimal(str(r['val']))) for r in matching(share_rows, filing)
                   if filing['report'] <= r['end'] <= day and (date.fromisoformat(day) - date.fromisoformat(r['end'])).days <= 45}
         if shares:
             latest_date = max(d for d, _ in shares)
             shares = {(d, v) for d, v in shares if d == latest_date}
-        if len(equity) != 1 or len(shares) != 1:
-            reasons['missing or ambiguous book equity or share count'] += 1
+        if len(numerator) != 1 or len(shares) != 1:
+            reasons['missing or ambiguous operating cash flow or share count' if cash_flow else 'missing or ambiguous book equity or share count'] += 1
             continue
-        equity_value, (share_date, share_count) = next(iter(equity)), next(iter(shares))
-        if not all(v.is_finite() and v > 0 for v in (equity_value, share_count)):
-            reasons['nonpositive equity or share count'] += 1
+        numerator_value, (share_date, share_count) = next(iter(numerator)), next(iter(shares))
+        if not numerator_value.is_finite() or not share_count.is_finite() or share_count <= 0 or (not cash_flow and numerator_value <= 0):
+            reasons['invalid operating cash flow or share count' if cash_flow else 'nonpositive equity or share count'] += 1
             continue
         price_index = min(bisect.bisect_right(calendar, share_date) - 1, bisect.bisect_left(calendar, day) - 1)
         if price_index < 0:
@@ -118,9 +132,9 @@ for issuer in manifest['results']:
         if price is None or not active(member, price_day):
             reasons['missing active raw close'] += 1
             continue
-        observations.append({'id': security, 'accepted': accepted, 'filing': filing, 'equity': equity_value,
+        observations.append({'id': security, 'accepted': accepted, 'filing': filing, 'numerator': numerator_value, 'flowDuration': flow_duration,
                              'shareDate': share_date, 'shares': share_count, 'priceDate': price_day, 'close': price,
-                             'ratio': equity_value / (share_count * price)})
+                             'ratio': numerator_value / (share_count * price) * 365 / flow_duration if cash_flow else numerator_value / (share_count * price)})
 
 latest, events, detail = {}, [], []
 for accepted, group in groupby(sorted(observations, key=lambda row: row['accepted']), key=lambda row: row['accepted']):
@@ -142,8 +156,8 @@ for accepted, group in groupby(sorted(observations, key=lambda row: row['accepte
                  'decisionDate': day, 'current': float(row['ratio']), 'prior': float(cutoff),
                  'signal': row['ratio'] > cutoff, 'peerCount': len(peers)}
         events.append(event)
-        detail.append({**event, 'equity': str(row['equity']), 'shareDate': row['shareDate'],
-                       'shareCount': str(row['shares']), 'priceDate': row['priceDate'], 'rawClose': str(row['close']),
+        detail.append({**event, ('operatingCashFlow' if cash_flow else 'equity'): str(row['numerator']), 'shareDate': row['shareDate'],
+                       'shareCount': str(row['shares']), **({'flowDuration': row['flowDuration']} if cash_flow else {}), 'priceDate': row['priceDate'], 'rawClose': str(row['close']),
                        'peers': [{'id': p['id'], 'accession': p['filing']['accession'], 'ratio': str(p['ratio'])} for p in peers]})
     for row in rows:
         latest[row['id']] = row
@@ -151,13 +165,13 @@ for accepted, group in groupby(sorted(observations, key=lambda row: row['accepte
 summary = {'manifestSha256': hashlib.sha256(raw).hexdigest(), 'rawPlanHash': plan_hash,
            'requestedIssuers': len(manifest['panel']), 'verifiedIssuers': len(verified), 'filings': len(seen),
            'rawSnapshots': len(raw_audit), 'rawMembershipExpected': sum(r['expected'] for r in raw_audit),
-           'rawMembershipValid': sum(r['valid'] for r in raw_audit), 'bookToMarketObservations': len(observations),
+           'rawMembershipValid': sum(r['valid'] for r in raw_audit), ('cashFlowYieldObservations' if cash_flow else 'bookToMarketObservations'): len(observations),
            'eligibleEvents': len(events), 'positiveEvents': sum(e['signal'] for e in events),
            'exclusions': dict(reasons), 'originalInlineFactsValidated': False}
-(dest / 'book-to-market-audit.json').write_text(json.dumps({'summary': summary, 'rawSnapshots': raw_audit, 'events': detail}, separators=(',', ':')))
-result = {'strategy': 'original_quarterly_book_to_market_rank', 'holdSessions': 60,
+(dest / ('cash-flow-yield-audit.json' if cash_flow else 'book-to-market-audit.json')).write_text(json.dumps({'summary': summary, 'rawSnapshots': raw_audit, 'events': detail}, separators=(',', ':')))
+result = {'strategy': 'original_quarterly_cash_flow_yield_rank' if cash_flow else 'original_quarterly_book_to_market_rank', 'holdSessions': 60,
           'universeHash': manifest['universeHash'], 'panel': list(verified.values()), 'audit': summary,
           'events': sorted(events, key=lambda e: (e['i'], e['id'], e['accession']))}
 encoded = json.dumps(result, separators=(',', ':'), allow_nan=False).encode()
-(dest / 'book-to-market-events.json').write_bytes(encoded)
+(dest / ('cash-flow-yield-events.json' if cash_flow else 'book-to-market-events.json')).write_bytes(encoded)
 print(json.dumps({**summary, 'eventSha256': hashlib.sha256(encoded).hexdigest()}))
