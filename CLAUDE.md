@@ -12,12 +12,13 @@ Build a locally operated trading research system that learns from historical dat
 
 The application uses TypeScript, Express, React/Vite, Drizzle and SQLite. It contains deterministic backtesting, strategy tournaments, forward observation, paper activation gates, Alpaca integration, ML, NVIDIA research, public context ingestion and a research dashboard.
 
-## Where we left off (2026-12-22)
+## Where we left off (2026-12-23)
 
 - The desktop runs an authorized actual Alpaca paper benchmark (30% SPY, 20% AGG, 50% cash, initially $1,000), with monthly rebalancing and independent monitoring. Both holdings were verified at the broker.
 - No active signal-based strategy has passed formal promotion. Continue testing distinct hypotheses using repaired datasets and conservative controls. Use the benchmark for comparison.
 - The Rayner forward observer and local paper sandbox collect evidence without submitting broker orders. The observer's stale data and startup scheduling were repaired; it refreshes missing adjusted bars and records only timely signals.
 - The December 22 continuation tested 20/10 and 55/20 ETF channels and VIX-conditioned size rotation. All three failed one or more deterministic gates despite positive historical returns. Detailed results are in project memory and `work/next-independent-screen/`, `work/vix-size-rotation/`.
+- The December 23 SEC pilot verified 24 historical security identities and 381 exact same-accession EPS pairs. Frozen five-session post-10-Q EPS drift failed absolute performance, costs, matched event selection and benchmark gates, including after a PKI rename sensitivity. Reuse `work/sec-filing-pilot/` and the cached SEC snapshots for a distinct original 8-K earnings-release and novel 10-Q disclosure study.
 - The laptop contains years of collected data, including an approximately 5.1 GB SQLite database. SSH is available for narrow, read-only queries. The older laptop US trading engine was stopped with the user's approval to prevent interference with desktop paper positions. Keep laptop SSH, web access and data available. The India bot is outside scope.
 - Canonical repaired SPY/QQQ/IWM five-minute SIP data covers 2020 through November 2026, including 404,118 validated bars. Use the exact source and calendar checks described in project memory.
 - NVIDIA NIM supports multiple key pools, fallback, bounded rate limits, asynchronous council reviews and evidence-hash caching. Use the council on meaningful new evidence and keep deterministic execution independent of model availability.
