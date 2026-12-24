@@ -3,22 +3,24 @@ import { readFileSync, writeFileSync } from "node:fs";
 import type { HistoricalBar } from "../../server/backtest/types";
 import { dailyNavMetrics } from "../../server/backtest/etf-distance-pairs";
 
-const [sectorFile, bondFile, oldCalendar, newCalendar, output] = process.argv.slice(2);
+const [sectorFile, bondFile, oldCalendar, newCalendar, output, family] = process.argv.slice(2);
 if (!output) throw new Error("Supply sector and bond snapshots, both calendars, and evidence path");
 const raw = [sectorFile, bondFile, oldCalendar, newCalendar].map(f => readFileSync(f));
-const sectors = ["XLF", "XLK", "XLE", "XLI", "XLV", "XLY", "XLP", "XLU"];
+const covariance = family === "minimum_variance";
+const sectors = covariance ? ["QQQ", "IWM", "EFA", "EEM", "VNQ", "DBC", "GLD", "TLT"] : ["XLF", "XLK", "XLE", "XLI", "XLV", "XLY", "XLP", "XLU"];
 const symbols = ["SPY", "AGG", ...sectors];
-const prices = JSON.parse(raw[0].toString()).bySymbol as Record<string, HistoricalBar[]>;
+const prices = (covariance ? JSON.parse(raw[0].toString()).prices : JSON.parse(raw[0].toString()).bySymbol) as Record<string, HistoricalBar[]>;
 const bond = JSON.parse(raw[1].toString()).prices.AGG as HistoricalBar[];
 const oldDates: string[] = JSON.parse(raw[2].toString()).sessions;
 const recent: { date: string }[] = JSON.parse(raw[3].toString()).sessions;
 const dates = [...oldDates, ...recent.filter(s => s.date > oldDates.at(-1)!).map(s => s.date)];
 const offset = dates.indexOf("2007-05-01");
+const priceOffset = covariance ? offset : 0;
 function assertBars(symbol: string, bars: HistoricalBar[], expected: string[]) {
   if (bars.length !== expected.length || bars.some((b, i) => b.t.slice(0, 10) !== expected[i] ||
     ![b.o, b.c, b.h, b.l, b.v].every(x => Number.isFinite(x) && x > 0))) throw new Error("Calendar or price mismatch: " + symbol);
 }
-for (const s of ["SPY", ...sectors]) assertBars(s, prices[s], dates);
+for (const s of ["SPY", ...sectors]) assertBars(s, prices[s], dates.slice(priceOffset));
 assertBars("AGG", bond, dates.slice(offset));
 const monday = (date: string) => {
   const stamp = new Date(date + "T12:00:00Z");
@@ -30,14 +32,32 @@ if (first < 0 || hold < 0) throw new Error("Missing evaluation boundary");
 const starts = dates.flatMap((d, i) => i >= first && (i === first || i === hold || monday(d) !== monday(dates[i - 1])) ? [i] : []);
 const weeks = starts.map((start, i) => ({ date: dates[start], start, end: starts[i + 1] ?? dates.length }));
 const cut = starts.indexOf(hold);
-const opens = dates.map((_, i) => i >= offset ? symbols.map(s => s === "AGG" ? bond[i - offset].o : prices[s][i].o) : []);
-const closes = dates.map((_, i) => i >= offset ? symbols.map(s => s === "AGG" ? bond[i - offset].c : prices[s][i].c) : []);
+const opens = dates.map((_, i) => i >= offset ? symbols.map(s => s === "AGG" ? bond[i - offset].o : prices[s][i - priceOffset].o) : []);
+const closes = dates.map((_, i) => i >= offset ? symbols.map(s => s === "AGG" ? bond[i - offset].c : prices[s][i - priceOffset].c) : []);
 const mean = (x: number[]) => x.reduce((a, b) => a + b, 0) / x.length;
 const signals = weeks.map(w => {
+  if (covariance) {
+    const assetReturns = Object.fromEntries(sectors.map(s => [s, Array.from({ length: 63 }, (_, j) => {
+      const i = w.start - 63 + j - priceOffset;
+      return prices[s][i].c / prices[s][i - 1].c - 1;
+    })]));
+    const bondReturns = Array.from({ length: 63 }, (_, j) => {
+      const i = w.start - 63 + j - offset;
+      return bond[i].c / bond[i - 1].c - 1;
+    });
+    const combinations = sectors.flatMap((a, i) => sectors.slice(i + 1).flatMap((b, j) =>
+      sectors.slice(i + j + 2).map(c => [a, b, c].sort())));
+    const scores = combinations.map(triplet => {
+      const returns = bondReturns.map((r, i) => .2 * r + .1 * triplet.reduce((sum, s) => sum + assetReturns[s][i], 0));
+      const avg = mean(returns);
+      return { triplet, variance: mean(returns.map(r => (r - avg) ** 2)) };
+    }).sort((a, b) => a.variance - b.variance || a.triplet.join(",").localeCompare(b.triplet.join(",")));
+    return { date: w.date, scores, weights: [0, .2, ...sectors.map(s => scores[0].triplet.includes(s) ? .1 : 0)] };
+  }
   const scores = sectors.map(s => {
     const rets = Array.from({ length: 63 }, (_, j) => {
       const i = w.start - 63 + j;
-      return prices[s][i].c / prices[s][i - 1].c - 1;
+      return prices[s][i - priceOffset].c / prices[s][i - priceOffset - 1].c - 1;
     });
     const avg = mean(rets);
     return { symbol: s, vol: Math.sqrt(mean(rets.map(r => (r - avg) ** 2))) };
@@ -104,8 +124,8 @@ function replay(weights: number[][], from: number, to: number, bps: number, mont
 }
 function spyBuyHold(from: number, to: number, bps: number) {
   const start = weeks[from].start, end = weeks[to - 1].end - 1, fee = bps / 10_000;
-  const qty = (initial - 1) / (prices.SPY[start].o * (1 + fee));
-  return dailyNavMetrics([...prices.SPY.slice(start, end).map(b => qty * b.c), qty * prices.SPY[end].o * (1 - fee) - 1], initial);
+  const qty = (initial - 1) / (prices.SPY[start - priceOffset].o * (1 + fee));
+  return dailyNavMetrics([...prices.SPY.slice(start - priceOffset, end - priceOffset).map(b => qty * b.c), qty * prices.SPY[end - priceOffset].o * (1 - fee) - 1], initial);
 }
 const constant = (w: number[], n: number) => Array.from({ length: n }, () => w);
 const base = replay(active.slice(0, cut), 0, cut, 10), stress = replay(active.slice(0, cut), 0, cut, 20);
@@ -126,12 +146,12 @@ while (permutations.length < 256) {
 }
 const labels = permutations.map(p => replay(historical.map(w => [w[0], w[1], ...p.map(j => w[j + 2])]), 0, cut, 10));
 function summarize(controls: ReturnType<typeof replay>[]) {
-  const pct = (key: "sharpe" | "profitFactor") => controls.map(c => c[key] ?? -Infinity).sort((a, b) => a - b)[Math.ceil(controls.length * .95) - 1];
+  const pct = (key: "sharpe" | "profitFactor") => controls.map(c => c[key] ?? -Infinity).sort((a, b) => a - b)[Math.ceil(controls.length * (covariance ? .975 : .95)) - 1];
   return { count: controls.length, sharpe: pct("sharpe"), profitFactor: pct("profitFactor"),
     upperTailSharpe: (1 + controls.filter(c => c.sharpe! >= base.sharpe!).length) / (1 + controls.length) };
 }
 const timingNull = summarize(timing), labelNull = summarize(labels);
-const gates = { sample: base.blocks.every(b => b.cycles >= 30 && b.changes >= 30), winRate: base.winRate >= .48,
+const gates = { ...(covariance ? { rawExecution: false, prospective: false } : {}), sample: base.blocks.every(b => b.cycles >= 30 && b.changes >= 30), winRate: base.winRate >= .48,
   profitFactor: (base.profitFactor ?? 0) >= 1.2, expectancy: base.expectancy > 0 && base.totalReturnPct > 0,
   drawdown: base.drawdownPct <= 12, consistency: base.positiveFolds >= 3,
   benchmark: base.sharpe! > Math.max(spy.sharpe!, monthlyStatic.sharpe!, weeklyStatic.sharpe!, equalSector.sharpe!),
@@ -140,7 +160,7 @@ const gates = { sample: base.blocks.every(b => b.cycles >= 30 && b.changes >= 30
   published: postPublication.totalReturnPct > 0, stress: stress.totalReturnPct > 0 && (stress.profitFactor ?? 0) >= 1.15,
   holdout: holdout.totalReturnPct > 0 && holdoutStress.totalReturnPct > 0 && holdout.expectancy > 0 &&
     (holdout.profitFactor ?? 0) >= 1.15 && (holdoutStress.profitFactor ?? 0) >= 1.15 && holdout.changes >= 12 };
-const evidence = { sourceSha256: raw.map(x => createHash("sha256").update(x).digest("hex")), dates: dates.length, symbols,
+const evidence = { ...(covariance ? { family: "minimum_variance" } : {}), sourceSha256: raw.map(x => createHash("sha256").update(x).digest("hex")), dates: dates.length, symbols,
   base, stress, holdout, holdoutStress, spy, monthlyStatic, weeklyStatic, equalSector, postPublication,
   timingNull, labelNull, gates, qualified: Object.values(gates).every(Boolean), signals };
 writeFileSync(output, JSON.stringify(evidence, null, 2));

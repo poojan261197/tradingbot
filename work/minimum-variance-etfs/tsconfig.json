@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": { "target": "ES2022", "incremental": false, "tsBuildInfoFile": null },
+  "include": ["council.ts", "../next-hypothesis-dec22/run.ts"]
+}
