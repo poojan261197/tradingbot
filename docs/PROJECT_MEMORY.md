@@ -457,3 +457,7 @@ In-progress Cboe equity put/call research (2026-12-23 20:07 local): frozen proto
 Cboe in-progress checkpoint 20:12 local: 208 cached validated daily pages through 2023-09-29. Paper benchmark read-only mark 2026-12-24T01:04:03.518Z, status monitoring/error null, equity 1002.3268988020818, cash 499.40696380208186, SPY .412204669/AGG 2.09721057. Collector proceeding. Follow protocol, no outcome yet.
 
 In-progress Cboe verification: full lw verify passed TypeScript, 71 test files / 297 tests, build and diff; targeted shared allocation TypeScript passed.
+
+Completed Cboe put/call checkpoint (2026-12-23): supersedes the in-progress entries. 755/755 source observations (381 legacy, 374 C1 daily pages), zero gaps, 728/728 signal decisions and source rows independently audited, source/prior AAII replay byte-identical. Frozen high prior-session ratio vs median preceding 26 weekly observations selects SPY else IEF. Historical 679 cycles, 257 changes (85/80/92), +39.292% PF1.26983 Sharpe .55173 DD10.390%, 3/3 positive blocks, stress +18.886% PF1.13778. SPY .89487/static .93874/.91700/equal .87670/IEF .25835, matched timing .69615/PF1.33138 and label .13029/PF1.05110. Viewed 2026 -2.157% PF.79450/-3.316% PF.69263 stress, 19 changes. Reject matched, benchmarks, stress, holdout, publication, execution and prospective. Council reject .68 all roles authority none. No orders. Report work/put-call-flow/report.md.
+
+Cboe put/call verification: full lw verify passed TypeScript, 71 test files / 297 tests, build and diff; targeted shared allocation TypeScript passed.

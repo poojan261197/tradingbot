@@ -9,7 +9,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `1e5ae555`
+- Built from commit: `9de7faf9`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -1215,16 +1215,16 @@ Nodes (3): addDays(), signals, weightsFor()
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `IStorage` connect `MemStorage` to `dashboard-ml-summary.ts`, `DbStorage`, `IStorage`, `StrategyAllocationHistoryRow`, `analytics.tsx`, `model-training.ts`, `bar-backfill.ts`, `startTradingEngine`, `sweep-runner.ts`, `signal-replayer.ts`, `ExternalBrokerPositionRow`, `signal-learning.ts`, `MlRuntimeConfigRow`, `research-signal-shadow.ts`, `PaperOrderTelemetryRow`, `Oracle Cloud Free Tier Deployment`, `alpaca-market-stream.ts`, `SidebarContextProps`, `devDependencies`, `overrides`, `live-readiness.test.ts`, `macro-regime.ts`, `backup-sqlite.sh`, `drizzle-orm`, `express-session@^1.18.1`, `input-otp`, `@jridgewell/trace-mapping@^0.3.25`, `passport-local@^1.0.0`, `@radix-ui/react-context-menu`, `@radix-ui/react-menubar`, `@radix-ui/react-toast`, `tailwindcss-animate@^1.0.7`, `earnings-drift.ts`, `evidence-export.ts`, `historical-fetcher.ts`, `canada-paper-trading.ts`, `nim-client.ts`, `scheduled-engine-maintenance.ts`, `strategies/relative-strength-rotation.ts`, `nim-feature-generator.ts`, `vitest.setup.ts`, `@radix-ui/react-accordion`, `evidence-diff.ts`, `@radix-ui/react-progress`, `sweep-recovery.ts`, `engine-manager.ts`, `signal-shadow-report.ts`, `@radix-ui/react-tabs`, `tailwindcss-animate@^1.0.7`, `tw-animate-css@^1.2.5`, `stacking-learner.ts`, `uuid@^13.0.0`, `vaul`, `strategy-pipeline.ts`, `paper-activation.ts`, `strategies/relative-strength-rotation.ts`, `earnings-drift.ts`, `strategies/opening-range-breakout.ts`, `tuning-config.ts`, `strategy-attribution.ts`, `backtest/opening-range-breakout.ts`, `strategy-health.ts`, `portfolio-allocation.test.ts`, `backtest/relative-strength-rotation.ts`, `prepareTrainingDataset`, `pairs-correlation.ts`, `compilerOptions`, `online-learning.ts`, `market-regime.ts`, `training-generator.ts`, `risk-parity.ts`, `news-aggregator.ts`, `run-manager.ts`, `BacktestRunRow`, `readiness-evaluator.ts`?**
-  _High betweenness centrality (0.061) - this node is a cross-community bridge._
+  _High betweenness centrality (0.054) - this node is a cross-community bridge._
 - **What connects `RFC-7692`, `React SPA Entry Shell`, `Perplexity Computer` to the rest of the system?**
   _14 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `cn` be split into smaller, more focused modules?**
   _Cohesion score 0.022946859903381644 - nodes in this community are weakly interconnected._
 - **Why does `MemStorage` connect `analytics.tsx` to `StrategyAllocationHistoryRow`, `IStorage`, `MemStorage`, `model-training.ts`, `backtest-dmc-levels.ts`, `bar-backfill.ts`, `startTradingEngine`, `signal-replayer.ts`, `ExternalBrokerPositionRow`, `signal-learning.ts`, `MlRuntimeConfigRow`, `research-signal-shadow.ts`, `Oracle Cloud Free Tier Deployment`, `alpaca-market-stream.ts`, `SidebarContextProps`, `devDependencies`, `overrides`, `macro-regime.ts`, `drizzle-orm`, `express-session@^1.18.1`, `input-otp`, `@jridgewell/trace-mapping@^0.3.25`, `passport-local@^1.0.0`, `@radix-ui/react-context-menu`, `@radix-ui/react-menubar`, `@radix-ui/react-toast`, `tailwindcss-animate@^1.0.7`, `earnings-drift.ts`, `evidence-export.ts`, `canada-paper-trading.ts`, `nim-client.ts`, `strategies/relative-strength-rotation.ts`, `vitest.setup.ts`, `@radix-ui/react-accordion`, `evidence-diff.ts`, `@radix-ui/react-progress`, `App.tsx`, `engine-manager.ts`, `signal-shadow-report.ts`, `@radix-ui/react-tabs`, `tailwindcss-animate@^1.0.7`, `tw-animate-css@^1.2.5`, `stacking-learner.ts`, `uuid@^13.0.0`, `vaul`, `strategy-pipeline.ts`, `earnings-drift.ts`, `strategies/opening-range-breakout.ts`, `backtest/opening-range-breakout.ts`, `portfolio-allocation.test.ts`, `backtest/relative-strength-rotation.ts`, `market-regime.ts`, `training-generator.ts`, `risk-parity.ts`, `news-aggregator.ts`, `run-manager.ts`, `BacktestRunRow`, `pipeline-status.ts`, `SignalMlModelRow`, `readiness-evaluator.ts`?**
-  _High betweenness centrality (0.047) - this node is a cross-community bridge._
+  _High betweenness centrality (0.048) - this node is a cross-community bridge._
 - **Should `trading-engine.ts` be split into smaller, more focused modules?**
   _Cohesion score 0.016371340523882897 - nodes in this community are weakly interconnected._
-- **Why does `cn()` connect `cn` to `CircuitBreakerStateRow`, `routes.ts`, `package.json`, `bootstrap-ubuntu.sh`, `MarketRegimeSnapshot`, `kronos-sidecar/app.py`, `charts.tsx`?**
-  _High betweenness centrality (0.038) - this node is a cross-community bridge._
+- **Why does `DbStorage` connect `IStorage` to `DbStorage`, `analytics.tsx`, `MemStorage`, `model-training.ts`, `signal-replayer.ts`, `ExternalBrokerPositionRow`, `MlRuntimeConfigRow`, `Oracle Cloud Free Tier Deployment`, `SidebarContextProps`, `overrides`, `drizzle-orm`, `express-session@^1.18.1`, `input-otp`, `@jridgewell/trace-mapping@^0.3.25`, `passport-local@^1.0.0`, `@radix-ui/react-context-menu`, `@radix-ui/react-menubar`, `@radix-ui/react-toast`, `tailwindcss-animate@^1.0.7`, `strategies/relative-strength-rotation.ts`, `vitest.setup.ts`, `@radix-ui/react-accordion`, `@radix-ui/react-progress`, `tailwindcss-animate@^1.0.7`, `tw-animate-css@^1.2.5`, `uuid@^13.0.0`, `vaul`, `earnings-drift.ts`, `strategy-pipeline.ts`, `strategies/opening-range-breakout.ts`, `backtest/relative-strength-rotation.ts`, `training-generator.ts`?**
+  _High betweenness centrality (0.034) - this node is a cross-community bridge._
 - **Should `dashboard.tsx` be split into smaller, more focused modules?**
   _Cohesion score 0.027910685805422646 - nodes in this community are weakly interconnected._

@@ -74,3 +74,5 @@ Verify current runtime, broker state, working tree and dataset coverage before r
 - Weekly stock intraday-return continuation (2026-12-23): rejected historical gates although viewed 2026 passes; all 362 selections independently audited, work/intraday-stock-rank/report.md.
 
 - Weekly minimum-variance cross-asset ETF triplet (2026-12-23): rejected comparison and viewed holdout gates; 937 decisions and 52,472 covariance scores independently checked. Work/minimum-variance-etfs/report.md.
+
+- Weekly Cboe equity put/call contrarian allocation (2026-12-23): verified 755 observations and 728 decisions; rejected comparative, stress and holdout gates. Work/put-call-flow/report.md.
