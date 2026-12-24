@@ -1,6 +1,7 @@
-"""Independently reconstruct all prior-close MAX selections from the frozen archive."""
+"""Independently reconstruct prior-close price ranks from the frozen archive."""
 import hashlib
 import json
+import math
 import sys
 from datetime import date
 from pathlib import Path
@@ -12,7 +13,10 @@ replay = json.loads(replay_path.read_bytes())
 assert replay["universeSha256"] == hashlib.sha256(raw).hexdigest()
 dates = universe["dates"]
 intervals = universe["intervals"]
-marks = {row["id"]: {i: c for i, _, c in row["bars"]} for row in intervals}
+name = replay["results"][0]["name"]
+assert name in {"low_maximum_return", "high_intraday_return"}
+intraday = name == "high_intraday_return"
+marks = {row["id"]: {i: (o, c) for i, o, c in row["bars"]} for row in intervals}
 start, cut = dates.index("2020-01-02"), dates.index("2026-01-02")
 expected = []
 for begin, end in [(start, cut), (cut, len(dates))]:
@@ -31,10 +35,13 @@ for row in decisions:
     ranked = []
     for security in members:
         identity = security["id"]
-        closes = marks[identity]
-        if not all(i in closes for i in range(idx - 22, idx)):
+        bars = marks[identity]
+        if not all(i in bars for i in range(idx - (21 if intraday else 22), idx)):
             continue
-        score = max(closes[i + 1] / closes[i] - 1 for i in range(idx - 22, idx - 1))
+        if intraday:
+            score = -sum(math.log(bars[i][1] / bars[i][0]) for i in range(idx - 21, idx))
+        else:
+            score = max(bars[i + 1][1] / bars[i][1] - 1 for i in range(idx - 22, idx - 1))
         ranked.append((score, identity))
     ranked.sort(key=lambda pair: (pair[0], pair[1].casefold()))
     assert row["selected"] == [identity for _, identity in ranked[:20]], row["date"]

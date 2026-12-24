@@ -70,3 +70,5 @@ Verify current runtime, broker state, working tree and dataset coverage before r
 - Weekly AAII contrarian sentiment (2026-12-23): positive absolute checks but rejected coverage, selection-change, passive and matched benchmarks, and viewed holdout. 937 decisions independently reproduced, work/aaii-sentiment/report.md.
 
 - Weekly low MAX return stock selection (2026-12-23): rejected costed baseline and terminal sensitivity, all 362 decisions independently audited, work/low-max/report.md.
+
+- Weekly stock intraday-return continuation (2026-12-23): rejected historical gates although viewed 2026 passes; all 362 selections independently audited, work/intraday-stock-rank/report.md.
