@@ -4,12 +4,14 @@ import type { HistoricalBar } from "../../server/backtest/types";
 import { dailyNavMetrics } from "../../server/backtest/etf-distance-pairs";
 import { claimsSignals, type OriginalRow } from "../claims-risk-premium/signals";
 import { finraSignals, type FinraSource } from "../finra-short-flow/signals";
+import { aaiiSignals, type AaiiSource } from "../aaii-sentiment/signals";
 
 const [pricesFile, spreadsFile, oldCalendar, newCalendar, output, strategy = "creditSpread"] = process.argv.slice(2);
 if (!output) throw Error("Supply price snapshot, signal source, calendars and output");
 const raw = [pricesFile,spreadsFile,oldCalendar,newCalendar].map(file=>readFileSync(file));
 const equityCredit = strategy === "equityCredit";
 const finra = strategy === "finra";
+const aaii = strategy === "aaii";
 const symbols = equityCredit ? ["HYG", "LQD", "AGG"] : ["SPY","IEF","AGG"];
 const riskSymbols = symbols.slice(0,2);
 const prices = JSON.parse(raw[0].toString()).prices as Record<string,HistoricalBar[]>;
@@ -38,7 +40,7 @@ const weightsFor = (symbol:string)=>symbols.map(s=>s===symbol?.3:s==="AGG"?.2:0)
 const staticWeights=weightsFor(riskSymbols[0]), equalWeights=[.15,.15,.2];
 type SpreadRow={date:string;realtime_start:string;realtime_end:string;value:string};
 const source=JSON.parse(raw[1].toString()) as {observations?:SpreadRow[];series?:Record<string,OriginalRow[]>; bars?:HistoricalBar[]; symbol?:string};
-if (strategy!=="creditSpread"&&strategy!=="claims"&&strategy!=="retail"&&!equityCredit&&!finra) throw Error("Unknown allocation strategy");
+if (strategy!=="creditSpread"&&strategy!=="claims"&&strategy!=="retail"&&!equityCredit&&!finra&&!aaii) throw Error("Unknown allocation strategy");
 const claims=strategy==="claims"?claimsSignals(source.series!,weeks,weightsFor):null;
 const retail = strategy === "retail" ? source.bars : undefined;
 if (strategy === "retail" && (source.symbol !== "XRT" || !retail || retail.length !== dates.length ||
@@ -62,12 +64,13 @@ const creditSignals = equityCredit ? weeks.map(week => {
     marketRatio, fallback: false, selected, weights: weightsFor(selected) };
 }) : undefined;
 const finraData = finra ? finraSignals(JSON.parse(raw[1].toString()) as FinraSource, dates, weeks, weightsFor) : undefined;
-const rows=retail||equityCredit||finra?[]:claims?source.series!.ICSA:source.observations!;
+const sentiment = aaii ? aaiiSignals(JSON.parse(raw[1].toString()) as AaiiSource, weeks, weightsFor) : undefined;
+const rows=retail||equityCredit||finra||aaii?[]:claims?source.series!.ICSA:source.observations!;
 if(rows.some((row,i)=>(i>0&&rows[i-1].date>=row.date)||row.realtime_start<row.date||
   (row.value!=="."&&(!Number.isFinite(Number(row.value))||Number(row.value)<0)))) throw Error("Invalid first-release spread row");
 const finite=rows.filter(row=>row.value!==".");
 const daysBetween=(a:string,b:string)=>(Date.parse(a)-Date.parse(b))/86400000;
-const signals=finraData?.signals??creditSignals??retailSignals??claims?.signals??weeks.map(week=>{
+const signals=sentiment?.signals??finraData?.signals??creditSignals??retailSignals??claims?.signals??weeks.map(week=>{
   const available=finite.filter(row=>row.realtime_start<week.date);
   const latest=available.at(-1), previous=available.at(-21);
   const gap=latest&&previous?daysBetween(latest.date,previous.date):NaN;
@@ -154,7 +157,7 @@ function summarize(controls:ReturnType<typeof replay>[]) {
   return {count:controls.length,sharpe:pct("sharpe"),profitFactor:pct("profitFactor")};
 }
 const timingNull=summarize(timing),labelNull=summarize(labels);
-const gates={...((claims||retail||equityCredit||finra)?{coverage:signals.every(signal=>!signal.fallback)}:{}),sample:base.blocks.every(b=>b.cycles>=30&&b.changes>=30),winRate:base.winRate>=.48,
+const gates={...((claims||retail||equityCredit||finra||aaii)?{coverage:signals.every(signal=>!signal.fallback)}:{}),sample:base.blocks.every(b=>b.cycles>=30&&b.changes>=30),winRate:base.winRate>=.48,
   profitFactor:(base.profitFactor??0)>=1.2,expectancy:base.expectancy>0&&base.totalReturnPct>0,
   drawdown:base.drawdownPct<=12,consistency:base.positiveFolds>=(finra?2:3),
   benchmark:base.sharpe!>Math.max(spy.sharpe!,monthlyStatic.sharpe!,weeklyStatic.sharpe!,equalRisk.sharpe!,investmentGradeStatic?.sharpe??-Infinity),
@@ -169,7 +172,7 @@ const covered={from:weeks[coveredStart].date,base:replay(active.slice(coveredSta
   stress:replay(active.slice(coveredStart,cut),coveredStart,cut,20),spy:spyBuyHold(coveredStart,cut,10),
   static:replay(constant(staticWeights,cut-coveredStart),coveredStart,cut,10)};
 const evidence={covered,sourceSha256:raw.map(x=>createHash("sha256").update(x).digest("hex")),symbols,
-  ...(finraData ? { strategy: "finraShortFlow", finraAudit: finraData.audit } : equityCredit ? { strategy: "equityCreditLeadLag", signalSymbol: "SPY", sourceBars: dates.length, firstObservation: dates[0], investmentGradeStatic } : retail ? { strategy: "retailLeadLag", signalSymbol: "XRT", sourceBars: retail.length, firstObservation: dates[0] } : { originalRows:rows.length, finiteObservations:finite.length, firstObservation:rows[0].date }),
+  ...(sentiment ? { strategy: "aaiiSentiment", aaiiAudit: sentiment.audit } : finraData ? { strategy: "finraShortFlow", finraAudit: finraData.audit } : equityCredit ? { strategy: "equityCreditLeadLag", signalSymbol: "SPY", sourceBars: dates.length, firstObservation: dates[0], investmentGradeStatic } : retail ? { strategy: "retailLeadLag", signalSymbol: "XRT", sourceBars: retail.length, firstObservation: dates[0] } : { originalRows:rows.length, finiteObservations:finite.length, firstObservation:rows[0].date }),
   fallbackWeeks:signals.filter(signal=>signal.fallback).length,
   selectedHistorical:Object.fromEntries(riskSymbols.map(symbol=>[symbol,signals.slice(0,cut).filter(s=>s.selected===symbol).length])),
   base,stress,holdout,holdoutStress,spy,monthlyStatic,weeklyStatic,equalRisk,timingNull,labelNull,gates,
