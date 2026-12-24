@@ -68,3 +68,5 @@ Verify current runtime, broker state, working tree and dataset coverage before r
 - Weekly low option-to-stock volume (2026-12-23): rejected historical, stress, benchmark and holdout gates. Official Cboe annual daily archive and complete 654-interval SIP raw backfill preserved, with all 362 selections independently audited. Report work/option-stock-volume/report.md.
 - Weekly high dollar-volume shock (2026-12-23): rejected all but sample gate, including severe cost-stressed loss after existing terminal sensitivity. Audited all 362 selections, work/volume-shock/report.md.
 - Weekly AAII contrarian sentiment (2026-12-23): positive absolute checks but rejected coverage, selection-change, passive and matched benchmarks, and viewed holdout. 937 decisions independently reproduced, work/aaii-sentiment/report.md.
+
+- Weekly low MAX return stock selection (2026-12-23): rejected costed baseline and terminal sensitivity, all 362 decisions independently audited, work/low-max/report.md.
