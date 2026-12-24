@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import type { HistoricalBar } from "../../server/backtest/types";
 import { dailyNavMetrics } from "../../server/backtest/etf-distance-pairs";
 
-type Name = "momentum" | "reversal" | "low_beta" | "ml_ridge" | "high_proximity" | "low_idiosyncratic_volatility" | "low_short_flow" | "low_option_stock_volume";
+type Name = "momentum" | "reversal" | "low_beta" | "ml_ridge" | "high_proximity" | "low_idiosyncratic_volatility" | "low_short_flow" | "low_option_stock_volume" | "high_volume_shock";
 type Bar = { open: number; close: number };
 type Interval = { id: string; ticker: string; company: string; start: string; end: string; removal_reason: string; bars: [number, number, number][] };
 type Security = Omit<Interval, "bars"> & { bars: Map<number, Bar> };
@@ -44,7 +44,7 @@ if (family === "ml_ridge" && (!ml || ml.universeSha256 !== createHash("sha256").
   throw new Error("Missing or incompatible frozen learning decisions");
 }
 
-const externalRanks = family === "low_short_flow" || family === "low_option_stock_volume";
+const externalRanks = family === "low_short_flow" || family === "low_option_stock_volume" || family === "high_volume_shock";
 const shortFlowRaw = externalRanks && terminalFile ? readFileSync(terminalFile) : undefined;
 type ShortFlowRow = { decisionDate: string; observedDate: string; members: number; scores: [string, number][] };
 const shortFlow = shortFlowRaw ? JSON.parse(shortFlowRaw.toString()) as { universeSha256: string; rows: ShortFlowRow[] } : undefined;
@@ -91,7 +91,7 @@ function decisions(name: Name, from: number, to: number): Decision[] {
   return weeks(from, to).map(index => {
     const prior = index - 1;
     const members = stockIds.filter(id => active(securities.get(id)!, prior));
-    const external = name === "low_short_flow" || name === "low_option_stock_volume";
+    const external = name === "low_short_flow" || name === "low_option_stock_volume" || name === "high_volume_shock";
     const flow = external ? flowByDate.get(dates[index]) : undefined;
     const flowScores = new Map(flow?.scores);
     if (external && (!flow || flow.observedDate !== dates[prior] ||
@@ -120,7 +120,7 @@ function decisions(name: Name, from: number, to: number): Decision[] {
       return [{ id, score }];
     });
     if (ranks.length < slots) throw new Error("Insufficient eligible stocks on " + dates[prior]);
-    ranks.sort((a, b) => (name === "momentum" || name === "high_proximity" ? b.score - a.score : a.score - b.score) || a.id.localeCompare(b.id));
+    ranks.sort((a, b) => (name === "momentum" || name === "high_proximity" || name === "high_volume_shock" ? b.score - a.score : a.score - b.score) || a.id.localeCompare(b.id));
     return { index, selected: ranks.slice(0, slots).map(r => r.id), pool: ranks.map(r => r.id), activeCount: members.length };
   });
 }
@@ -271,7 +271,7 @@ if (sensitivity && !terminalRaw) throw new Error("Supply verified terminal mark 
 const terminalEvidence = terminalRaw ? JSON.parse(terminalRaw.toString()) as { universeSha256: string; marks: Terminal[] } : undefined;
 if (terminalEvidence && terminalEvidence.universeSha256 !== createHash("sha256").update(raw).digest("hex")) throw new Error("Terminal marks source mismatch");
 const terminal = terminalEvidence ? new Map(terminalEvidence.marks.map(mark => [mark.event.security_id, mark])) : undefined;
-const candidates: Name[] = family === "low_option_stock_volume" ? ["low_option_stock_volume"] : family === "low_short_flow" ? ["low_short_flow"] : family === "low_idiosyncratic_volatility" ? ["low_idiosyncratic_volatility"] : sensitivity ? ["momentum", "reversal", "low_beta"] : family === "low_beta" ? ["low_beta"] : family === "ml_ridge" ? ["ml_ridge"] : family === "high_proximity" ? ["high_proximity"] : ["momentum", "reversal"];
+const candidates: Name[] = family === "high_volume_shock" ? ["high_volume_shock"] : family === "low_option_stock_volume" ? ["low_option_stock_volume"] : family === "low_short_flow" ? ["low_short_flow"] : family === "low_idiosyncratic_volatility" ? ["low_idiosyncratic_volatility"] : sensitivity ? ["momentum", "reversal", "low_beta"] : family === "low_beta" ? ["low_beta"] : family === "ml_ridge" ? ["ml_ridge"] : family === "high_proximity" ? ["high_proximity"] : ["momentum", "reversal"];
 const results = candidates.map(name => {
   const historical = decisions(name, start, cut), fresh = decisions(name, cut, dates.length);
   const base = replay(candidateTargets(historical), start, cut, 10, terminal);
@@ -287,7 +287,7 @@ const results = candidates.map(name => {
     const result = replay(candidateTargets(randomTargets), start, cut, 10);
     return { sharpe: result.sharpe, profitFactor: result.profitFactor, locked: result.locked.length, mismatches };
   });
-  const threshold = name === "low_option_stock_volume" ? 1 - .05 / 8 : name === "low_short_flow" ? 1 - .05 / 7 : name === "low_idiosyncratic_volatility" ? 1 - .05 / 6 : name === "high_proximity" ? .99 : name === "ml_ridge" ? .9875 : name === "low_beta" ? .9833 : .975;
+  const threshold = name === "high_volume_shock" ? 1 - .05 / 9 : name === "low_option_stock_volume" ? 1 - .05 / 8 : name === "low_short_flow" ? 1 - .05 / 7 : name === "low_idiosyncratic_volatility" ? 1 - .05 / 6 : name === "high_proximity" ? .99 : name === "ml_ridge" ? .9875 : name === "low_beta" ? .9833 : .975;
   const percentile = (key: "sharpe" | "profitFactor") => controls.map(c => c[key] ?? -Infinity).sort((a,b) => a-b)[Math.ceil(controls.length * threshold) - 1];
   const control = { count: controls.length, sharpe: percentile("sharpe"), profitFactor: percentile("profitFactor"),
     maxRetentionMismatch: Math.max(...controls.map(c => c.mismatches)), maxLocked: Math.max(...controls.map(c => c.locked)) };
@@ -316,7 +316,7 @@ const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const evidence = { universeSha256: sha(raw), benchmarkSha256: sha(benchmarkRaw), coverage: universe.coverage,
   spy, staticBenchmark, holdoutSpy, holdoutStatic, results,
   ...(terminalRaw ? { terminalSha256: sha(terminalRaw), diagnosticOnly: true } : {}),
-  ...(shortFlowRaw ? (family === "low_option_stock_volume" ? { optionStockVolumeSha256: sha(shortFlowRaw) } : { shortFlowSha256: sha(shortFlowRaw) }) : {}),
+  ...(shortFlowRaw ? (family === "high_volume_shock" ? { volumeShockSha256: sha(shortFlowRaw) } : family === "low_option_stock_volume" ? { optionStockVolumeSha256: sha(shortFlowRaw) } : { shortFlowSha256: sha(shortFlowRaw) }) : {}),
   ...(mlRaw ? { learningSha256: sha(mlRaw), validLabels: ml!.validLabels, missingLabels: ml!.missingLabels } : {}) };
 writeFileSync(output, JSON.stringify(evidence, null, 2));
 console.log(JSON.stringify({ ...evidence, coverage: { ...universe.coverage, missing_membership_details: undefined },
