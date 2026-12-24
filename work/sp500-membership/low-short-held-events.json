@@ -1,0 +1,91 @@
+{
+  "as_of": "2026-12-23",
+  "quantity_basis": "raw underlying common shares; not adjusted-share simulation units",
+  "events": [
+    {
+      "security_id": "WCG@2018-09-17",
+      "effective_date": "2020-01-24",
+      "transaction_close_date": "2020-01-23",
+      "kind": "stock_and_cash_merger",
+      "successors": [
+        {
+          "symbol": "CNC",
+          "ratio": 3.38
+        }
+      ],
+      "cash_per_share": 120,
+      "announcement_date": "2019-03-26",
+      "sources": [
+        "https://www.sec.gov/Archives/edgar/data/1279363/000119312519087612/d658683d8k.htm",
+        "https://www.sec.gov/Archives/edgar/data/1071739/000107173920000060/R11.htm"
+      ],
+      "uncertainty": "Transaction closed January 23; January 24 first unresolved regular session. Actual delivery and fractional settlement unverified."
+    },
+    {
+      "security_id": "NBL@2007-10-08",
+      "effective_date": "2020-10-05",
+      "kind": "stock_merger",
+      "successors": [
+        {
+          "symbol": "CVX",
+          "ratio": 0.1191
+        }
+      ],
+      "cash_per_share": 0,
+      "announcement_date": "2020-07-20",
+      "sources": [
+        "https://www.sec.gov/Archives/edgar/data/1647513/000119312520263433/d939462dsc13da.htm",
+        "https://www.chevron.com/newsroom/2020/q2/chevron-acquires-noble-energy"
+      ],
+      "uncertainty": "Actual successor delivery and cash-in-lieu unverified."
+    },
+    {
+      "security_id": "WRK@2015-07-02",
+      "effective_date": "2024-07-08",
+      "transaction_close_date": "2024-07-05",
+      "kind": "stock_and_cash_merger",
+      "successors": [
+        {
+          "symbol": "SW",
+          "ratio": 1
+        }
+      ],
+      "cash_per_share": 5,
+      "announcement_date": "2023-09-12",
+      "sources": [
+        "https://www.sec.gov/Archives/edgar/data/2061186/000110465925031733/sw-20241231xs4.htm"
+      ],
+      "uncertainty": "July 5 transaction close; July 8 first unresolved session. Actual settlement timing unverified."
+    },
+    {
+      "security_id": "MMC@1996-01-02",
+      "effective_date": "2026-01-14",
+      "kind": "rename",
+      "successors": [
+        {
+          "symbol": "MRSH",
+          "ratio": 1
+        }
+      ],
+      "cash_per_share": 0,
+      "announcement_date": "2025-12-29",
+      "sources": [
+        "https://www.marsh.com/content/mmc-web/mmc-v2/en/news-events/2025/december/marsh-mclennan-to-change-nyse-symbol-to-mrsh.html"
+      ],
+      "uncertainty": "Ticker rename requires no shareholder action; same-day successor execution diagnostic."
+    },
+    {
+      "security_id": "WBD@2022-04-11",
+      "effective_date": "2026-10-06",
+      "kind": "cash_merger",
+      "successors": [],
+      "cash_per_share": 31.01666668,
+      "announcement_date": null,
+      "sources": [
+        "https://www.nasdaqtrader.com/TraderNews.aspx?id=ECA2026-710",
+        "https://www.sec.gov/Archives/edgar/data/1437107/000120159226000005/xslF345X06/wk-form4_1791333598.xml"
+      ],
+      "uncertainty": "Cash consideration including final adjustment. Trading halted October 5 after hours; merger before October 6 open. Actual cash credit timing unverified."
+    }
+  ]
+}

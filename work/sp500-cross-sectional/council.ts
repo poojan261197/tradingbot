@@ -10,13 +10,14 @@ const raw = readFileSync(path), artifactHash = createHash("sha256").update(raw).
 const e = JSON.parse(raw.toString()), candidate = e.results[0], base = candidate.base;
 const highProximity = candidate.name === "high_proximity";
 const lowIdio = candidate.name === "low_idiosyncratic_volatility";
+const lowShort = candidate.name === "low_short_flow";
 const summary = (r: typeof base) => ({ returnPct: r.totalReturnPct, pf: r.profitFactor, drawdownPct: r.drawdownPct,
   sharpe: r.sharpe, weeklyCount: r.weeklyCount, skipped: r.skipped, locked: r.locked.length, positiveBlocks: r.positiveBlocks });
 await initStorage();
 const result = await runOrGetStrategyCouncilReview({
   input: {
-    strategyName: lowIdio ? "sp500_weekly_low_market_residual_volatility_v1" : highProximity ? "sp500_weekly_52week_high_proximity_v1" : "sp500_weekly_medium_term_momentum_v1",
-    hypothesis: lowIdio ? "Review the frozen weekly low market-model residual-volatility stock selection with negative historical and 2026 lower-bound diagnostics. Identify distinct research directions without tuning viewed outcomes." : highProximity ? "Evaluate the frozen weekly 52-week closing-high proximity diagnostic using historical S&P 500 membership. Both historical and 2026 diagnostics are negative, with unresolved terminal exits. Identify independent hypotheses without adjusting viewed parameters." : "Evaluate the frozen weekly 6-to-1-month stock momentum diagnostic using historical S&P 500 membership. 2026 returns were strong, but historical lower-bound performance, data completeness, terminal execution, benchmark and matched null fail. Identify whether resolving terminal events or obtaining independent evidence can materially change research conclusions; propose distinct, falsifiable ideas without tuning on already-viewed 2026 prices.",
+    strategyName: lowShort ? "sp500_weekly_low_off_exchange_short_flow_v1" : lowIdio ? "sp500_weekly_low_market_residual_volatility_v1" : highProximity ? "sp500_weekly_52week_high_proximity_v1" : "sp500_weekly_medium_term_momentum_v1",
+    hypothesis: lowShort ? "Frozen cross-sectional weekly selection of 20 historical S&P 500 members with lowest prior daily FINRA off-exchange short-volume share. Baseline, terminal sensitivities, stress and benchmarks do not qualify. Evaluate distinctly motivated hypotheses without retuning." : lowIdio ? "Review the frozen weekly low market-model residual-volatility stock selection with negative historical and 2026 lower-bound diagnostics. Identify distinct research directions without tuning viewed outcomes." : highProximity ? "Evaluate the frozen weekly 52-week closing-high proximity diagnostic using historical S&P 500 membership. Both historical and 2026 diagnostics are negative, with unresolved terminal exits. Identify independent hypotheses without adjusting viewed parameters." : "Evaluate the frozen weekly 6-to-1-month stock momentum diagnostic using historical S&P 500 membership. 2026 returns were strong, but historical lower-bound performance, data completeness, terminal execution, benchmark and matched null fail. Identify whether resolving terminal events or obtaining independent evidence can materially change research conclusions; propose distinct, falsifiable ideas without tuning on already-viewed 2026 prices.",
     mode: modeArg === "fast" ? "fast" : "deep", evidenceAsOf: "2026-11-30T23:59:59.000Z",
     metrics: { winRate: base.winRate, profitFactor: base.profitFactor, expectancy: base.expectancy,
       maxDrawdownPct: base.drawdownPct / 100, sharpeLike: base.sharpe,
@@ -29,7 +30,7 @@ const result = await runOrGetStrategyCouncilReview({
         base: summary(base), stress: summary(candidate.stress), holdout: summary(candidate.holdout),
         holdoutStress: summary(candidate.holdoutStress), matchedControls: candidate.control, gates: candidate.gates,
         benchmark: { spySharpe: e.spy.sharpe, staticSharpe: e.staticBenchmark.sharpe },
-        terminalCases: base.locked, companionReversal: highProximity || lowIdio ? undefined : summary(e.results[1].base),
+        terminalCases: base.locked, companionReversal: highProximity || lowIdio || lowShort ? undefined : summary(e.results[1].base),
         note: "The zero mark for unresolved held assets is a downside sensitivity, not verified sale or terminal value. No raw execution or prospective evidence yet. Caller-supplied unlinked research. Council cannot authorize orders." }) },
   }, evidence: {},
 }, 1, storage);

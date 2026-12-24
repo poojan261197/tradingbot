@@ -63,3 +63,5 @@ Verify current runtime, broker state, working tree and dataset coverage before r
 - Equity-to-corporate-credit lead/lag (2026-12-23): rejected absolute, risk, comparative and holdout gates; work/equity-credit-lead-lag/report.md.
 
 - FINRA aggregate off-exchange short-flow timing (2026-12-23): rejected numerical and comparative gates, work/finra-short-flow/report.md. 390 verified official source files cached for further independently frozen hypotheses.
+
+- Cross-sectional low off-exchange short-sale intensity (2026-12-23): rejected baseline and full assumed-terminal sensitivity. Five additional verified economic events extend terminal evidence to 28 cases. Report work/sp500-cross-sectional/low-short-flow-report.md.
