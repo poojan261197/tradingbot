@@ -469,7 +469,7 @@ Amihud in-progress: source scores generated, 654 raw intervals, 362 decision dat
 
 ## NIM worker results (unverified)
 
-Copied from the NIM shift notes at local commits 9b0f279 and d432f73. Sample sizes are historical unless shown as source events or universe coverage. One row per strategy. The notes report no passes and no rejection with fewer than three failed gates.
+Copied from the NIM shift notes at local commits 9b0f279, d432f73 and f6c13ad. Sample sizes are historical unless shown as source events or coverage. Latest review found no passes. Output spot-checks confirmed four sector and ETF screen rejections and the January screen drawdown failure. The January raw output gives SPY Sharpe as zero and marks the benchmark comparison true, conflicting with the note. The benchmark result remains unresolved.
 
 | Strategy | Date | Sample size | Verdict | Failed gates |
 | --- | --- | --- | --- | --- |
@@ -534,3 +534,22 @@ Copied from the NIM shift notes at local commits 9b0f279 and d432f73. Sample siz
 | Equity duration | 2026-12-24 | — | Data blocked | Gate results unavailable |
 | Industry momentum | 2026-12-24 | — | Data blocked | Missing industry classifications |
 | Labor efficiency | 2026-12-24 | 0 of 24 issuers with employee counts | Data blocked | Missing employee counts |
+| Sector correlation regime | 2026-12-24 | 385 decisions | Rejected | benchmark, drawdown |
+| Sector dispersion equal weighting | 2026-12-24 | 389 decisions | Rejected | benchmark, drawdown |
+| Sector downside capture | 2026-12-24 | 378 decisions | Rejected | benchmark, drawdown, negative return |
+| Signed ETF dollar volume | 2026-12-24 | 542 decisions | Rejected | benchmark, drawdown |
+| Amihud, highest-score sleeve (main duplicate of pending run) | 2026-12-24 | 362 decision dates scored | Data blocked | Missing AGG and 2026 SPY marks in worker cache |
+| VIX term slope | 2026-12-24 | 676 weeks | Rejected | benchmark, drawdown, holdout |
+| Variance premium | 2026-12-24 | 676 weeks | Rejected | benchmark, holdout |
+| Weekly minimum-variance ETF (main duplicate) | 2026-12-24 | 888 cycles | Rejected | comparative, holdout, raw execution, prospective |
+| High dollar-volume shock (main duplicate) | 2026-12-24 | 314 weeks | Rejected | numerical, execution, archive publication, prospective |
+| Low option-to-stock volume (main duplicate) | 2026-12-24 | 314 weeks | Rejected | numerical, execution, archive publication, prospective |
+| Cboe equity put/call flow (main duplicate) | 2026-12-24 | 679 cycles | Rejected | matched, benchmark, stress, holdout, publication, execution, prospective |
+| Broad ETF weekly reversal | 2026-12-24 | 417 trades | Rejected | benchmark, drawdown, cost sensitivity |
+| SPY first-to-last half-hour momentum (main tested QQQ variant) | 2026-12-24 | 292 trades | Rejected | benchmark, drawdown, stress, holdout, winRate |
+| January effect, IWM versus SPY | 2026-12-24 | 135 months, 44 trades | Rejected | drawdown, benchmark reported failed with conflicting raw output |
+| VIX size rotation | 2026-12-24 | 204 months | Rejected | drawdown, benchmark, matchedNull, independentRotations |
+
+Main's high-Amihud setup was already committed at 55433bf. The prior NIM rejection used the low-score sleeve. The worker's high-score attempt produced no result, so main's frozen high-score setup remains pending.
+
+Wide-data review (2026-12-24) rejected the build checkpoint. The three pinned membership CSV hashes and the reserved-list hash match. Preflight did not reconcile the 654 audited intervals and listed 78 development and 17 issuer-holdout CIKs, with all 48 reserved CIKs present in the allowlist and persisted in plaintext. Archive SHA-256 values were recorded, but the downloads were discarded and no published manifest, output hashes or qualifying coverage were available. Submissions logged six GET attempts and the build notes report a wrong-path companyfacts attempt. The queue calls for a clean offline preflight and firewall fixtures before any decision to authorize a fresh acquisition.
