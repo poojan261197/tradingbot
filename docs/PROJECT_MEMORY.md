@@ -465,3 +465,72 @@ Cboe put/call verification: full lw verify passed TypeScript, 71 test files / 29
 In-progress next hypothesis (20:20 local, 98% primary usage): Amihud (2002) high daily price-impact stock rank, frozen protocol work/amihud-illiquidity/protocol.md; source assembler authored using existing raw/adjusted point-in-time archive, needs execution and external family/council registration then full audit, terminal sensitivity, report, verification and push. No scores viewed yet. Existing complete Cboe checkpoint 3fadeeb pushed.
 
 Amihud in-progress: source scores generated, 654 raw intervals, 362 decision dates, 182048 scores, 293 missing lookbacks min .99211045. External family and council registered; baseline next, then audit and terminal sensitivity. Scores external work/amihud-illiquidity/scores.json.
+
+
+## NIM worker results (unverified)
+
+Copied from the NIM shift notes at local commits 9b0f279 and d432f73. Sample sizes are historical unless shown as source events or universe coverage. One row per strategy. The notes report no passes and no rejection with fewer than three failed gates.
+
+| Strategy | Date | Sample size | Verdict | Failed gates |
+| --- | --- | --- | --- | --- |
+| Amihud, lowest-score sleeve (same family as pending high-score run) | 2026-12-23 | 314 weekly cycles | Rejected | dataComplete, executable, drawdown, benchmark, matchedNull, holdout, prospective |
+| VIX mean reversion | 2026-12-23 | 12 trades | Rejected | benchmark, matchedNull, stress (drawdown and profitFactor) |
+| Post-earnings drift, SUE (main tested EPS drift) | 2026-12-23 | 212 weeks | Rejected | executable, profitFactor, drawdown, benchmark, matchedNull, stress, holdout, prospective |
+| R&D intensity | 2026-12-23 | 89 weeks | Rejected | executable, sample, winRate, profitFactor, drawdown, matchedNull, stress, holdout, prospective |
+| Cash-based operating profitability | 2026-12-23 | 47 weeks | Rejected | executable, sample, winRate, profitFactor, expectancy, drawdown, matchedNull, stress, holdout, prospective |
+| Same-calendar-month seasonality | 2026-12-23 | 72 cycles | Rejected | sample, winRate, profitFactor, expectancy, drawdown, benchmark, matchedNull, stress, holdout, prospective |
+| Betting against beta (main tested long-only low beta) | 2026-12-23 | 72 cycles | Rejected | executable, sample, winRate, profitFactor, expectancy, drawdown, consistency, benchmark, matchedNull, stress, holdout, prospective |
+| Time-series momentum (main tested absolute ETF momentum) | 2026-12-23 | 72 cycles | Rejected | executable, sample, winRate, profitFactor, expectancy, drawdown, consistency, benchmark, matchedNull, stress, holdout, prospective |
+| SPY turn of month (main duplicate) | 2026-12-24 | 73 cycles | Rejected | sample, winRate, profitFactor, expectancy, drawdown, consistency, benchmark, matchedNull, stress, holdout, prospective |
+| Net equity issuance | 2026-12-24 | 302 events | Rejected | executable, sample, winRate, profitFactor, expectancy, drawdown, consistency, matchedNull, stress, holdout, prospective |
+| Return on assets | 2026-12-24 | 320 events | Rejected | executable, profitFactor, drawdown, stress, holdout, prospective |
+| Return on equity | 2026-12-24 | 277 events | Rejected | executable, drawdown, holdout, prospective |
+| Short-term reversal (main tested five-session reversal) | 2026-12-24 | 552 tickers, 0 trades | Rejected | executable, winRate, profitFactor, expectancy, consistency, benchmark, matchedNull, stress, holdout, prospective, plus sample in the initial run |
+| Investment-to-assets / asset growth (main duplicate) | 2026-12-24 | 320 events | Rejected | executable, winRate, profitFactor, expectancy, drawdown, stress, holdout, prospective |
+| Idiosyncratic volatility (main tested low residual volatility) | 2026-12-24 | 72 cycles | Rejected | executable, sample, winRate, profitFactor, expectancy, drawdown, benchmark, matchedNull, stress, holdout, prospective |
+| Long-term reversal | 2026-12-24 | 72 cycles | Rejected | executable, sample, winRate, profitFactor, expectancy, drawdown, benchmark, matchedNull, stress, holdout, prospective |
+| Cross-sectional momentum (main tested medium-term momentum) | 2026-12-24 | 72 cycles | Rejected | executable, sample, winRate, profitFactor, expectancy, drawdown, benchmark, matchedNull, stress, holdout, prospective |
+| Sloan accruals (main tested cash-flow accrual quality) | 2026-12-24 | 207 events | Rejected | winRate, profitFactor, expectancy, drawdown, stress, holdout, prospective |
+| Net operating assets | 2026-12-24 | 301 events | Rejected | executable, winRate, profitFactor, drawdown, stress, holdout, prospective |
+| Operating leverage | 2026-12-24 | 301 events | Rejected | executable, profitFactor, drawdown, stress, holdout, prospective |
+| Book leverage | 2026-12-24 | 320 events | Rejected | executable, profitFactor, drawdown, stress, holdout, prospective |
+| Inventory growth | 2026-12-24 | 95 events | Rejected | executable, sample, drawdown, holdout, prospective |
+| External finance | 2026-12-24 | 302 events | Rejected | executable, profitFactor, drawdown, stress, holdout, prospective |
+| Dividend payout ratio | 2026-12-24 | 235 events | Rejected | executable, drawdown, holdout, prospective |
+| Enterprise multiple (EV/EBITDA) | 2026-12-24 | 94 events | Rejected | executable, sample, drawdown, holdout, prospective |
+| Price-to-book (main tested book-to-market) | 2026-12-24 | 258 events | Rejected | executable, winRate, drawdown, holdout, prospective |
+| Return on investment | 2026-12-24 | 301 events | Rejected | executable, profitFactor, drawdown, stress, holdout, prospective |
+| MAX daily return (main tested low MAX) | 2026-12-24 | 72 cycles | Rejected | sample, drawdown, benchmark, prospective |
+| Working-capital accrual | 2026-12-24 | 95 events | Rejected | executable, sample, drawdown, benchmark, holdout, prospective |
+| Operating accruals | 2026-12-24 | 76 events | Rejected | executable, sample, profitFactor, drawdown, benchmark, stress, holdout, prospective |
+| Operating margin | 2026-12-24 | 226 events | Rejected | executable, profitFactor, expectancy, drawdown, benchmark, stress, holdout, prospective |
+| Discretionary accruals | 2026-12-24 | 43 events | Rejected | sample, winRate, drawdown, benchmark, stress, holdout, prospective |
+| Composite equity issuance | 2026-12-24 | 300 events | Rejected | executable, profitFactor, drawdown, stress, holdout, prospective |
+| Cash-flow-to-assets | 2026-12-24 | 320 events | Rejected | executable, profitFactor, drawdown, stress, holdout, prospective |
+| Advertising intensity | 2026-12-24 | 113 events | Rejected | executable, drawdown, holdout, prospective |
+| Asset turnover (main tested operating efficiency improvement) | 2026-12-24 | 264 events | Rejected | executable, winRate, profitFactor, drawdown, stress, holdout, prospective |
+| Return on invested capital | 2026-12-24 | 81 weeks | Rejected | executable, sample, profitFactor, drawdown, benchmark, stress, holdout, prospective |
+| Capex/assets | 2026-12-24 | 199 weeks | Rejected | executable, profitFactor, drawdown, stress, holdout, prospective |
+| Gross profitability (main duplicate) | 2026-12-24 | 91 weeks | Rejected | executable, sample, drawdown, holdout, prospective |
+| Sales growth | 2026-12-24 | 245 events | Rejected | executable, winRate, profitFactor, drawdown, benchmark, stress, holdout, prospective |
+| Sales-to-price | 2026-12-24 | 245 events | Rejected | executable, profitFactor, drawdown, benchmark, stress, holdout, prospective |
+| Distance-to-default | 2026-12-24 | 193 events | Rejected | executable, winRate, profitFactor, expectancy, drawdown, benchmark, stress, holdout, prospective |
+| Earnings-to-price | 2026-12-24 | 228 and 320 events | Rejected | executable, winRate, profitFactor, expectancy, drawdown, benchmark, stress, holdout, prospective (228 events) / executable, profitFactor, drawdown, benchmark, stress, holdout, prospective (320 events) |
+| Dividend yield | 2026-12-24 | 244 events | Rejected | winRate, profitFactor, expectancy, drawdown, benchmark, stress, holdout, prospective |
+| Organizational capital | 2026-12-24 | 153 events | Rejected | executable, profitFactor, drawdown, benchmark, stress, holdout, prospective |
+| 52-week high proximity (main duplicate) | 2026-12-24 | 72 cycles | Rejected | executable, sample, winRate, profitFactor, expectancy, drawdown, benchmark, stress, holdout, prospective |
+| Cash-flow-to-market (main duplicate of operating cash-flow yield) | 2026-12-24 | 302 events | Rejected | executable, profitFactor, drawdown, benchmark, stress, holdout, prospective |
+| Investment growth (YoY capex) | 2026-12-24 | 283 events | Rejected | executable, profitFactor, drawdown, stress, holdout, prospective |
+| Repurchase yield (main tested repurchase/assets) | 2026-12-24 | 242 events | Rejected | executable, profitFactor, expectancy, drawdown, stress, holdout, prospective |
+| Abnormal investment | 2026-12-24 | 265 events | Rejected | executable, profitFactor, drawdown, stress, holdout, prospective |
+| Net payout yield | 2026-12-24 | 124 events | Rejected | executable, profitFactor, drawdown, stress, holdout, prospective |
+| Net profit margin | 2026-12-24 | 245 events | Rejected | executable, profitFactor, drawdown, benchmark, stress, holdout, prospective |
+| Share turnover | 2026-12-24 | 302 events | Rejected | executable, profitFactor, drawdown, benchmark, stress, holdout, prospective |
+| SEC annual Piotroski (main duplicate) | 2026-12-23 | — | Protocol started | — |
+| SEC dividend increase/initiation/omission (main already tested increases) | 2026-12-24 | 0 events in mirrored facts | Data blocked | Missing in-window dividend facts |
+| SEC non-operating accruals | 2026-12-24 | 2–16 of 24 issuers per cited input | Data blocked | Sparse XBRL coverage |
+| Cash-flow-to-price (main tested operating cash-flow yield) | 2026-12-24 | — | Data blocked in initial pilot | Operating cash flow absent in pilot facts |
+| Payout yield | 2026-12-24 | — | Data blocked | Gate results unavailable |
+| Equity duration | 2026-12-24 | — | Data blocked | Gate results unavailable |
+| Industry momentum | 2026-12-24 | — | Data blocked | Missing industry classifications |
+| Labor efficiency | 2026-12-24 | 0 of 24 issuers with employee counts | Data blocked | Missing employee counts |
