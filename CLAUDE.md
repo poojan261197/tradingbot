@@ -59,3 +59,5 @@ Verify current runtime, broker state, working tree and dataset coverage before r
 - Low market-model residual-volatility stock ranking (2026-12-23): rejected baseline and assumed-terminal sensitivity; report work/sp500-cross-sectional/low-idiosyncratic-volatility-report.md. Six additional official merger terms and raw marks extend terminal sensitivity without altering prior evidence.
 
 - Retail industry lead/lag allocation (2026-12-23): rejected drawdown, comparative and holdout gates; report work/retail-lead-lag/report.md. Full adjusted history and overlapping SIP audit preserved.
+
+- Equity-to-corporate-credit lead/lag (2026-12-23): rejected absolute, risk, comparative and holdout gates; work/equity-credit-lead-lag/report.md.

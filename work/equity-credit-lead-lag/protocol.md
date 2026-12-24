@@ -1,0 +1,7 @@
+# Equity-to-corporate-credit lead/lag
+
+Frozen 2026-12-23 before examining any equity-credit allocation outcomes. Hong, Lin and Wu (2012), Are corporate bond market returns predictable?, https://doi.org/10.1016/j.jbankfin.2012.04.001, find positive lagged equity/credit return correlations, stronger for high yield than investment grade. Bond-index price discovery may not persist in liquid ETFs, so this weekly rule tests an independent implementation.
+
+At each first regular open of an ISO week, use the previous completed SPY adjusted close and its close five regular sessions earlier. Positive return selects 30% HYG, otherwise 30% LQD. Hold 20% AGG and 50% cash at all decision dates. The five-session aggregation and weekly rebalance are fixed to limit turnover relative to daily bond-index predictability; this is an adaptation of the daily result. No fitting, alternative horizon or sign tuning.
+
+Use cached 4,928-session Yahoo adjusted market data with exact canonical date and positive-OHLCV checks for the four instruments. Same historical 2009–25 four blocks, Jan–Nov 2026 viewed diagnostic, weekly-cycle NAV PF, daily NAV Sharpe and drawdown, 10/20 bps each side plus $1/order. Compare same 30% HYG/20% AGG/50% cash monthly and weekly static, 30% LQD weekly static, equal 15% HYG and LQD with 20% AGG, buy-and-hold SPY, 887 circular timing shifts and label swap. Inherit all unchanged weekly gates and require independent prospective and raw execution validation. No orders.
