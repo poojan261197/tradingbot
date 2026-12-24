@@ -65,3 +65,4 @@ Verify current runtime, broker state, working tree and dataset coverage before r
 - FINRA aggregate off-exchange short-flow timing (2026-12-23): rejected numerical and comparative gates, work/finra-short-flow/report.md. 390 verified official source files cached for further independently frozen hypotheses.
 
 - Cross-sectional low off-exchange short-sale intensity (2026-12-23): rejected baseline and full assumed-terminal sensitivity. Five additional verified economic events extend terminal evidence to 28 cases. Report work/sp500-cross-sectional/low-short-flow-report.md.
+- Weekly low option-to-stock volume (2026-12-23): rejected historical, stress, benchmark and holdout gates. Official Cboe annual daily archive and complete 654-interval SIP raw backfill preserved, with all 362 selections independently audited. Report work/option-stock-volume/report.md.
