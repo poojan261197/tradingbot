@@ -549,7 +549,33 @@ Copied from the NIM shift notes at local commits 9b0f279, d432f73 and f6c13ad. S
 | SPY first-to-last half-hour momentum (main tested QQQ variant) | 2026-12-24 | 292 trades | Rejected | benchmark, drawdown, stress, holdout, winRate |
 | January effect, IWM versus SPY | 2026-12-24 | 135 months, 44 trades | Rejected | drawdown, benchmark reported failed with conflicting raw output |
 | VIX size rotation | 2026-12-24 | 204 months | Rejected | drawdown, benchmark, matchedNull, independentRotations |
+| SPY price-path efficiency | 2026-12-24 | 564 trades | Rejected | profitFactor, winRate, expectancy, drawdown, benchmark, matchedNull. Stress unrun |
+| SPY five-day variance ratio | 2026-12-24 | 564 trades | Rejected | benchmark, matchedNull, drawdown. Stress unrun |
+| SPY range-to-close volatility ratio | 2026-12-24 | 564 trades | Rejected | profitFactor, winRate, expectancy, drawdown, benchmark, matchedNull, stress |
+| Return/volume rank correlation, initial and liquidity-filtered | 2026-12-24–25 | 127 months, 550 stocks. Retest 5,060 trades | INVALID | Penny-stock compounding produced about 3.5e+40% return in both runs. Reported diagnostics include 2026 |
+| Halloween / sell in May | 2026-12-24 | 130 trades | Rejected | benchmark, matchedNull, consistency, drawdown |
+| Weekday / weekend effect | 2026-12-24 | 1,019 trades | Rejected | benchmark, matchedNull, profitFactor, winRate, expectancy, drawdown, consistency, stress |
+| 200-session moving-average trend (main tested monthly SMA variants) | 2026-12-24 | 20 trades | Rejected | benchmark, matchedNull, consistency, drawdown |
+| Golden/death cross | 2026-12-24 | 12 trades | Rejected | benchmark, matchedNull, consistency, drawdown |
+| Pre-holiday effect | 2026-12-24 | 199 trades | Rejected | benchmark, matchedNull, profitFactor, winRate, expectancy, drawdown, consistency, stress |
+| January effect (prior worker tested IWM/SPY variant) | 2026-12-24 | 21 trades | Rejected | benchmark, matchedNull, consistency |
+| Santa Claus rally | 2026-12-24 | 22 trades | Rejected | benchmark, matchedNull, consistency |
+| SPY turn of month (main duplicate, different implementation) | 2026-12-24 | 260 trades | Rejected | profitFactor, winRate, expectancy, benchmark, matchedNull, consistency, drawdown |
+| 12-month momentum (main tested absolute ETF momentum) | 2026-12-24 | 291 trades | Rejected | benchmark, matchedNull, consistency, winRate |
+| RSI mean reversion (main tested Connors RSI variants) | 2026-12-24 | 107 trades | Rejected | benchmark, consistency |
+| Bollinger Bands mean reversion | 2026-12-24 | 149 trades | Rejected | benchmark, consistency. Raw output also misses matchedNull |
+| MACD crossover | 2026-12-24 | 236 trades | Rejected | benchmark, matchedNull, consistency, winRate |
+| Stochastic oscillator mean reversion | 2026-12-24 | 287 trades | Rejected | benchmark, matchedNull, profitFactor, expectancy, drawdown, consistency |
+| Volatility-managed timing | 2026-12-25 | 539 trades | Rejected | profitFactor, expectancy, benchmark, consistency, drawdown |
+| Idiosyncratic skewness | 2026-12-25 | — | Incomplete | Matched-null run too slow to produce a result |
+| Downside beta | 2026-12-25 | — | Incomplete | Matched-null run too slow to produce a result |
+
+The 2026-12-24–25 additions are from local branch `nim-shift/20261224-1806`. The two new verdicts reporting at most two failed gates were spot-checked. RSI and Bollinger both trail SPY in return and Sharpe. The Bollinger file reports 85/1,000 null exceedances and an observed matched return below the null 95th percentile, contrary to the note's matched-null pass. No promotion pass was reported.
 
 Main's high-Amihud setup was already committed at 55433bf. The prior NIM rejection used the low-score sleeve. The worker's high-score attempt produced no result, so main's frozen high-score setup remains pending.
 
 Wide-data review (2026-12-24) rejected the build checkpoint. The three pinned membership CSV hashes and the reserved-list hash match. Preflight did not reconcile the 654 audited intervals and listed 78 development and 17 issuer-holdout CIKs, with all 48 reserved CIKs present in the allowlist and persisted in plaintext. Archive SHA-256 values were recorded, but the downloads were discarded and no published manifest, output hashes or qualifying coverage were available. Submissions logged six GET attempts and the build notes report a wrong-path companyfacts attempt. The queue calls for a clean offline preflight and firewall fixtures before any decision to authorize a fresh acquisition.
+
+Wide-data review (2026-12-25) remains blocked before acquisition. The offline report counts 654 audited intervals, 48 development assignments (40 eligible), 385 unassigned and 41 of 48 reserved CIKs. Zero known reserved overlap is provisional. The worker reports 25 synthetic checks for ZIP filtering and request journaling. The fixtures exercise stand-alone helpers and leave ticker reuse, resume, time boundaries and share classes unproven in the builder. A cleanup proposal exists. Complete historical identity verification offline and freeze the verified allowlist and splits before any payload access. Keep the old staging on hold. Wide development screens require the frozen publication and coverage checks.
+
+Judge review (2026-12-25) held the eight-file patch on its local branch. The flag defaults off. The patch uses instance-local quota and deduplication, assumes the served model revision, polls mutable signal rows, and evaluates pooled returns with weekly grouping in place of the frozen matched eight-week statistic. The queue records the required repairs. Forward collection remains off.
