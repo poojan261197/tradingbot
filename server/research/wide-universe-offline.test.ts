@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { crc32, deflateRawSync } from "node:zlib";
+import { crc32, deflateRawSync, inflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WideUniverseArchive } from "./wide-universe-archive";
 import { runWideUniverseBuild } from "./wide-universe-build";
@@ -10,6 +10,7 @@ import { readZipCentralDirectory } from "./wide-universe-gate";
 import { processZipMemberOffline } from "./wide-universe-offline";
 
 vi.mock("node:fs", { spy: true });
+vi.mock("node:zlib", { spy: true });
 vi.mock("./wide-universe-archive", { spy: true });
 vi.mock("./wide-universe-gate", { spy: true });
 vi.mock("./wide-universe-offline", { spy: true });
@@ -20,8 +21,8 @@ const interval = { start: "2024-01-01", end: "2024-12-31" };
 const rows = [{ date: "2024-02-01", value: "1.25" }];
 const stores: string[] = [];
 
-function makeZip(localName = member, date = rows[0].date) {
-  const name = Buffer.from(member);
+function zipEntry(name: string, localName: string, date: string, offset: number) {
+  const centralName = Buffer.from(name);
   const local = Buffer.from(localName);
   const plain = Buffer.from(JSON.stringify([{ date, value: rows[0].value, ignored: "omit me" }]));
   const compressed = deflateRawSync(plain);
@@ -38,14 +39,32 @@ function makeZip(localName = member, date = rows[0].date) {
   central.writeUInt32LE(crc32(plain), 16);
   central.writeUInt32LE(compressed.length, 20);
   central.writeUInt32LE(plain.length, 24);
-  central.writeUInt16LE(name.length, 28);
+  central.writeUInt16LE(centralName.length, 28);
+  central.writeUInt32LE(offset, 42);
+  return {
+    local: Buffer.concat([header, local, compressed]),
+    central: Buffer.concat([central, centralName]),
+  };
+}
+
+function makeZip(localName = member, date = rows[0].date, otherMembers: string[] = []) {
+  const selected = zipEntry(member, localName, date, 0);
+  const entries = [selected];
+  let directoryOffset = selected.local.length;
+  for (const name of otherMembers) {
+    const entry = zipEntry(name, name, date, directoryOffset);
+    entries.push(entry);
+    directoryOffset += entry.local.length;
+  }
+
+  const directory = Buffer.concat(entries.map((entry) => entry.central));
   const end = Buffer.alloc(22);
   end.writeUInt32LE(0x06054b50);
-  end.writeUInt16LE(1, 8);
-  end.writeUInt16LE(1, 10);
-  end.writeUInt32LE(central.length + name.length, 12);
-  end.writeUInt32LE(header.length + local.length + compressed.length, 16);
-  return Buffer.concat([header, local, compressed, central, name, end]);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(directoryOffset, 16);
+  return Buffer.concat([...entries.map((entry) => entry.local), directory, end]);
 }
 
 function fixture(zip = makeZip(), observed = interval) {
@@ -101,6 +120,36 @@ describe("wide-data build entry point", () => {
       ...summary, allowlist_sha256: options.expectedAllowlistSha256,
     }, { ...options, memberName: member })).payload).toEqual(rows);
     expect(options.fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("only inflates the eligible member of a mixed archive", async () => {
+    const denied = [
+      { name: "CIK0000000002-class-a.json", reason: "reserved CIK not in allowlist" },
+      { name: "CIK0000000002-former-name.json", reason: "reserved CIK not in allowlist" },
+      { name: "CIK0000000099-unassigned.json", reason: "unresolved CIK not in allowlist" },
+    ];
+    const options = fixture(makeZip(member, rows[0].date, denied.map(({ name }) => name)));
+    const provenance = options.verifiedMembers.get(member)!;
+    const summary = { verified_reserved_ranks: 48, unresolved: 0, allowlist_sha256: options.expectedAllowlistSha256 };
+    vi.clearAllMocks();
+
+    for (const { name, reason } of denied) {
+      options.verifiedMembers.set(name, provenance);
+      expect((await runWideUniverseBuild(summary, { ...options, memberName: name })).decision).toEqual({
+        allowed: false, reason,
+      });
+    }
+    expect(options.fetchFn).not.toHaveBeenCalled();
+    expect(WideUniverseArchive).not.toHaveBeenCalled();
+    expect(inflateRawSync).not.toHaveBeenCalled();
+    expect(readdirSync(options.storeDir)).toEqual([]);
+
+    expect((await runWideUniverseBuild(summary, { ...options, memberName: member })).payload).toEqual(rows);
+    expect(options.fetchFn).toHaveBeenCalledTimes(1);
+    expect(inflateRawSync).toHaveBeenCalledTimes(1);
+    const artifacts = readdirSync(options.storeDir).filter((name) => name.endsWith(".filtered.json"));
+    expect(artifacts).toHaveLength(1);
+    expect(JSON.parse(readFileSync(join(options.storeDir, artifacts[0]), "utf8"))).toEqual(rows);
   });
 
   it("stays paused without a synthetic fixture even with a complete preflight", async () => {
