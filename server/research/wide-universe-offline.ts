@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync, renameSync, lstatSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { crc32, inflateRawSync } from "node:zlib";
 import { WideUniverseArchive } from "./wide-universe-archive";
@@ -17,6 +17,9 @@ interface OfflineBuildOptions {
   allowlist: Map<string, IntervalEntry>;
   // Expected SHA-256 from the verified preflight, over JSON rows [CIK, start, end] sorted by CIK.
   expectedAllowlistSha256: string;
+  priorDevelopmentCiks: ReadonlySet<string>;
+  // Preflight SHA-256 over JSON rows [CIK, issuer partition] sorted by CIK.
+  expectedPartitionSha256: string;
   reservedCiks: Set<string>;
   // Identity-only fixture index. Each interval must come from verified
   // source metadata, independently of the allowlist.
@@ -45,6 +48,77 @@ function decodeRows(bytes: Uint8Array, interval: IntervalEntry): FixtureRow[] {
     }
     return { date: row.date, value: row.value };
   });
+}
+
+type IssuerPartition = "development" | "issuer-holdout";
+const TIME_PARTITIONS = ["through-2025", "2026"] as const;
+
+function issuerPartition(cik: string, priorDevelopment: ReadonlySet<string>): IssuerPartition {
+  if (priorDevelopment.has(cik)) return "development";
+  const split = createHash("sha256").update("tradebot-wide-universe-issuer-holdout-v1|" + cik).digest();
+  return split.readUInt32BE(0) < 858993459 ? "issuer-holdout" : "development";
+}
+
+function timePartition(date: string): typeof TIME_PARTITIONS[number] {
+  if (date > "2026-11-30") throw new Error("outside frozen time partitions");
+  return date < "2026-01-01" ? "through-2025" : "2026";
+}
+
+function partitionArtifact(rows: FixtureRow[], issuer: IssuerPartition, splitHash: string) {
+  const grouped = new Map(TIME_PARTITIONS.map((time) => [time, [] as FixtureRow[]]));
+  for (const row of rows) grouped.get(timePartition(row.date))!.push(row);
+
+  const files = TIME_PARTITIONS.flatMap((time) => {
+    const bucket = grouped.get(time)!;
+    return bucket.length ? [{ time, count: bucket.length, bytes: Buffer.from(JSON.stringify(bucket)) }] : [];
+  });
+  const counts = files.map(({ time, count, bytes }) => ({ issuer, time, count, sha256: digest(bytes) }));
+  return {
+    files,
+    rows: issuer === "development" ? grouped.get("through-2025")! : [],
+    counts,
+    hash: digest(JSON.stringify([splitHash, counts])),
+    size: files.reduce((total, { bytes }) => total + bytes.length, 0),
+  };
+}
+
+function readPartitionArtifact(path: string, issuer: IssuerPartition, interval: IntervalEntry, splitHash: string) {
+  if (!lstatSync(path).isDirectory() || JSON.stringify(readdirSync(path)) !== JSON.stringify([issuer])) {
+    throw new Error("unexpected issuer partition");
+  }
+  const issuerPath = join(path, issuer);
+  if (!lstatSync(issuerPath).isDirectory()) throw new Error("invalid issuer partition");
+
+  const rows: FixtureRow[] = [];
+  let size = 0;
+  for (const name of readdirSync(issuerPath)) {
+    const time = TIME_PARTITIONS.find((partition) => name === partition + ".json");
+    if (!time) throw new Error("unexpected time partition");
+    const file = join(issuerPath, name);
+    const stat = lstatSync(file);
+    size += stat.size;
+    if (!stat.isFile() || size > MAX_MEMBER_BYTES) throw new Error("invalid partition file");
+    const bytes = readFileSync(file);
+    if (bytes.length !== stat.size) throw new Error("changed partition file");
+    const bucket = decodeRows(bytes, interval);
+    if (bucket.some((row) => timePartition(row.date) !== time) || !bytes.equals(Buffer.from(JSON.stringify(bucket)))) {
+      throw new Error("partition leakage");
+    }
+    rows.push(...bucket);
+  }
+  if (!rows.length) throw new Error("missing partitions");
+  return partitionArtifact(rows, issuer, splitHash);
+}
+
+function writePartitionArtifact(path: string, issuer: IssuerPartition, files: ReturnType<typeof partitionArtifact>["files"]) {
+  const staging = path + ".tmp";
+  mkdirSync(staging);
+  const issuerPath = join(staging, issuer);
+  mkdirSync(issuerPath);
+  for (const { time, bytes } of files) {
+    writeFileSync(join(issuerPath, time + ".json"), bytes, { flag: "wx" });
+  }
+  renameSync(staging, path);
 }
 
 function inflateMember(zip: Uint8Array, entry: ZipDirectoryEntry): Uint8Array {
@@ -81,7 +155,10 @@ function denied(reason: string) {
 
 /** Synthetic offline path. There is no default transport and it does not parse real SEC records. */
 export async function processZipMemberOffline(memberName: string, options: OfflineBuildOptions) {
-  const { storeDir, allowlist, expectedAllowlistSha256, reservedCiks, fetchFn, verifiedMembers } = options;
+  const {
+    storeDir, allowlist, expectedAllowlistSha256, priorDevelopmentCiks, expectedPartitionSha256,
+    reservedCiks, fetchFn, verifiedMembers,
+  } = options;
   // Require the whole reserved set before constructing the archive or accessing any payload.
   if (reservedCiks.size !== REQUIRED_RESERVED_CIKS || Array.from(reservedCiks).some((cik) => !/^\d{10}$/.test(cik))) {
     return denied("incomplete reserved identity preflight");
@@ -94,6 +171,17 @@ export async function processZipMemberOffline(memberName: string, options: Offli
     return denied("allowlist digest mismatch");
   }
 
+  if (!priorDevelopmentCiks || typeof priorDevelopmentCiks.has !== "function") {
+    return denied("missing prior development register");
+  }
+  const split = new Map(allowlistRows.map(([cik]) => [cik, issuerPartition(cik, priorDevelopmentCiks)]));
+  if (digest(JSON.stringify(Array.from(split.entries()))) !== expectedPartitionSha256) {
+    return denied("partition digest mismatch");
+  }
+  if (allowlistRows.some(([cik]) => reservedCiks.has(cik))) {
+    return denied("reserved CIK in build allowlist");
+  }
+
   const source = verifiedMembers.get(memberName);
   const cik = extractCikFromName(memberName);
   const decision = authorizeMember({
@@ -102,10 +190,13 @@ export async function processZipMemberOffline(memberName: string, options: Offli
   if (!decision.allowed) return { decision, payload: null };
   if (!source || !/^[a-f0-9]{64}$/.test(source.archiveSha256)) return denied("missing archive provenance");
 
+  const issuer = split.get(cik!);
+  if (!issuer) return denied("missing issuer partition");
+
   // Journal and artifact names never contain identifiers.
   const key = digest(JSON.stringify([memberName, source.archiveSha256, source.start, source.end]));
   const url = "offline://fixture/" + key;
-  const artifactName = key + ".filtered.json";
+  const artifactName = key + ".filtered";
   const artifactPath = join(storeDir, artifactName);
   try {
     const archive = new WideUniverseArchive(storeDir, fetchFn);
@@ -114,15 +205,11 @@ export async function processZipMemberOffline(memberName: string, options: Offli
     if (completed) {
       if (completed.attemptPath !== artifactName || !completed.attemptSize
         || completed.attemptSize > MAX_MEMBER_BYTES) return denied("review required: invalid artifact metadata");
-      const stat = lstatSync(artifactPath);
-      if (!stat.isFile() || stat.size !== completed.attemptSize) {
-        return denied("review required: invalid filtered artifact");
+      const partitions = readPartitionArtifact(artifactPath, issuer, source, expectedPartitionSha256);
+      if (partitions.size !== completed.attemptSize || partitions.hash !== completed.attemptHash) {
+        return denied("review required: invalid partition digest");
       }
-      const bytes = readFileSync(artifactPath);
-      if (bytes.byteLength !== completed.attemptSize || digest(bytes) !== completed.attemptHash) {
-        return denied("review required: invalid filtered artifact");
-      }
-      return { decision, payload: decodeRows(bytes, source) };
+      return { decision, payload: partitions.rows, partitions: partitions.counts };
     }
 
     const zip = await archive.fetchArchive(url, key);
@@ -132,13 +219,12 @@ export async function processZipMemberOffline(memberName: string, options: Offli
     const directory = readZipCentralDirectory(zip);
     const entries = directory?.filter((entry) => entry.name === memberName);
     if (entries?.length !== 1) return denied("review required: malformed directory or ambiguous member");
-    const payload = decodeRows(inflateMember(zip, entries[0]), source);
-    const filtered = Buffer.from(JSON.stringify(payload));
-    if (filtered.byteLength > MAX_MEMBER_BYTES) return denied("review required: filtered member too large");
-    writeFileSync(artifactPath + ".tmp", filtered, { flag: "wx" });
-    renameSync(artifactPath + ".tmp", artifactPath);
-    archive.completeWithFiltered([], artifactName, digest(filtered), filtered.byteLength);
-    return { decision, payload };
+    const rows = decodeRows(inflateMember(zip, entries[0]), source);
+    const partitions = partitionArtifact(rows, issuer, expectedPartitionSha256);
+    if (partitions.size > MAX_MEMBER_BYTES) return denied("review required: filtered member too large");
+    writePartitionArtifact(artifactPath, issuer, partitions.files);
+    archive.completeWithFiltered([], artifactName, partitions.hash, partitions.size);
+    return { decision, payload: partitions.rows, partitions: partitions.counts };
   } catch {
     return denied("review required: offline artifact unavailable");
   }
