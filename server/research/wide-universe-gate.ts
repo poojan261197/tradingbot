@@ -87,7 +87,7 @@ function readUint32Le(bytes: Uint8Array, off: number): number {
     (bytes[off + 1] << 8) |
     (bytes[off + 2] << 16) |
     (bytes[off + 3] << 24)
-  );
+  ) >>> 0;
 }
 
 function readUint16Le(bytes: Uint8Array, off: number): number {

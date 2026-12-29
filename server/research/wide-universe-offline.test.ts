@@ -153,6 +153,16 @@ describe("wide-data build entry point", () => {
     expect(JSON.parse(readFileSync(join(options.storeDir, artifacts[0]), "utf8"))).toEqual(rows);
   });
 
+  it("opens a valid fixture whose ZIP CRC has the high bit set", async () => {
+    const date = "2024-02-02"; // Fixture payload CRC32 is 4223992075.
+    const options = fixture(makeZip(member, date));
+    const summary = { verified_reserved_ranks: 48, unresolved: 0, allowlist_sha256: options.expectedAllowlistSha256 };
+
+    expect((await runWideUniverseBuild(summary, { ...options, memberName: member })).payload).toEqual([
+      { date, value: rows[0].value },
+    ]);
+  });
+
   it("stays paused without a synthetic fixture even with a complete preflight", async () => {
     const summary = { verified_reserved_ranks: 48, unresolved: 0, allowlist_sha256: "1".repeat(64) };
     expect((await runWideUniverseBuild(summary)).decision).toEqual({
