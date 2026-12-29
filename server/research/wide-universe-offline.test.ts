@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -158,6 +159,79 @@ describe("wide-data build entry point", () => {
       allowed: false, reason: "wide-data acquisition paused",
     });
   });
+});
+
+describe("offline build process restart", () => {
+  const childScript = `
+    import { readFileSync } from "node:fs";
+    import { runWideUniverseBuild } from "./server/research/wide-universe-build.ts";
+    const input = JSON.parse(readFileSync(0, "utf8"));
+    let fetches = 0;
+    const build = await runWideUniverseBuild(input.summary, {
+      memberName: input.memberName,
+      storeDir: input.storeDir,
+      allowlist: new Map(input.allowlist),
+      reservedCiks: new Set(input.reservedCiks),
+      verifiedMembers: new Map(input.verifiedMembers),
+      fetchFn: async () => {
+        fetches += 1;
+        if (input.phase === "interrupt") process.exit(23);
+        if (input.phase !== "seed") throw new Error("unexpected restart fetch");
+        return Buffer.from(input.archive, "base64");
+      },
+    });
+    console.log(JSON.stringify({ build, fetches }));
+  `;
+
+  it.each(["completed", "missing", "corrupt", "pending"] as const)(
+    "uses zero fetches in a fresh process with a %s artifact",
+    (state) => {
+      const zip = makeZip();
+      const options = fixture(zip);
+      const summary = { verified_reserved_ranks: 48, unresolved: 0, allowlist_sha256: options.expectedAllowlistSha256 };
+      const input = {
+        summary, memberName: member, storeDir: options.storeDir,
+        allowlist: Array.from(options.allowlist), reservedCiks: Array.from(options.reservedCiks),
+        verifiedMembers: Array.from(options.verifiedMembers),
+      };
+      const run = (payload: object) => spawnSync(
+        process.execPath, ["--import", "tsx", "--input-type=module", "--eval", childScript],
+        { input: JSON.stringify(payload), encoding: "utf8", timeout: 12_000 },
+      );
+
+      if (state === "pending") {
+        const interrupted = run({ ...input, phase: "interrupt" });
+        expect(interrupted.status, interrupted.stderr).toBe(23);
+        expect(readdirSync(options.storeDir)).toEqual(["attempt.json"]);
+      } else {
+        const seed = run({ ...input, phase: "seed", archive: zip.toString("base64") });
+        expect(seed.status, seed.stderr).toBe(0);
+        expect(JSON.parse(seed.stdout)).toMatchObject({ build: { payload: rows }, fetches: 1 });
+        const artifact = readdirSync(options.storeDir).find((name) => name.endsWith(".filtered.json"))!;
+        const artifactPath = join(options.storeDir, artifact);
+        if (state === "missing") rmSync(artifactPath);
+        if (state === "corrupt") {
+          const bytes = readFileSync(artifactPath);
+          bytes[bytes.indexOf("1.25")] = "9".charCodeAt(0);
+          writeFileSync(artifactPath, bytes);
+        }
+      }
+
+      const snapshot = () => readdirSync(options.storeDir).toSorted().map((name) => [
+        name, createHash("sha256").update(readFileSync(join(options.storeDir, name))).digest("hex"),
+      ]);
+      const before = snapshot();
+      const restarted = run({ ...input, phase: "restart" });
+      expect(restarted.status, restarted.stderr).toBe(0);
+      const expectedPayload = state === "completed" ? rows : null;
+      expect(JSON.parse(restarted.stdout)).toMatchObject({
+        build: { decision: { allowed: state === "completed" }, payload: expectedPayload },
+        fetches: 0,
+      });
+      expect(snapshot()).toEqual(before);
+    },
+    30_000,
+  );
 });
 
 describe("offline ZIP authorization and restart", () => {
